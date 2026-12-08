@@ -1,0 +1,9 @@
+# Supply-chain guard: never resolve a version published less than a day ago.
+minimumReleaseAge: 1440
+
+# Dependency build scripts are blocked unless listed here (true runs them, false silences it).
+allowBuilds:
+  # Only checks the Node version.
+  baileys: false
+  # Prints a notice; not needed at runtime.
+  protobufjs: false
