@@ -51,6 +51,7 @@ pub async fn run(
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
     core.start_connectors().await;
     core.replay();
+    core.listen();
 
     let summary = format!(
         "relay listening on {}://{listen} (webhook: {}, connectors: {})",

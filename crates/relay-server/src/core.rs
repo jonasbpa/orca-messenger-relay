@@ -77,10 +77,8 @@ impl Handle {
         }
     }
 
+    /// Runs a command; a connector that is not started answers `notConnected` itself.
     pub async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
-        if !self.snapshot().started {
-            return Err(ConnectorError::not_connected(format!("{} is not started", self.config.id)));
-        }
         self.connector.call(command).await
     }
 }
@@ -99,6 +97,8 @@ pub struct Core {
     pub(crate) uploads_dir: PathBuf,
     pub(crate) legacy_telegram: Option<LegacyTelegram>,
     events: Mutex<Option<mpsc::Sender<SourcedEvent>>>,
+    /// Events received while starting, handled once `listen` runs (after the replay).
+    pending_events: Mutex<Option<mpsc::Receiver<SourcedEvent>>>,
 }
 
 impl Core {
@@ -168,6 +168,7 @@ impl Core {
                 uploads_dir,
                 legacy_telegram,
                 events: Mutex::default(),
+                pending_events: Mutex::default(),
             }
         }))
     }
@@ -218,18 +219,16 @@ impl Core {
         true
     }
 
-    /// Starts every connector and the loop that receives their events.
+    /// Starts every connector. Their events wait until [`Core::listen`], so messages left from
+    /// a previous run (see [`Core::replay`]) join their batches before new ones.
     pub async fn start_connectors(self: &Arc<Self>) {
-        let (tx, mut rx) = mpsc::channel::<SourcedEvent>(1024);
+        let (tx, rx) = mpsc::channel::<SourcedEvent>(1024);
         if let Ok(mut slot) = self.events.lock() {
             *slot = Some(tx.clone());
         }
-        let core = self.clone();
-        tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                core.on_event(ev).await;
-            }
-        });
+        if let Ok(mut slot) = self.pending_events.lock() {
+            *slot = Some(rx);
+        }
         for handle in &self.handles {
             let c = &handle.config;
             let state_dir = self.config.state_dir.join("connectors").join(&c.id);
@@ -278,6 +277,17 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Starts handling connector events (call after `start_connectors` and `replay`).
+    pub fn listen(self: &Arc<Self>) {
+        let Some(mut rx) = self.pending_events.lock().ok().and_then(|mut r| r.take()) else { return };
+        let core = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                core.on_event(ev).await;
+            }
+        });
     }
 
     async fn on_event(self: &Arc<Self>, ev: SourcedEvent) {
