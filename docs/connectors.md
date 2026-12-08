@@ -32,7 +32,7 @@ command = ["signal-connector", "--flag"]   # next to orca-relay, on PATH, or a p
 allowed = ["+15551234567"]
 ```
 
-Rules that keep the relay safe: write only JSON-RPC on stdout (logs go to stderr, which the relay copies into its log); write received media only inside the `inboxDir` you were given; drop groups, broadcasts, your own echoes and senders outside `settings.allowed`; exit on EOF on stdin and within 5 seconds of `shutdown`. The relay restarts a connector that exits (1 s doubling to 60 s).
+An external connector runs under the same OS account as the relay and receives its settings (secrets included): users must trust it like the relay itself. Lines on stdout are limited to 16 MiB. Rules that keep the relay safe: write only JSON-RPC on stdout (logs go to stderr, which the relay copies into its log, so never log pairing codes or secrets there); write received media only inside the `inboxDir` you were given; drop groups, broadcasts, your own echoes and senders outside `settings.allowed`; exit on EOF on stdin and within 5 seconds of `shutdown`. The relay restarts a connector that exits (1 s doubling to 60 s).
 
 ## Built-in connector (Rust)
 

@@ -625,16 +625,22 @@ impl Config {
             .connectors
             .iter()
             .map(|c| {
+                // Settings and arguments can hold anything a connector needs, secrets included:
+                // only the allowlist is shown, and the program without its arguments.
                 let mut settings = c.settings.clone();
                 if let Some(obj) = settings.as_object_mut() {
                     for (k, v) in obj.iter_mut() {
-                        let k = k.to_ascii_lowercase();
-                        if k.contains("token") || k.contains("secret") || k.contains("password") || k.contains("key") {
+                        if k != "allowed" {
                             *v = json!("********");
                         }
                     }
                 }
-                json!({"id": c.id, "kind": c.kind, "channel": c.channel, "command": c.command, "enabled": c.enabled, "settings": settings})
+                let command = match c.command.split_first() {
+                    Some((program, [])) => json!([program]),
+                    Some((program, args)) => json!([program, format!("({} argument(s) hidden)", args.len())]),
+                    None => json!([]),
+                };
+                json!({"id": c.id, "kind": c.kind, "channel": c.channel, "command": command, "enabled": c.enabled, "settings": settings})
             })
             .collect();
         json!({
@@ -847,6 +853,9 @@ allowed = ["15551234567"]
         assert_eq!(c.label("bot"), "nova");
         assert_eq!(c.connectors[0].allowed(), vec!["15551234567"]);
         assert_eq!(c.masked()["api"]["token"], "********");
+        let shown = c.masked()["connectors"][0].clone();
+        assert_eq!(shown["command"], json!(["node", "(1 argument(s) hidden)"]));
+        assert_eq!(shown["settings"]["allowed"], json!(["15551234567"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

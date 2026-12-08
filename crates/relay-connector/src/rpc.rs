@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::error::{ConnectorError, ErrorKind};
@@ -157,6 +157,55 @@ impl RpcPeer {
     }
 }
 
+/// Longest protocol line accepted (files never travel over the pipe, so lines stay small).
+pub const MAX_LINE: usize = 16 << 20;
+
+/// One line read with [`read_line`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line {
+    Text(String),
+    /// Longer than the limit: skipped without being kept in memory.
+    TooLong,
+}
+
+/// Reads one `\n`-terminated line of at most `max` bytes; `None` at end of input.
+pub async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, max: usize) -> std::io::Result<Option<Line>> {
+    let mut buf = Vec::new();
+    let mut too_long = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() && !too_long {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !too_long {
+            if buf.len() + take > max + 1 {
+                too_long = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take);
+        if done {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(Some(Line::TooLong));
+    }
+    while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        buf.pop();
+    }
+    Ok(Some(Line::Text(String::from_utf8_lossy(&buf).into_owned())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,6 +242,17 @@ mod tests {
         assert_eq!(echoed, json!({"a": 1}));
         let err = client.request("fail", json!({}), Duration::from_secs(5)).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn reads_bounded_lines() {
+        let input = format!("short\n{}\nnext\r\nlast", "x".repeat(50));
+        let mut r = tokio::io::BufReader::with_capacity(8, input.as_bytes());
+        assert_eq!(read_line(&mut r, 20).await.unwrap(), Some(Line::Text("short".into())));
+        assert_eq!(read_line(&mut r, 20).await.unwrap(), Some(Line::TooLong));
+        assert_eq!(read_line(&mut r, 20).await.unwrap(), Some(Line::Text("next".into())));
+        assert_eq!(read_line(&mut r, 20).await.unwrap(), Some(Line::Text("last".into())));
+        assert_eq!(read_line(&mut r, 20).await.unwrap(), None);
     }
 
     #[test]

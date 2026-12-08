@@ -89,7 +89,7 @@ cargo build --release -p orca-relay --features whatsapp-rust,tls
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Inbound media paths are forwarded only when they lie inside the inbox.
 - **Files out.** `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
 - **Messages are data.** The relay never acts on message content; it only forwards it.
-- **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens in their environment.
+- **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings: install only connectors you trust. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
 - **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) stay out of git. The audit log records events, never message text.
 - **WhatsApp ToS.** Every WhatsApp library here uses the unofficial multi-device protocol. Use a secondary number you can afford to lose.
 

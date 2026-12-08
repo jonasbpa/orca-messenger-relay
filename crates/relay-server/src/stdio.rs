@@ -131,7 +131,7 @@ async fn launch(
 
     // Requests from the connector are served in order by one worker, so inbound messages keep
     // their order; the reader itself never blocks on the relay.
-    let (requests, mut queue) = mpsc::unbounded_channel::<(Value, String, Value)>();
+    let (requests, mut queue) = mpsc::channel::<(Value, String, Value)>(256);
     let worker_peer = peer.clone();
     let worker_ctx = ctx.clone();
     tokio::spawn(async move {
@@ -144,14 +144,24 @@ async fn launch(
     let reader_ctx = ctx.clone();
     let tag = id.to_string();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        while let Ok(Some(line)) =
+            relay_connector::rpc::read_line(&mut reader, relay_connector::rpc::MAX_LINE).await
+        {
+            let line = match line {
+                relay_connector::rpc::Line::Text(l) => l,
+                relay_connector::rpc::Line::TooLong => {
+                    invalid.fetch_add(1, Ordering::Relaxed);
+                    warn!("[{tag}] connector wrote an oversized line on stdout (skipped)");
+                    continue;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
             match reader_peer.handle_line(&line) {
                 Incoming::Request { id: rid, method, params } => {
-                    let _ = requests.send((rid, method, params));
+                    let _ = requests.send((rid, method, params)).await;
                 }
                 Incoming::Notification { method, params } => notify(&reader_ctx, &method, params).await,
                 Incoming::Response => {}

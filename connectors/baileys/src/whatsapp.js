@@ -65,7 +65,7 @@ export class WhatsApp {
         try {
           const code = await sock.requestPairingCode(this.pairPhone);
           connector.relay.notify('pairing', { kind: 'code', value: code });
-          log('info', `enter this code in WhatsApp > Linked devices > Link with phone number: ${code}`);
+          log('info', 'pairing code ready: run `orca-relay pair <connector>` to see it');
         } catch (err) {
           connector.status('error', `pair code: ${err.message}`);
         }

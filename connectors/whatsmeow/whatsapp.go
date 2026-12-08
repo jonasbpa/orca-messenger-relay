@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -91,7 +90,7 @@ func (w *whatsApp) start(ctx context.Context, c *connector) error {
 			return fmt.Errorf("pair code: %w", err)
 		}
 		c.relay.notify("pairing", map[string]any{"kind": "code", "value": code})
-		logf("info", "enter this code in WhatsApp > Linked devices > Link with phone number: %s", code)
+		logf("info", "pairing code ready: run `orca-relay pair <connector>` to see it")
 		return nil
 	}
 	qrChan, err := w.client.GetQRChannel(ctx)
@@ -109,8 +108,8 @@ func (w *whatsApp) start(ctx context.Context, c *connector) error {
 					"kind": "qr", "value": item.Code,
 					"expiresAt": time.Now().Add(item.Timeout).UTC().Format(time.RFC3339),
 				})
-				fmt.Fprintln(os.Stderr, "Scan this QR code in WhatsApp > Linked devices (secondary number):")
-				qrterminal.GenerateHalfBlock(item.Code, qrterminal.L, os.Stderr)
+				// The code itself stays out of the log: `orca-relay pair` shows it.
+				logf("info", "QR code ready: run `orca-relay pair <connector>` to see it")
 			case whatsmeow.QRChannelSuccess.Event:
 				logf("info", "paired successfully")
 			default:

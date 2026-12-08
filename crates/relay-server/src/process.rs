@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 /// Variables never passed to child processes.
 pub const SECRETS: &[&str] = &[
+    // The webhook URL can carry the hook's credential.
+    "RELAY_WEBHOOK_URL",
     "RELAY_API_TOKEN",
     "RELAY_API_TOKEN_FILE",
     "RELAY_ADMIN_TOKEN",
