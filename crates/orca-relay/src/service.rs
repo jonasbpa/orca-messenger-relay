@@ -6,7 +6,7 @@
 //!   boot without a login.
 //! - macOS: a LaunchAgent with `RunAtLoad` and `KeepAlive`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use clap::Subcommand;
@@ -39,6 +39,9 @@ pub enum ServiceCmd {
 pub struct Launch {
     pub exe: PathBuf,
     pub config: Option<PathBuf>,
+    /// The `.env` the foreground relay read (explicit or the working folder's), so the service
+    /// gets the same variables.
+    pub env_file: Option<PathBuf>,
     pub workdir: PathBuf,
     pub log: PathBuf,
 }
@@ -49,6 +52,10 @@ impl Launch {
         if let Some(c) = &self.config {
             args.push("--config".into());
             args.push(c.display().to_string());
+        }
+        if let Some(e) = &self.env_file {
+            args.push("--env-file".into());
+            args.push(e.display().to_string());
         }
         args.push("run".into());
         args.push("--log-file".into());
@@ -195,13 +202,18 @@ fn run(cmd: &mut Command, dry_run: bool) -> anyhow::Result<bool> {
 fn launch(global: &Global) -> anyhow::Result<Launch> {
     let loaded = setup::load(global).map_err(|e| anyhow::anyhow!(e))?;
     let config = loaded.file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
-    let workdir = config
-        .as_deref()
-        .and_then(Path::parent)
-        .map_or_else(std::env::current_dir, |p| Ok(p.to_path_buf()))?;
+    // The folder relative paths (connector commands included) resolve against, the same in the
+    // foreground and as a service.
+    let workdir = loaded.config.base_dir.clone();
+    let env_file = global
+        .env_file
+        .clone()
+        .or_else(|| Some(PathBuf::from(".env")).filter(|p| p.is_file()))
+        .map(|f| std::fs::canonicalize(&f).unwrap_or(f));
     Ok(Launch {
         exe: std::env::current_exe()?,
         config,
+        env_file,
         workdir,
         log: loaded.config.state_dir.join("logs").join("relay.log"),
     })
@@ -330,6 +342,7 @@ mod tests {
         Launch {
             exe: PathBuf::from("/opt/orca relay/orca-relay"),
             config: Some(PathBuf::from("/home/u/.config/orca-relay/relay.toml")),
+            env_file: Some(PathBuf::from("/home/u/relay/.env")),
             workdir: PathBuf::from("/home/u/.config/orca-relay"),
             log: PathBuf::from("/home/u/.local/share/orca-relay/logs/relay.log"),
         }
@@ -338,7 +351,7 @@ mod tests {
     #[test]
     fn writes_a_systemd_user_unit() {
         let unit = systemd_unit(&launch());
-        assert!(unit.contains("ExecStart=\"/opt/orca relay/orca-relay\" --config /home/u/.config/orca-relay/relay.toml run --log-file"));
+        assert!(unit.contains("ExecStart=\"/opt/orca relay/orca-relay\" --config /home/u/.config/orca-relay/relay.toml --env-file /home/u/relay/.env run --log-file"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
     }

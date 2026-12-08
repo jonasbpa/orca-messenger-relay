@@ -14,6 +14,9 @@ const MIN_TOKEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// The folder relative paths resolve against (the config file's, or the working folder);
+    /// external connector commands too.
+    pub base_dir: PathBuf,
     pub bot_name: String,
     pub state_dir: PathBuf,
     pub inbox_dir: PathBuf,
@@ -463,6 +466,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         return Err(format!("Invalid configuration:\n  {}", errors.0.join("\n  ")));
     }
     Ok(Config {
+        base_dir: cwd.to_path_buf(),
         bot_name,
         state_dir,
         inbox_dir,

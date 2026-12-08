@@ -54,7 +54,7 @@ allowed = ["<your Telegram user id>"]
 id = "whatsapp"
 kind = "external"
 channel = "whatsapp"
-command = ["whatsmeow-connector"]       # next to orca-relay, on PATH, or a path
+command = ["whatsmeow-connector"]       # next to orca-relay, on PATH, or a path (relative to this file's folder)
 [connector.settings]
 allowed = ["<your phone number, digits with country code>"]
 # pairPhone = "<the secondary number>"  # pair with a code instead of a QR code

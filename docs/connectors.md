@@ -27,7 +27,7 @@ Users configure it like this:
 id = "signal"
 kind = "external"
 channel = "signal"                         # the webhook's `channel`
-command = ["signal-connector", "--flag"]   # next to orca-relay, on PATH, or a path
+command = ["signal-connector", "--flag"]   # next to orca-relay, on PATH, or a path (relative to this file's folder)
 [connector.settings]                       # passed verbatim in initialize
 allowed = ["+15551234567"]
 ```

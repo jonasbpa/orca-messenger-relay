@@ -110,7 +110,7 @@ impl Core {
         legacy_telegram: Option<LegacyTelegram>,
     ) -> anyhow::Result<Arc<Self>> {
         let mut handles = Vec::new();
-        let base_dir = std::env::current_dir().unwrap_or_default();
+        let base_dir = config.base_dir.clone();
         for c in config.connectors.iter().filter(|c| c.enabled) {
             let connector: Arc<dyn Connector> = if c.kind == "external" {
                 Arc::new(crate::stdio::StdioConnector::new(&c.id, c.command.clone(), base_dir.clone()))
