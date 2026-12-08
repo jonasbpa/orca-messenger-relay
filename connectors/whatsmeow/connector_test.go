@@ -181,6 +181,13 @@ func TestRejectsUnknownMajor(t *testing.T) {
 	if res["error"] == nil {
 		t.Fatalf("expected an error, got %v", res)
 	}
+	// Health and shutdown after a refused handshake must not panic.
+	if h := r.request("health", nil); h["result"].(map[string]any)["connected"] != false {
+		t.Fatalf("health = %v", h)
+	}
+	if s := r.request("shutdown", nil); s["error"] != nil {
+		t.Fatalf("shutdown = %v", s)
+	}
 }
 
 func errorKind(res map[string]any) string {

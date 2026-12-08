@@ -103,9 +103,15 @@ func (c *connector) handle(ctx context.Context, method string, raw json.RawMessa
 		go c.startPlatform(ctx)
 		return nil, nil
 	case "health":
+		if c.platform == nil {
+			return map[string]any{"connected": false, "loggedIn": false}, nil
+		}
 		return map[string]any{"connected": c.platform.connected(), "loggedIn": c.platform.loggedIn()}, nil
 	case "shutdown":
-		c.platform.stop()
+		// Before a successful initialize there is nothing to stop.
+		if c.platform != nil {
+			c.platform.stop()
+		}
 		return struct{}{}, nil
 	}
 	if c.platform == nil {

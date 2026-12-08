@@ -193,14 +193,19 @@ impl Driver for StdioDriver {
     async fn shutdown(&mut self) -> Result<bool, String> {
         let answered = self.peer.request("shutdown", json!({}), LIFECYCLE_TIMEOUT).await.is_ok();
         self.peer.close().await;
-        let exited = tokio::time::timeout(LIFECYCLE_TIMEOUT, self.child.wait()).await.is_ok();
-        if !exited {
+        let status = tokio::time::timeout(LIFECYCLE_TIMEOUT, self.child.wait()).await;
+        let Ok(Ok(status)) = status else {
             let _ = self.child.kill().await;
+            return Ok(false);
+        };
+        // A crash (a panic, a signal) is a failure even when it happens while stopping.
+        if !status.success() {
+            return Err(format!("exited with {status}"));
         }
         if !answered {
             return Err("no answer to shutdown".into());
         }
-        Ok(exited)
+        Ok(true)
     }
 
     fn invalid_lines(&self) -> u64 {
@@ -358,7 +363,12 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                         Err(e) => format!("answered {}", error_kind(&e)),
                     },
                 );
-                let _ = d.shutdown().await;
+                let stop = d.shutdown().await;
+                report.check(
+                    "stops cleanly after refusing the protocol",
+                    stop.is_ok(),
+                    stop.err().unwrap_or_default(),
+                );
             }
             Err(e) => report.check("connector starts", false, e),
         }
@@ -671,11 +681,12 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     {
         let _ = d.initialize(init_params(&dir, PROTOCOL_VERSION, allowed.clone())).await;
         d.peer.close().await;
-        let exited = tokio::time::timeout(LIFECYCLE_TIMEOUT, d.child.wait()).await.is_ok();
-        if !exited {
+        let status = tokio::time::timeout(LIFECYCLE_TIMEOUT, d.child.wait()).await;
+        let clean = matches!(&status, Ok(Ok(st)) if st.success());
+        if status.is_err() {
             let _ = d.child.kill().await;
         }
-        report.check("exits on EOF on stdin", exited, "");
+        report.check("exits cleanly on EOF on stdin", clean, format!("{status:?}"));
     }
     let _ = std::fs::remove_dir_all(&dir);
     report
