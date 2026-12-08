@@ -7,7 +7,9 @@ members = [
   "crates/relay-server",
   "connectors/telegram",
   "crates/relay-conformance",
+  "connectors/whatsapp-rust",
 ]
+default-members = ["crates/orca-relay"]
 
 [workspace.package]
 version = "0.1.0"
