@@ -1,0 +1,75 @@
+# orca-relay configuration. `orca-relay init` writes a starting copy to the user config folder;
+# `orca-relay config check` prints the effective settings with secrets masked. RELAY_*
+# environment variables override everything here (see .env.example). Keep the real file
+# private: it holds tokens. Relative paths are relative to this file's folder.
+
+bot_name = "The bot"
+state_dir = "data"           # database, inbox, logs, connector sessions
+# inbox_dir = "data/inbox"
+# database = "relay.db"      # inside state_dir
+
+[api]
+listen = "127.0.0.1:7780"
+token = "<orca-relay token>"            # or token_file = "/path/to/file"
+# admin_token = "<another token>"       # /v1/status and pairing; token works when unset
+# allow_non_loopback = false            # true to listen on a private network address
+# public_url = "https://relay.example.internal:7780"  # attachments get a download url
+# tls_cert = "cert.pem"                 # built-in HTTPS (tls feature)
+# tls_key = "key.pem"
+
+[webhook]
+url = "<copy it from the Orca automation card>"
+# token = "<only if the webhook expects a bearer token>"
+# bot_label = "bot"                     # quoted.from / history from for the bot
+# relay_label = "relay"                 # history from for the relay's own messages
+
+[debounce]
+quiet_ms = 8000
+max_wait_ms = 30000
+answer_quiet_ms = 3000
+answer_max_wait_ms = 10000
+
+[transcription]
+ffmpeg = "ffmpeg"
+# whisper = "/path/to/whisper-cli"
+# model = "/path/to/ggml-large-v3-turbo.bin"
+language = "auto"
+echo = true
+
+[questions]
+all_label = "All recommended"
+
+# Built-in Telegram connector.
+[[connector]]
+id = "telegram"
+kind = "telegram"
+[connector.settings]
+token = "<bot token from @BotFather>"
+allowed = ["<your Telegram user id>"]
+# apiUrl = "https://api.telegram.org"   # a self-hosted Bot API server
+
+# WhatsApp through the external whatsmeow connector (recommended).
+[[connector]]
+id = "whatsapp"
+kind = "external"
+channel = "whatsapp"
+command = ["whatsmeow-connector"]       # next to orca-relay, on PATH, or a path
+[connector.settings]
+allowed = ["<your phone number, digits with country code>"]
+# pairPhone = "<the secondary number>"  # pair with a code instead of a QR code
+# db = "whatsapp.db"                    # session file (default: inside the connector's folder)
+
+# Alternatives for WhatsApp (use one):
+# [[connector]]
+# id = "whatsapp"
+# kind = "whatsapp-rust"                # built in; experimental on Windows and macOS
+# [connector.settings]
+# allowed = ["15551234567"]
+#
+# [[connector]]
+# id = "whatsapp"
+# kind = "external"
+# channel = "whatsapp"
+# command = ["node", "connectors/baileys/src/main.js"]
+# [connector.settings]
+# allowed = ["15551234567"]
