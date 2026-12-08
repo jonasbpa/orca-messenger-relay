@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Result of a send: the platform id of the message, when known.",
+  "properties": {
+    "messageId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "Sent",
+  "type": "object"
+}

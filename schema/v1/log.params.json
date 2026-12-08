@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "level": {
+      "description": "`error`, `warn`, `info` or `debug`.",
+      "type": "string"
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "level",
+    "message"
+  ],
+  "title": "LogLine",
+  "type": "object"
+}

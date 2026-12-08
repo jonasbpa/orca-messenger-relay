@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "address": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chat": {
+      "type": "string"
+    },
+    "latitude": {
+      "format": "double",
+      "type": "number"
+    },
+    "longitude": {
+      "format": "double",
+      "type": "number"
+    },
+    "name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "replyTo": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "chat",
+    "latitude",
+    "longitude"
+  ],
+  "title": "SendLocation",
+  "type": "object"
+}

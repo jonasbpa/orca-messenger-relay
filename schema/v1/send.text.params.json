@@ -1,0 +1,74 @@
+{
+  "$defs": {
+    "Button": {
+      "description": "One inline button: label and the data a tap sends back.",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "data"
+      ],
+      "type": "object"
+    },
+    "ForceReply": {
+      "properties": {
+        "placeholder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "buttons": {
+      "items": {
+        "items": {
+          "$ref": "#/$defs/Button"
+        },
+        "type": "array"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "chat": {
+      "type": "string"
+    },
+    "forceReply": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ForceReply"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "replyTo": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "chat",
+    "text"
+  ],
+  "title": "SendText",
+  "type": "object"
+}

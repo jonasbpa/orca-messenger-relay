@@ -1,0 +1,52 @@
+{
+  "$defs": {
+    "Button": {
+      "description": "One inline button: label and the data a tap sends back.",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "buttons": {
+      "description": "Replacement buttons (questions); `[]` removes them, missing leaves them as they are.",
+      "items": {
+        "items": {
+          "$ref": "#/$defs/Button"
+        },
+        "type": "array"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "chat": {
+      "type": "string"
+    },
+    "messageId": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "chat",
+    "messageId",
+    "text"
+  ],
+  "title": "Edit",
+  "type": "object"
+}

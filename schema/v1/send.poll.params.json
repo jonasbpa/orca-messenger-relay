@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "chat": {
+      "type": "string"
+    },
+    "multi": {
+      "default": false,
+      "type": "boolean"
+    },
+    "options": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "question": {
+      "type": "string"
+    },
+    "replyTo": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "chat",
+    "question",
+    "options"
+  ],
+  "title": "SendPoll",
+  "type": "object"
+}

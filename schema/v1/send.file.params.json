@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "asPhoto": {
+      "default": false,
+      "description": "Send as an inline photo (jpeg/png/webp) rather than a document.",
+      "type": "boolean"
+    },
+    "caption": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "chat": {
+      "type": "string"
+    },
+    "mime": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "path": {
+      "description": "Absolute path the relay checked.",
+      "type": "string"
+    },
+    "replyTo": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "chat",
+    "path",
+    "mime",
+    "name"
+  ],
+  "title": "SendFile",
+  "type": "object"
+}

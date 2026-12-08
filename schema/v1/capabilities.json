@@ -1,0 +1,243 @@
+{
+  "$defs": {
+    "Direction": {
+      "description": "A feature that may work outbound (the bot does it), inbound (the owner does it), or both.",
+      "properties": {
+        "in": {
+          "default": false,
+          "type": "boolean"
+        },
+        "out": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "FileCaps": {
+      "properties": {
+        "document": {
+          "default": false,
+          "type": "boolean"
+        },
+        "maxBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "photo": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "maxBytes"
+      ],
+      "type": "object"
+    },
+    "PollCaps": {
+      "properties": {
+        "maxOptions": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "multi": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "maxOptions"
+      ],
+      "type": "object"
+    },
+    "QuestionCaps": {
+      "properties": {
+        "buttons": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "forceReply": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "polls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PollCaps"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TextCaps": {
+      "properties": {
+        "formatting": {
+          "default": "",
+          "description": "`whatsapp` (renders `*bold* _italic_ ~strike~ `code``) or `plain`.",
+          "type": "string"
+        },
+        "maxChunk": {
+          "description": "Longest text sent in one message.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxChunk"
+      ],
+      "type": "object"
+    },
+    "TypingCaps": {
+      "properties": {
+        "mode": {
+          "description": "`oneshot` (on/off) or `refresh` (the connector repeats it while on).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What a connector can do. Every field is optional; missing means unsupported.",
+  "properties": {
+    "contacts": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Direction"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "delete": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Direction"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "edit": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Direction"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "files": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FileCaps"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "location": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Direction"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pairing": {
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "questions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/QuestionCaps"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "reactions": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "readReceipts": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "reply": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "stickers": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Direction"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "text": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TextCaps"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "typing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TypingCaps"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "voiceIn": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    }
+  },
+  "title": "Capabilities",
+  "type": "object"
+}

@@ -1,0 +1,33 @@
+{
+  "files": [
+    "initialize.params.json",
+    "initialize.result.json",
+    "capabilities.json",
+    "inbound.params.json",
+    "inbound.result.json",
+    "answer.params.json",
+    "answer.result.json",
+    "status.params.json",
+    "pairing.params.json",
+    "log.params.json",
+    "audit.params.json",
+    "send.text.params.json",
+    "send.file.params.json",
+    "send.poll.params.json",
+    "send.poll.result.json",
+    "send.sticker.params.json",
+    "send.location.params.json",
+    "send.contact.params.json",
+    "send.result.json",
+    "edit.params.json",
+    "delete.params.json",
+    "react.params.json",
+    "typing.params.json",
+    "media.download.params.json",
+    "media.download.result.json",
+    "health.result.json",
+    "test.simulateInbound.params.json",
+    "test.simulateInbound.result.json"
+  ],
+  "protocol": "1.0"
+}

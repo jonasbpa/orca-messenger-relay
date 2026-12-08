@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "Button": {
+      "description": "One inline button: label and the data a tap sends back.",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "data"
+      ],
+      "type": "object"
+    },
+    "EditView": {
+      "description": "New text (missing: keep it) and remaining buttons of a question message (`[]` removes them).",
+      "properties": {
+        "buttons": {
+          "default": [],
+          "items": {
+            "items": {
+              "$ref": "#/$defs/Button"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What the connector shows after an answer.",
+  "properties": {
+    "closePoll": {
+      "type": "boolean"
+    },
+    "edit": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EditView"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "toast": {
+      "description": "Tap acknowledgement (Telegram `answerCallbackQuery` text).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "AnswerResult",
+  "type": "object"
+}

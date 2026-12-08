@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "expiresAt": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "description": "`qr` or `code`.",
+      "type": "string"
+    },
+    "value": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "value"
+  ],
+  "title": "Pairing",
+  "type": "object"
+}

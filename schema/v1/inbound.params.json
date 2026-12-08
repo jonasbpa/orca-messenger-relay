@@ -1,0 +1,273 @@
+{
+  "$defs": {
+    "Contact": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "phones": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "vcard": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Location": {
+      "properties": {
+        "address": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latitude": {
+          "format": "double",
+          "type": "number"
+        },
+        "longitude": {
+          "format": "double",
+          "type": "number"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "latitude",
+        "longitude"
+      ],
+      "type": "object"
+    },
+    "Media": {
+      "description": "Media of an inbound message: a stored `path`, a `ref` to download it later, or an `error`.",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fileName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mime": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ref": {
+          "description": "Opaque reference for `media.download` (e.g. a Telegram file id).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seconds": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "voice": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mime"
+      ],
+      "type": "object"
+    },
+    "MessageKind": {
+      "description": "What kind of message the owner sent. Unknown kinds from newer connectors read as `Unknown`.",
+      "enum": [
+        "text",
+        "image",
+        "audio",
+        "document",
+        "sticker",
+        "location",
+        "contact",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "Quoted": {
+      "description": "The message an inbound message quotes.",
+      "properties": {
+        "from": {
+          "description": "`owner`, `bot`, or a display name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "Sticker": {
+      "properties": {
+        "animated": {
+          "type": "boolean"
+        },
+        "emoji": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fileId": {
+          "description": "Platform id of the sticker, to send the same one back (Telegram `file_id`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`inbound` params: an allowed message from the owner.",
+  "properties": {
+    "chat": {
+      "description": "Platform chat id, passed back unchanged on sends.",
+      "type": "string"
+    },
+    "contacts": {
+      "items": {
+        "$ref": "#/$defs/Contact"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "deleted": {
+      "description": "The owner deleted message `id`.",
+      "type": "boolean"
+    },
+    "edited": {
+      "description": "The owner edited message `id`; `text` is the new text.",
+      "type": "boolean"
+    },
+    "id": {
+      "description": "Platform message id, as the bot will see it.",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/MessageKind",
+      "default": "unknown"
+    },
+    "location": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Location"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "media": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Media"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "quoted": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Quoted"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sender": {
+      "description": "The id the allowlist checks (phone digits, user id).",
+      "type": "string"
+    },
+    "senderName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sticker": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Sticker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "text": {
+      "default": "",
+      "type": "string"
+    },
+    "ts": {
+      "description": "Epoch seconds.",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "id",
+    "chat",
+    "sender",
+    "ts"
+  ],
+  "title": "Inbound",
+  "type": "object"
+}

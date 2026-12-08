@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "chat": {
+      "type": "string"
+    },
+    "fileId": {
+      "description": "A platform sticker id (Telegram `file_id`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path": {
+      "description": "A `.webp` (or platform sticker file) on disk.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "replyTo": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "chat"
+  ],
+  "title": "SendSticker",
+  "type": "object"
+}
