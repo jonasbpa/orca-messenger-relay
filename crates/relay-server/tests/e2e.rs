@@ -123,6 +123,10 @@ struct Relay {
 }
 
 async fn start_relay(name: &str) -> Relay {
+    start_relay_with(name, &[]).await
+}
+
+async fn start_relay_with(name: &str, extra: &[(&str, &str)]) -> Relay {
     let (url, hook) = start_hook().await;
     let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-{name}-{}", std::process::id()));
@@ -140,6 +144,7 @@ async fn start_relay(name: &str) -> Relay {
         ("RELAY_TRANSCRIPT_ECHO", "false".into()),
     ]
     .into_iter()
+    .chain(extra.iter().map(|(k, v)| (*k, v.to_string())))
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     let mut config = relay_server::config::load(None, &env, &dir).unwrap();
@@ -340,6 +345,64 @@ async fn tells_the_owner_when_the_webhook_refuses_and_flushes_on_shutdown() {
     relay.stop().await;
     let calls = hook.calls.lock().unwrap().clone();
     assert_eq!(calls.last().unwrap().1["text"], "last words");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
+    // Listening on all interfaces: the relay is for bots on other machines.
+    let relay =
+        start_relay_with("remote", &[("RELAY_HOST", "0.0.0.0"), ("RELAY_ALLOW_NON_LOOPBACK", "true")]).await;
+    let outside = relay.dir.join("outside.txt");
+    std::fs::write(&outside, b"not for remote bots").unwrap();
+    let (status, err) = relay
+        .api(
+            "POST",
+            "/v1/send",
+            Some(json!({"channel": "telegram", "chatId": "42", "files": [outside.to_string_lossy()]})),
+        )
+        .await;
+    assert_eq!(status, 400, "{err}");
+    assert!(err["error"].as_str().unwrap().starts_with("not allowed:"), "{err}");
+
+    // Two uploads of the same name at the same time each get their own file.
+    let upload = |content: &'static [u8]| {
+        let form = reqwest::multipart::Form::new()
+            .text("request", json!({"channel": "telegram", "chatId": "42"}).to_string())
+            .part("file", reqwest::multipart::Part::bytes(content).file_name("same.pdf"));
+        reqwest::Client::new()
+            .post(format!("{}/v1/send", relay.base))
+            .bearer_auth(TOKEN)
+            .multipart(form)
+            .send()
+    };
+    let (a, b) = tokio::join!(upload(b"first"), upload(b"second"));
+    assert_eq!((a.unwrap().status().as_u16(), b.unwrap().status().as_u16()), (200, 200));
+    let sent: Vec<String> = relay
+        .mock
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| if let Command::SendFile(f) = c { Some(f.path.clone()) } else { None })
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0], sent[1]);
+
+    // A malformed upload leaves nothing behind, and finished ones are removed.
+    let form = reqwest::multipart::Form::new()
+        .part("file", reqwest::multipart::Part::bytes(&b"x"[..]).file_name("x.bin"));
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/send", relay.base))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 400);
+    let uploads = relay.dir.join("uploads");
+    let left = std::fs::read_dir(&uploads).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "upload folders left behind");
+    relay.stop().await;
 }
 
 #[allow(dead_code)]

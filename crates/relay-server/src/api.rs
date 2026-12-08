@@ -106,9 +106,37 @@ fn parse_json(bytes: &Bytes) -> Result<Value, ApiError> {
     serde_json::from_slice(bytes).map_err(|_| bad("expected a JSON body"))
 }
 
+/// The folder of one multipart send: created exclusively, removed when the send is done (or
+/// failed), so uploads never pile up and two requests never share a file.
+pub struct UploadDir(Option<std::path::PathBuf>);
+
+impl Drop for UploadDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+static UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn new_upload_dir(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(root)?;
+    loop {
+        let n = UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("{}-{}-{n}", relay_core::time::now_ms(), std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// The JSON body of a send, from `application/json` or from the `request` field of a
-/// `multipart/form-data` upload (whose file fields are saved and added to `files`).
-async fn send_body(core: &Core, req: Request) -> Result<Value, ApiError> {
+/// `multipart/form-data` upload. File fields are saved and added to `files`; a field named
+/// `sticker` becomes the sticker.
+async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiError> {
     let multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -116,12 +144,15 @@ async fn send_body(core: &Core, req: Request) -> Result<Value, ApiError> {
         .is_some_and(|v| v.starts_with("multipart/form-data"));
     if !multipart {
         let bytes = Bytes::from_request(req, &()).await.map_err(|_| bad("could not read the body"))?;
-        return parse_json(&bytes);
+        return Ok((parse_json(&bytes)?, UploadDir(None)));
     }
     let mut form = Multipart::from_request(req, &()).await.map_err(|_| bad("invalid multipart body"))?;
+    let store_error = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the upload".into());
+    let dir = new_upload_dir(&core.uploads_dir).map_err(|_| store_error())?;
+    let guard = UploadDir(Some(dir.clone()));
     let mut body: Option<Value> = None;
     let mut uploaded: Vec<String> = Vec::new();
-    let dir = core.uploads_dir.join(format!("{}", relay_core::time::now_ms()));
+    let mut sticker: Option<String> = None;
     while let Some(field) =
         form.next_field().await.map_err(|e| bad(format!("invalid multipart body: {e}")))?
     {
@@ -133,33 +164,34 @@ async fn send_body(core: &Core, req: Request) -> Result<Value, ApiError> {
         }
         let file_name = safe_name(field.file_name().unwrap_or("upload.bin"));
         let bytes = field.bytes().await.map_err(|_| bad("could not read an uploaded file"))?;
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the upload".into()))?;
-        let mut path = dir.join(&file_name);
-        let mut n = 1;
-        while path.exists() {
-            n += 1;
-            path = dir.join(format!("{n}-{file_name}"));
+        let file_dir = dir.join(format!("{}", uploaded.len() + usize::from(sticker.is_some())));
+        tokio::fs::create_dir(&file_dir).await.map_err(|_| store_error())?;
+        let path = file_dir.join(&file_name);
+        tokio::fs::write(&path, &bytes).await.map_err(|_| store_error())?;
+        let path = path.to_string_lossy().into_owned();
+        if name == "sticker" {
+            sticker = Some(path);
+        } else {
+            uploaded.push(path);
         }
-        tokio::fs::write(&path, &bytes)
-            .await
-            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the upload".into()))?;
-        uploaded.push(path.to_string_lossy().into_owned());
     }
     let mut body = body.ok_or_else(|| bad("multipart sends need a `request` field with the JSON body"))?;
+    let obj = body.as_object_mut().ok_or_else(|| bad("expected a JSON object"))?;
     if !uploaded.is_empty() {
-        let obj = body.as_object_mut().ok_or_else(|| bad("expected a JSON object"))?;
         let files = obj.entry("files").or_insert_with(|| json!([]));
         let list = files.as_array_mut().ok_or_else(|| bad("files: expected an array of absolute paths"))?;
         list.extend(uploaded.into_iter().map(Value::String));
     }
-    Ok(body)
+    if let Some(path) = sticker {
+        obj.insert("sticker".into(), json!({ "path": path }));
+    }
+    Ok((body, guard))
 }
 
 async fn send(State(core): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
     guard(&core, req.headers(), Scope::Send)?;
-    let body = send_body(&core, req).await?;
+    // The upload folder lives until the send is done.
+    let (body, _uploads) = send_body(&core, req).await?;
     let parsed = parse_send(&body, &core.config.all_label).map_err(bad)?;
     let channel = parsed.target.channel.clone();
     let files = parsed.files.len();

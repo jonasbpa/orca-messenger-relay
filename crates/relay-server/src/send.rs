@@ -118,6 +118,21 @@ impl Core {
         if !req.files.is_empty() {
             self.require(&handle, Capability::Files)?;
         }
+        // A bot on another machine may only send what it uploaded, received, or what the
+        // configuration allows; paths anywhere on the relay's machine are for local bots.
+        if !self.config.loopback() {
+            let mut allowed = vec![self.uploads_dir.clone(), self.config.inbox_dir.clone()];
+            allowed.extend(self.config.api.send_dirs.iter().cloned());
+            let sticker = req.sticker.as_ref().and_then(|s| s.path.as_ref());
+            for path in req.files.iter().chain(sticker) {
+                let p = std::path::Path::new(path);
+                if !allowed.iter().any(|dir| relay_core::mime::inside(dir, p)) {
+                    return Err(SendError::Request(format!(
+                        "not allowed: {path} (a remote bot sends uploads, received files or files in api.send_dirs)"
+                    )));
+                }
+            }
+        }
         let files = &caps.files;
         for path in &req.files {
             let meta = std::fs::metadata(path).ok().filter(|m| m.is_file());

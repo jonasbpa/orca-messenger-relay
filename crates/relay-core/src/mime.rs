@@ -55,13 +55,25 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 /// Whether `path` lies inside `dir` (media paths come from connectors; trust only the inbox).
+/// Links are followed: a path that exists must still lie inside `dir` once symlinks and
+/// junctions are resolved.
 pub fn inside(dir: &Path, path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let dir = normalize(dir);
-    let path = normalize(path);
-    path != dir && path.starts_with(&dir)
+    let lexical = {
+        let dir = normalize(dir);
+        let path = normalize(path);
+        path != dir && path.starts_with(&dir)
+    };
+    if !lexical {
+        return false;
+    }
+    match (std::fs::canonicalize(dir), std::fs::canonicalize(path)) {
+        (Ok(dir), Ok(path)) => path != dir && path.starts_with(&dir),
+        // Not on disk (yet): the lexical check is all there is.
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +98,19 @@ mod tests {
         assert!(!inside(&inbox, &inbox.join("..").join("relay.db")));
         assert!(!inside(&inbox, &inbox));
         assert!(!inside(&inbox, Path::new("a.ogg")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_folder_to_a_file_outside_is_outside() {
+        let root = std::env::temp_dir().join(format!("relay-mime-link-{}", std::process::id()));
+        let inbox = root.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(root.join("secret.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), inbox.join("link.txt")).unwrap();
+        std::fs::write(inbox.join("real.txt"), b"x").unwrap();
+        assert!(!inside(&inbox, &inbox.join("link.txt")));
+        assert!(inside(&inbox, &inbox.join("real.txt")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

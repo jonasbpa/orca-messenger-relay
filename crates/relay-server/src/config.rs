@@ -41,6 +41,9 @@ pub struct ApiConfig {
     pub public_url: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// Folders on the relay's machine a bot may send files from when the API is not on
+    /// loopback (besides uploads and the inbox). On loopback any path works, as before.
+    pub send_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +141,7 @@ struct FileApi {
     public_url: Option<String>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
+    send_dirs: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -335,6 +339,11 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         errors.add("RELAY_PUBLIC_URL", "must be an http(s) URL");
     }
 
+    let send_dirs: Vec<PathBuf> = match env.get("RELAY_SEND_DIRS").filter(|v| !v.trim().is_empty()) {
+        Some(v) => std::env::split_paths(v).map(|p| absolute(cwd, &p.to_string_lossy())).collect(),
+        None => fc.api.send_dirs.iter().map(|p| absolute(cwd, p)).collect(),
+    };
+
     // Webhook.
     let webhook_url = env_str(env, "RELAY_WEBHOOK_URL").or(fc.webhook.url);
     if webhook_url.as_deref().is_some_and(|u| !valid_url(u)) {
@@ -436,7 +445,16 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         state_dir,
         inbox_dir,
         database,
-        api: ApiConfig { listen, token, admin_token, allow_non_loopback, public_url, tls_cert, tls_key },
+        api: ApiConfig {
+            listen,
+            token,
+            admin_token,
+            allow_non_loopback,
+            public_url,
+            tls_cert,
+            tls_key,
+            send_dirs,
+        },
         webhook: WebhookConfig { url: webhook_url, token: webhook_token, bot_label, relay_label },
         debounce,
         transcription,
