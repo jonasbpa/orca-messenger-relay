@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    # Release PRs opened by release-please only bump the version and the changelog.
+    ignore_title_keywords:
+      - 'chore: release'
+
+  path_filters:
+    - '!Cargo.lock'
+    - '!connectors/whatsmeow/go.sum'
+    - '!connectors/baileys/pnpm-lock.yaml'
+    - '!CHANGELOG.md'
+    - '!.release-please-manifest.json'
+    - '!schema/v1/**'
+    - '!target/**'
+    - '!**/node_modules/**'
+
+  path_instructions:
+    - path: 'crates/relay-core/src/webhook.rs'
+      instructions: >-
+        The webhook body is the Orca-facing contract (schema 1) and must stay byte-compatible:
+        never remove, rename, retype or change the meaning of a field (messageId is what the Orca
+        automation folds on), keep the key order, and add new data only as optional fields.
+        Document every change in README.md.
+    - path: 'crates/relay-core/**'
+      instructions: >-
+        Pure logic only (no I/O), with unit tests beside it. Error messages of request validation
+        are read by bots; keep existing wording unless the change is deliberate.
+    - path: 'crates/relay-store/**'
+      instructions: >-
+        BASELINE must stay identical to the previous relay's schema and MIGRATIONS is append-only:
+        never edit an existing entry, add a new one. A database of the previous relay must keep
+        opening (there is a test for it).
+    - path: 'crates/relay-connector/**'
+      instructions: >-
+        Public wire types and enums are #[non_exhaustive] with Default; fields that may be missing
+        are optional with serde defaults; no deny_unknown_fields. Adding a field or capability is
+        a protocol minor; removing or changing one is a major and needs the owner's approval.
+        After a change, `orca-relay schema` must be rerun and docs/connector-protocol.md updated.
+    - path: 'crates/relay-server/**'
+      instructions: >-
+        The API binds to loopback unless allow_non_loopback is set, every endpoint but /healthz
+        needs the bearer token (constant-time compare), /internal/* stays an alias of /v1/*, and
+        child processes are started with process::without_secrets. Never log message text or
+        tokens. A request a connector cannot do fails with `unsupported`, never silently.
+    - path: 'connectors/**'
+      instructions: >-
+        A connector writes only JSON-RPC lines on stdout (logs on stderr), acknowledges a message
+        on the platform only after the relay answered its inbound request, drops groups,
+        broadcasts, own echoes and senders outside settings.allowed, and answers `unsupported`
+        for anything it does not advertise. It must keep passing `orca-relay conformance`.
+    - path: 'scripts/*.ps1'
+      instructions: >-
+        These run in Windows PowerShell 5.1: keep the files ASCII (no BOM means ANSI parsing) and
+        send request bodies as UTF-8 bytes.
+    - path: '**/*.md'
+      instructions: >-
+        English only. No personal data, host names, paths or project names of a real setup;
+        use placeholders.
+
+  tools:
+    markdownlint:
+      enabled: false
