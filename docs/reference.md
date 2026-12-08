@@ -105,7 +105,7 @@ Taps and votes are not replayed after a crash: the answer is stored before it is
 
 ### Voice notes
 
-Voice notes are transcribed with ffmpeg + whisper.cpp. A configured path that no longer exists falls back to `ffmpeg` / `whisper-cli` on PATH with a WARN. When transcription is unavailable or fails, the message is still forwarded with the audio attachment and `mediaError: "not transcribed: <why>"`. Unless `RELAY_TRANSCRIPT_ECHO=false`, the relay replies to the voice note with `🎙️ <transcript>` (or `⚠️ Voice note not transcribed: <why>`), kept in the history with `from: "relay"`.
+Voice notes are transcribed with ffmpeg + whisper.cpp. A configured path that no longer exists falls back to `ffmpeg` / `whisper-cli` on PATH with a WARN. When transcription is unavailable or fails, the message is still forwarded with the audio attachment and `mediaError: "not transcribed: <why>"`. Unless `RELAY_TRANSCRIPT_ECHO=false`, the relay replies to the voice note with `🎙️ <transcript>` (or `⚠️ Voice note not transcribed: <why>`), kept in the history with `from: "relay"`. A voice note replayed after a restart is not echoed again.
 
 Delivery is retried with backoff (1 s up to 1 min, about 2 min in total) on network errors, 5xx, 408, 425 and 429. If it still fails, the sender gets a short "<bot name> did not receive this message" notice. A message id seen twice is forwarded once.
 

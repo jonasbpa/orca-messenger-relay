@@ -172,7 +172,10 @@ impl Core {
                 payload.media_error = Some(format!("not transcribed: {e}"));
                 payload.media_error_late = true;
             }
-            if self.config.transcription.echo {
+            // A replayed voice note (the relay stopped before its batch was done) was echoed already.
+            let echoed =
+                self.store.replied(channel, &payload.chat_id, &payload.message_id, "relay").unwrap_or(false);
+            if self.config.transcription.echo && !echoed {
                 self.echo(
                     channel,
                     message,

@@ -472,5 +472,47 @@ async fn quoted_attachments_get_download_urls_for_remote_bots() {
     relay.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_voice_note_is_not_echoed_twice() {
+    let relay = start_relay_with(
+        "echo",
+        &[("RELAY_TRANSCRIPT_ECHO", "true"), ("RELAY_WHISPER_BIN", "/nonexistent/whisper-cli")],
+    )
+    .await;
+    let inbox = relay.dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let voice = |id: &str| {
+        let path = inbox.join(format!("{id}.oga"));
+        std::fs::write(&path, b"ogg").unwrap();
+        let mut m = inbound(id, "");
+        m.kind = MessageKind::Audio;
+        let mut media = relay_connector::Media::new("audio/ogg");
+        media.path = Some(path.to_string_lossy().into_owned());
+        m.media = Some(media);
+        m
+    };
+    // Voice note 5 was echoed before a crash; its replay must not echo it again.
+    let store = relay_store::Store::open(&relay.dir.join("relay.db")).unwrap();
+    store.record(&relay_core::history::HistoryRecord {
+        channel: "telegram".into(),
+        chat_id: "42".into(),
+        message_id: Some("99".into()),
+        direction: relay_core::history::Direction::Out,
+        from: "relay".into(),
+        text: "⚠️ Voice note not transcribed: x".into(),
+        reply_to: Some("5".into()),
+        ..Default::default()
+    });
+    relay.mock.sink().inbound(voice("5")).await.unwrap();
+    relay.wait_hook(1).await;
+    assert!(relay.mock.texts().is_empty(), "echoed again: {:?}", relay.mock.texts());
+    // A new voice note still gets its echo.
+    relay.mock.sink().inbound(voice("6")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(relay.mock.texts().len(), 1, "{:?}", relay.mock.texts());
+    relay.stop().await;
+}
+
 #[allow(dead_code)]
 fn unused(_: HashMap<String, String>, _: SocketAddr) {}

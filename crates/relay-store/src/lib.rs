@@ -237,6 +237,21 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether `sender` already answered message `reply_to` of the chat (a transcript echo sent
+    /// before a restart, so the replay does not send it again).
+    pub fn replied(&self, channel: &str, chat_id: &str, reply_to: &str, sender: &str) -> Result<bool> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT 1 FROM history WHERE channel = ?1 AND chat_id = ?2 AND reply_to = ?3 AND sender = ?4
+                   AND direction = 'out' LIMIT 1",
+                [channel, chat_id, reply_to, sender],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Replaces the text of a stored message (an edit).
     pub fn update_text(&self, channel: &str, chat_id: &str, message_id: &str, text: &str) -> Result<usize> {
         Ok(self.db().execute(
