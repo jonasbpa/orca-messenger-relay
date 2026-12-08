@@ -151,6 +151,9 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if p.Buttons != nil {
 			return nil, errUnsupported("buttons on whatsmeow")
 		}
+		if p.ForceReply != nil {
+			return nil, errUnsupported("forceReply on whatsmeow")
+		}
 		if strings.TrimSpace(p.Text) == "" {
 			return nil, errInvalid("text is required")
 		}

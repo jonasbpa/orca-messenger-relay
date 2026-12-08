@@ -83,25 +83,26 @@ type acceptResult struct {
 
 // sendParams covers every send.* method plus edit, delete, react and typing.
 type sendParams struct {
-	Chat      string   `json:"chat"`
-	Text      string   `json:"text"`
-	ReplyTo   string   `json:"replyTo"`
-	Path      string   `json:"path"`
-	Mime      string   `json:"mime"`
-	Name      string   `json:"name"`
-	Caption   string   `json:"caption"`
-	AsPhoto   bool     `json:"asPhoto"`
-	FileID    string   `json:"fileId"`
-	Latitude  *float64 `json:"latitude"`
-	Longitude *float64 `json:"longitude"`
-	Address   string   `json:"address"`
-	Phone     string   `json:"phone"`
-	Vcard     string   `json:"vcard"`
-	MessageID string   `json:"messageId"`
-	Emoji     *string  `json:"emoji"`
-	On        bool     `json:"on"`
-	Buttons   any      `json:"buttons"`
-	Fixture   string   `json:"fixture"`
+	Chat       string   `json:"chat"`
+	Text       string   `json:"text"`
+	ReplyTo    string   `json:"replyTo"`
+	Path       string   `json:"path"`
+	Mime       string   `json:"mime"`
+	Name       string   `json:"name"`
+	Caption    string   `json:"caption"`
+	AsPhoto    bool     `json:"asPhoto"`
+	FileID     string   `json:"fileId"`
+	Latitude   *float64 `json:"latitude"`
+	Longitude  *float64 `json:"longitude"`
+	Address    string   `json:"address"`
+	Phone      string   `json:"phone"`
+	Vcard      string   `json:"vcard"`
+	MessageID  string   `json:"messageId"`
+	Emoji      *string  `json:"emoji"`
+	On         bool     `json:"on"`
+	Buttons    any      `json:"buttons"`
+	ForceReply any      `json:"forceReply"`
+	Fixture    string   `json:"fixture"`
 }
 
 type sentResult struct {

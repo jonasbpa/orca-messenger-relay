@@ -175,6 +175,7 @@ export class Connector {
     switch (method) {
       case 'send.text':
         if (p.buttons) throw unsupported('buttons on baileys');
+        if (p.forceReply) throw unsupported('forceReply on baileys');
         if (!String(p.text ?? '').trim()) throw invalid('text is required');
         return sent({ text: p.text, ...(context ? { contextInfo: context } : {}) });
       case 'send.file': {
