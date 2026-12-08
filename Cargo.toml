@@ -6,6 +6,7 @@ members = [
   "crates/relay-store",
   "crates/relay-server",
   "connectors/telegram",
+  "crates/relay-conformance",
 ]
 
 [workspace.package]

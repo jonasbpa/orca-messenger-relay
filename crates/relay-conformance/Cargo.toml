@@ -1,0 +1,23 @@
+[package]
+name = "relay-conformance"
+description = "Conformance suite for orca-relay connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+jsonschema.workspace = true
+relay-connector.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+relay-connector-telegram.workspace = true
+
+[lints]
+workspace = true
