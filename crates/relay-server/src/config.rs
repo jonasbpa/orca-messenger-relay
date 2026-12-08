@@ -212,12 +212,20 @@ fn env_str(env: &Env, key: &str) -> Option<String> {
 }
 
 /// A secret from `KEY`, or from the file named by `KEY_FILE`.
-fn env_secret(env: &Env, key: &str, errors: &mut Errors) -> Option<String> {
+fn env_secret(env: &Env, key: &str, base: &Path, errors: &mut Errors) -> Option<String> {
     if let Some(v) = env_str(env, key) {
         return Some(v);
     }
     let file = env_str(env, &format!("{key}_FILE"))?;
-    read_secret(&file).map_err(|e| errors.add(&format!("{key}_FILE"), e)).ok()
+    read_secret(&absolute(base, &file).to_string_lossy())
+        .map_err(|e| errors.add(&format!("{key}_FILE"), e))
+        .ok()
+}
+
+/// A helper program: a bare name stays a name (looked up on PATH), a relative path becomes
+/// relative to the configuration's folder.
+fn tool_path(base: &Path, v: String) -> String {
+    if v.contains(['/', '\\']) { absolute(base, &v).to_string_lossy().into_owned() } else { v }
 }
 
 fn read_secret(path: &str) -> Result<String, String> {
@@ -321,11 +329,15 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         );
     }
     let file_secret = |inline: Option<String>, file: Option<String>, key: &str, errors: &mut Errors| {
-        inline.or_else(|| file.and_then(|f| read_secret(&f).map_err(|e| errors.add(key, e)).ok()))
+        inline.or_else(|| {
+            file.and_then(|f| {
+                read_secret(&absolute(cwd, &f).to_string_lossy()).map_err(|e| errors.add(key, e)).ok()
+            })
+        })
     };
-    let token = env_secret(env, "RELAY_API_TOKEN", &mut errors)
+    let token = env_secret(env, "RELAY_API_TOKEN", cwd, &mut errors)
         .or_else(|| file_secret(fc.api.token, fc.api.token_file, "api.token_file", &mut errors));
-    let admin_token = env_secret(env, "RELAY_ADMIN_TOKEN", &mut errors).or_else(|| {
+    let admin_token = env_secret(env, "RELAY_ADMIN_TOKEN", cwd, &mut errors).or_else(|| {
         file_secret(fc.api.admin_token, fc.api.admin_token_file, "api.admin_token_file", &mut errors)
     });
     for (key, t) in [("RELAY_API_TOKEN", &token), ("RELAY_ADMIN_TOKEN", &admin_token)] {
@@ -349,7 +361,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
     if webhook_url.as_deref().is_some_and(|u| !valid_url(u)) {
         errors.add("RELAY_WEBHOOK_URL", "must be an http(s) URL");
     }
-    let webhook_token = env_secret(env, "RELAY_WEBHOOK_TOKEN", &mut errors)
+    let webhook_token = env_secret(env, "RELAY_WEBHOOK_TOKEN", cwd, &mut errors)
         .or_else(|| file_secret(fc.webhook.token, fc.webhook.token_file, "webhook.token_file", &mut errors));
     let label = |key: &str, file: Option<String>, default: &str, errors: &mut Errors| {
         let v = env_str(env, key).or(file).unwrap_or_else(|| default.into());
@@ -378,11 +390,14 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
     };
 
     let transcription = TranscriptionConfig {
-        ffmpeg: env_str(env, "RELAY_FFMPEG_BIN")
-            .or(fc.transcription.ffmpeg)
-            .unwrap_or_else(|| "ffmpeg".into()),
-        whisper: env_str(env, "RELAY_WHISPER_BIN").or(fc.transcription.whisper),
-        model: env_str(env, "RELAY_WHISPER_MODEL").or(fc.transcription.model),
+        ffmpeg: tool_path(
+            cwd,
+            env_str(env, "RELAY_FFMPEG_BIN").or(fc.transcription.ffmpeg).unwrap_or_else(|| "ffmpeg".into()),
+        ),
+        whisper: env_str(env, "RELAY_WHISPER_BIN").or(fc.transcription.whisper).map(|v| tool_path(cwd, v)),
+        model: env_str(env, "RELAY_WHISPER_MODEL")
+            .or(fc.transcription.model)
+            .map(|v| absolute(cwd, &v).to_string_lossy().into_owned()),
         language: env_str(env, "RELAY_WHISPER_LANG")
             .or(fc.transcription.language)
             .unwrap_or_else(|| "auto".into()),
@@ -421,13 +436,20 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         });
     }
 
-    apply_telegram_env(env, &mut connectors, &mut errors);
+    apply_telegram_env(env, cwd, &mut connectors, &mut errors);
     apply_whatsapp_env(env, &mut connectors, &mut errors);
 
     let mut seen = std::collections::HashSet::new();
     for c in connectors.iter().filter(|c| c.enabled) {
         if !seen.insert(c.channel.clone()) {
             errors.add("connector", format!("two enabled connectors serve the channel {}", c.channel));
+        }
+    }
+    // Ids name each connector's storage and route its events: they must differ too.
+    let mut ids = std::collections::HashSet::new();
+    for c in &connectors {
+        if !ids.insert(c.id.clone()) {
+            errors.add("connector", format!("two connectors have the id {}", c.id));
         }
     }
 
@@ -480,8 +502,8 @@ fn settings_mut(c: &mut ConnectorConfig) -> &mut Map<String, Value> {
 }
 
 /// `RELAY_TELEGRAM_*`: configure (or create) the Telegram connector.
-fn apply_telegram_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: &mut Errors) {
-    let token = env_secret(env, "RELAY_TELEGRAM_BOT_TOKEN", errors);
+fn apply_telegram_env(env: &Env, cwd: &Path, connectors: &mut Vec<ConnectorConfig>, errors: &mut Errors) {
+    let token = env_secret(env, "RELAY_TELEGRAM_BOT_TOKEN", cwd, errors);
     let users = env_str(env, "RELAY_TELEGRAM_ALLOWED_USERS");
     let api_url = env_str(env, "RELAY_TELEGRAM_API_URL");
     if let Some(u) = &api_url
@@ -568,7 +590,10 @@ fn apply_whatsapp_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: 
         connectors.len() - 1
     });
     let c = &mut connectors[index];
-    c.enabled = true;
+    // A connector from the file keeps its own `enabled` unless the variable says otherwise.
+    if enabled == Some(true) {
+        c.enabled = true;
+    }
     let s = settings_mut(c);
     if let Some(n) = numbers {
         s.insert("allowed".into(), Value::Array(n.into_iter().map(Value::String).collect()));
@@ -836,5 +861,40 @@ allowed = ["15551234567"]
         assert_eq!(e["RELAY_BOT_NAME"], "Nova Bot");
         assert_eq!(e["RELAY_X"], "a");
         assert_eq!(e["EMPTY"], "");
+    }
+
+    #[test]
+    fn a_disabled_connector_in_the_file_stays_disabled_and_ids_are_unique() {
+        let dir = std::env::temp_dir().join(format!("relay-config-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("relay.toml");
+        let wa = "[[connector]]
+id = \"whatsapp\"
+kind = \"external\"
+channel = \"whatsapp\"
+command = [\"x\"]
+enabled = false
+[connector.settings]
+allowed = [\"1\"]
+";
+        std::fs::write(&file, wa).unwrap();
+        let c = load(Some(&file), &env(&[("RELAY_ALLOWED_NUMBERS", "15551234567")]), &dir).unwrap();
+        assert!(!c.connectors[0].enabled);
+        let c = load(Some(&file), &env(&[("RELAY_WHATSAPP_ENABLED", "true")]), &dir).unwrap();
+        assert!(c.connectors[0].enabled);
+        let twice = "[[connector]]
+id = \"wa\"
+kind = \"external\"
+channel = \"a\"
+command = [\"x\"]
+[[connector]]
+id = \"wa\"
+kind = \"external\"
+channel = \"b\"
+command = [\"x\"]
+";
+        std::fs::write(&file, twice).unwrap();
+        assert!(load(Some(&file), &env(&[]), &dir).unwrap_err().contains("two connectors have the id wa"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
