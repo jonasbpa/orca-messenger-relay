@@ -100,7 +100,9 @@ impl Core {
     /// the short answer timing: Orca folds webhook calls that arrive while a run is starting into
     /// one run that only sees the first body, so taps close together must reach it as one POST,
     /// together with any typed messages still waiting. Answers are not replayed after a crash.
-    pub(crate) fn forward_answer(self: &Arc<Self>, channel: &str, payload: WebhookMessage) {
+    pub(crate) fn forward_answer(self: &Arc<Self>, channel: &str, mut payload: WebhookMessage) {
+        // The same labels as ordinary messages (`quoted.from` is the bot).
+        self.decorate(&mut payload);
         let item = Item {
             channel: channel.into(),
             chat: payload.chat_id.clone(),

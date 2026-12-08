@@ -412,5 +412,27 @@ async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
     relay.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_use_the_configured_bot_label() {
+    let relay = start_relay_with("labels", &[("RELAY_WEBHOOK_BOT_LABEL", "nova")]).await;
+    let (status, sent) = relay
+        .api(
+            "POST",
+            "/v1/send",
+            Some(json!({"channel": "telegram", "chatId": "42", "text": "Deploy?", "buttons": "Yes*|No"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{sent}");
+    let mut tap = Answer::default();
+    tap.chat = Some("42".into());
+    tap.sender = "42".into();
+    tap.message_id = Some(sent["messageId"].as_str().unwrap().into());
+    tap.data = Some("a:0:0".into());
+    relay.mock.sink().answer(tap).await.unwrap();
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls[0].1["quoted"]["from"], "nova");
+    relay.stop().await;
+}
+
 #[allow(dead_code)]
 fn unused(_: HashMap<String, String>, _: SocketAddr) {}
