@@ -395,6 +395,20 @@ async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
     assert_eq!(sent.len(), 2);
     assert_ne!(sent[0], sent[1]);
 
+    // A field named `sticker` becomes the sticker (this connector has none: refused as such).
+    let form = reqwest::multipart::Form::new()
+        .text("request", json!({"channel": "telegram", "chatId": "42"}).to_string())
+        .part("sticker", reqwest::multipart::Part::bytes(&b"RIFF"[..]).file_name("s.webp"));
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/send", relay.base))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let err: Value = res.json().await.unwrap();
+    assert_eq!(err["error"], "unsupported: stickers on telegram (mock)", "{err}");
+
     // A malformed upload leaves nothing behind, and finished ones are removed.
     let form = reqwest::multipart::Form::new()
         .part("file", reqwest::multipart::Part::bytes(&b"x"[..]).file_name("x.bin"));
@@ -431,6 +445,30 @@ async fn answers_use_the_configured_bot_label() {
     relay.mock.sink().answer(tap).await.unwrap();
     let calls = relay.wait_hook(1).await;
     assert_eq!(calls[0].1["quoted"]["from"], "nova");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_attachments_get_download_urls_for_remote_bots() {
+    let relay = start_relay_with("urls", &[("RELAY_PUBLIC_URL", "http://relay.test:7780")]).await;
+    let inbox = relay.dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("photo.jpg"), b"jpeg").unwrap();
+    let mut photo = inbound("1", "");
+    photo.kind = MessageKind::Image;
+    let mut media = relay_connector::Media::new("image/jpeg");
+    media.path = Some(inbox.join("photo.jpg").to_string_lossy().into_owned());
+    photo.media = Some(media);
+    relay.mock.sink().inbound(photo).await.unwrap();
+    relay.wait_hook(1).await;
+    // The owner quotes the bare photo: its file comes from the history, with a URL.
+    let mut reply = inbound("2", "this one");
+    reply.quoted = Some(relay_connector::Quoted::new("1"));
+    relay.mock.sink().inbound(reply).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    let quoted = &calls[1].1["quoted"]["attachments"][0];
+    assert!(quoted["url"].as_str().unwrap().starts_with("http://relay.test:7780/v1/files/"), "{quoted}");
+    assert!(calls[0].1["attachments"][0]["url"].is_string());
     relay.stop().await;
 }
 

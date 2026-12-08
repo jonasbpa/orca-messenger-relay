@@ -224,16 +224,22 @@ impl Api {
         path: &str,
         body: &Value,
         files: &[PathBuf],
+        sticker: Option<&Path>,
     ) -> anyhow::Result<(u16, Value)> {
         let mut form = reqwest::multipart::Form::new().text("request", body.to_string());
-        for (i, f) in files.iter().enumerate() {
+        let parts = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (format!("file{i}"), f.as_path()))
+            .chain(sticker.map(|s| ("sticker".to_string(), s)));
+        for (field, f) in parts {
             let data =
                 tokio::fs::read(f).await.map_err(|e| anyhow::anyhow!("cannot read {}: {e}", f.display()))?;
             let name = f
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "upload.bin".into());
-            form = form.part(format!("file{i}"), reqwest::multipart::Part::bytes(data).file_name(name));
+            form = form.part(field, reqwest::multipart::Part::bytes(data).file_name(name));
         }
         let res = self.auth(self.http.post(format!("{}{path}", self.base)).multipart(form)).send().await?;
         let status = res.status().as_u16();
@@ -334,9 +340,14 @@ pub async fn send(global: &Global, a: SendArgs) -> anyhow::Result<bool> {
     let api = Api::resolve(global, &a.api)?;
     let mut body = send_body(&a)?;
     let files: Vec<PathBuf> = a.files.iter().map(|f| absolute(f)).collect::<anyhow::Result<_>>()?;
-    let upload = !files.is_empty() && (a.upload || !api.is_local());
+    let sticker_file = body.pointer("/sticker/path").and_then(Value::as_str).map(PathBuf::from);
+    let upload = (!files.is_empty() || sticker_file.is_some()) && (a.upload || !api.is_local());
     if upload {
-        return Ok(report(api.post_multipart("/v1/send", &body, &files).await?));
+        // A relay on another machine cannot read local paths: the files and the sticker go along.
+        if sticker_file.is_some() {
+            body.as_object_mut().map(|o| o.remove("sticker"));
+        }
+        return Ok(report(api.post_multipart("/v1/send", &body, &files, sticker_file.as_deref()).await?));
     }
     if !files.is_empty() {
         body["files"] = json!(files);

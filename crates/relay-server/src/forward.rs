@@ -208,7 +208,8 @@ impl Core {
             q.from = self.config.label(&q.from);
         }
         if let Some(base) = &self.config.api.public_url {
-            for a in payload.attachments.iter_mut() {
+            let quoted = payload.quoted.iter_mut().flat_map(|q| q.attachments.iter_mut().flatten());
+            for a in payload.attachments.iter_mut().chain(quoted) {
                 if let Some(id) = file_id(&self.config.inbox_dir, Path::new(&a.path)) {
                     a.url = Some(format!("{base}/v1/files/{id}"));
                 }
