@@ -1,0 +1,22 @@
+//! The orca-relay runtime: configuration, the bot-facing API, webhook delivery with debounce,
+//! the connector host (built-in and external connectors), and voice-note transcription.
+
+mod answers;
+pub mod api;
+pub mod app;
+pub mod audit;
+pub mod config;
+pub mod core;
+pub mod files;
+mod forward;
+pub mod process;
+mod send;
+pub mod stdio;
+#[cfg(feature = "tls")]
+mod tls;
+pub mod transcriber;
+
+pub use app::{RunOptions, build, run};
+pub use config::Config;
+pub use core::{ConnectorFactory, Core, LegacyTelegram, VERSION};
+pub use send::SendError;

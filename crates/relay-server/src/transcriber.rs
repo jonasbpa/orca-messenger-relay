@@ -1,0 +1,190 @@
+//! Local speech-to-text: ffmpeg converts the voice note to 16 kHz mono WAV, whisper.cpp
+//! transcribes it. Both run as child processes without the relay's secrets.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::process::Command;
+use tracing::{info, warn};
+
+use crate::config::TranscriptionConfig;
+use crate::process::{PickedBin, find_on_path, pick_bin, without_secrets};
+
+const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
+const WHISPER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Default)]
+struct Tools {
+    ffmpeg: Option<PathBuf>,
+    whisper: Option<PathBuf>,
+    /// Why transcription cannot run, when it cannot.
+    problem: Option<String>,
+    notes: Vec<String>,
+}
+
+pub struct Transcriber {
+    config: TranscriptionConfig,
+    work_dir: PathBuf,
+}
+
+/// Outcome of one transcription.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Transcript {
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Transcriber {
+    pub fn new(config: TranscriptionConfig, work_dir: PathBuf) -> Self {
+        Self { config, work_dir }
+    }
+
+    /// Logs whether transcription is usable (at start).
+    pub fn report(&self) {
+        let tools = self.tools();
+        for note in &tools.notes {
+            warn!("{note}");
+        }
+        match (&tools.problem, &tools.ffmpeg, &tools.whisper) {
+            (Some(p), _, _) => warn!(
+                "voice notes will NOT be transcribed: {p} (they are forwarded with the audio file and mediaError)"
+            ),
+            (None, Some(f), Some(w)) => {
+                info!("transcription ready (ffmpeg: {}, whisper: {})", f.display(), w.display())
+            }
+            _ => {}
+        }
+    }
+
+    /// Why transcription cannot run right now, if it cannot.
+    pub fn unavailable(&self) -> Option<String> {
+        self.tools().problem
+    }
+
+    fn tools(&self) -> Tools {
+        let c = &self.config;
+        let exists = |p: &Path| p.is_file();
+        let ffmpeg: PickedBin = pick_bin("ffmpeg", Some(c.ffmpeg.as_str()), "ffmpeg", exists, find_on_path);
+        let whisper = pick_bin("whisper.cpp", c.whisper.as_deref(), "whisper-cli", exists, find_on_path);
+        let notes =
+            [&ffmpeg, &whisper].iter().filter(|p| p.bin.is_some()).filter_map(|p| p.note.clone()).collect();
+        let problem = if ffmpeg.bin.is_none() {
+            ffmpeg.note.clone()
+        } else if whisper.bin.is_none() {
+            whisper.note.clone()
+        } else {
+            match &c.model {
+                None => Some("RELAY_WHISPER_MODEL is not set".into()),
+                Some(m) if !Path::new(m).is_file() => Some(format!("whisper model not found at {m}")),
+                Some(_) => None,
+            }
+        };
+        Tools { ffmpeg: ffmpeg.bin, whisper: whisper.bin, problem, notes }
+    }
+
+    /// Transcribes an audio file. Tools are resolved on every call: an upgrade can move them
+    /// while the relay runs.
+    pub async fn transcribe(&self, audio: &Path) -> Transcript {
+        match self.run(audio).await {
+            Ok(text) if text.is_empty() => Transcript::default(),
+            Ok(text) => Transcript { text: Some(text), error: None },
+            Err(e) => {
+                warn!("transcription failed: {e}");
+                Transcript { text: None, error: Some(e) }
+            }
+        }
+    }
+
+    async fn run(&self, audio: &Path) -> Result<String, String> {
+        let tools = self.tools();
+        if let Some(p) = tools.problem {
+            return Err(p);
+        }
+        let (Some(ffmpeg), Some(whisper), Some(model)) =
+            (tools.ffmpeg, tools.whisper, self.config.model.clone())
+        else {
+            return Err("transcription unavailable".into());
+        };
+        let wav = PathBuf::from(format!("{}.16k.wav", audio.display()));
+        let result = async {
+            let convert = run(
+                &ffmpeg,
+                &[
+                    "-loglevel".as_ref(),
+                    "error".as_ref(),
+                    "-y".as_ref(),
+                    "-i".as_ref(),
+                    audio.as_os_str(),
+                    "-ar".as_ref(),
+                    "16000".as_ref(),
+                    "-ac".as_ref(),
+                    "1".as_ref(),
+                    "-c:a".as_ref(),
+                    "pcm_s16le".as_ref(),
+                    wav.as_os_str(),
+                ],
+                &self.work_dir,
+                CONVERT_TIMEOUT,
+            )
+            .await?;
+            if convert.0 != Some(0) {
+                return Err(format!("ffmpeg failed (exit {})", code(convert.0)));
+            }
+            let lang = self.config.language.as_str();
+            let out = run(
+                &whisper,
+                &[
+                    "-m".as_ref(),
+                    model.as_ref(),
+                    "-f".as_ref(),
+                    wav.as_os_str(),
+                    "-l".as_ref(),
+                    lang.as_ref(),
+                    "-nt".as_ref(),
+                    "-np".as_ref(),
+                ],
+                &self.work_dir,
+                WHISPER_TIMEOUT,
+            )
+            .await?;
+            if out.0 != Some(0) {
+                return Err(format!("whisper failed (exit {})", code(out.0)));
+            }
+            Ok(out.1.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&wav).await;
+        result
+    }
+}
+
+fn code(c: Option<i32>) -> String {
+    c.map_or("killed".into(), |c| c.to_string())
+}
+
+/// Runs a program to completion (killed after `timeout`): exit code and stdout.
+async fn run(
+    bin: &Path,
+    args: &[&std::ffi::OsStr],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<(Option<i32>, String), String> {
+    let _ = std::fs::create_dir_all(cwd);
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    without_secrets(&mut cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let child = cmd.spawn().map_err(|e| format!("{} could not start: {e}", bin.display()))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())),
+        Ok(Err(e)) => Err(format!("{} failed: {e}", bin.display())),
+        Err(_) => Err(format!("{} timed out", bin.file_name().unwrap_or_default().to_string_lossy())),
+    }
+}

@@ -1,0 +1,822 @@
+//! Configuration: an optional `relay.toml`, overridden by `RELAY_*` environment variables. Every
+//! variable of the TypeScript relay keeps its name and meaning, so an existing `.env` works.
+//! Secrets can also come from files (`*_file` keys, `RELAY_*_FILE` variables).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+/// How long the bot name, labels and tokens may be.
+const MIN_TOKEN: usize = 32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub bot_name: String,
+    pub state_dir: PathBuf,
+    pub inbox_dir: PathBuf,
+    pub database: PathBuf,
+    pub api: ApiConfig,
+    pub webhook: WebhookConfig,
+    pub debounce: DebounceConfig,
+    pub transcription: TranscriptionConfig,
+    /// Label of the answer-all button when a send asks for one without its own label.
+    pub all_label: String,
+    pub connectors: Vec<ConnectorConfig>,
+    /// Settings that are no longer used (logged at start).
+    pub ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiConfig {
+    pub listen: SocketAddr,
+    /// Bearer token of the bot (send, react, typing, history, files). Unset: the API refuses all.
+    pub token: Option<String>,
+    /// Bearer token for admin endpoints (status, pairing); `token` works too when unset.
+    pub admin_token: Option<String>,
+    pub allow_non_loopback: bool,
+    /// Base URL the bot reaches the relay at (remote setups): attachments get a download `url`.
+    pub public_url: Option<String>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookConfig {
+    pub url: Option<String>,
+    pub token: Option<String>,
+    /// Value written for the bot in `quoted.from` and history `from` (`bot`).
+    pub bot_label: String,
+    /// Value written for the relay's own messages in history `from` (`relay`).
+    pub relay_label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebounceConfig {
+    pub quiet_ms: u64,
+    pub max_wait_ms: u64,
+    pub answer_quiet_ms: u64,
+    pub answer_max_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionConfig {
+    pub ffmpeg: String,
+    pub whisper: Option<String>,
+    pub model: Option<String>,
+    pub language: String,
+    /// Echo each voice note's transcript (or a failure notice) back to the owner.
+    pub echo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectorConfig {
+    /// Instance id (`telegram`, `whatsapp`, ...).
+    pub id: String,
+    /// `telegram`, `whatsapp-rust` (built in) or `external`.
+    pub kind: String,
+    /// The webhook `channel` this connector serves (defaults to the id).
+    pub channel: String,
+    /// External connectors: the program and its arguments.
+    pub command: Vec<String>,
+    pub settings: Value,
+    pub enabled: bool,
+}
+
+impl ConnectorConfig {
+    /// Sender ids the relay accepts from this connector (checked again after the connector).
+    pub fn allowed(&self) -> Vec<String> {
+        let digits_only = self.channel == "whatsapp";
+        let normalize = |s: &str| {
+            let s = s.trim();
+            if digits_only { s.chars().filter(char::is_ascii_digit).collect() } else { s.to_string() }
+        };
+        let list: Vec<String> = match self.settings.get("allowed") {
+            Some(Value::String(s)) => s.split(',').map(normalize).collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => normalize(s),
+                    other => normalize(&other.to_string()),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        list.into_iter().filter(|s| !s.is_empty()).collect()
+    }
+}
+
+// -- file format ----------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConfig {
+    bot_name: Option<String>,
+    state_dir: Option<String>,
+    inbox_dir: Option<String>,
+    database: Option<String>,
+    api: FileApi,
+    webhook: FileWebhook,
+    debounce: FileDebounce,
+    transcription: FileTranscription,
+    questions: FileQuestions,
+    #[serde(rename = "connector")]
+    connectors: Vec<FileConnector>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileApi {
+    listen: Option<String>,
+    token: Option<String>,
+    token_file: Option<String>,
+    admin_token: Option<String>,
+    admin_token_file: Option<String>,
+    allow_non_loopback: Option<bool>,
+    public_url: Option<String>,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileWebhook {
+    url: Option<String>,
+    token: Option<String>,
+    token_file: Option<String>,
+    bot_label: Option<String>,
+    relay_label: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileDebounce {
+    quiet_ms: Option<u64>,
+    max_wait_ms: Option<u64>,
+    answer_quiet_ms: Option<u64>,
+    answer_max_wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileTranscription {
+    ffmpeg: Option<String>,
+    whisper: Option<String>,
+    model: Option<String>,
+    language: Option<String>,
+    echo: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileQuestions {
+    all_label: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct FileConnector {
+    id: String,
+    kind: String,
+    channel: Option<String>,
+    command: Vec<String>,
+    enabled: Option<bool>,
+    settings: Option<toml::Table>,
+}
+
+// -- loading ----------------------------------------------------------------------------------------
+
+/// Environment lookup (the real one, or a map in tests).
+pub type Env = HashMap<String, String>;
+
+pub fn process_env() -> Env {
+    std::env::vars().collect()
+}
+
+struct Errors(Vec<String>);
+
+impl Errors {
+    fn add(&mut self, key: &str, message: impl std::fmt::Display) {
+        self.0.push(format!("{key}: {message}"));
+    }
+}
+
+fn env_str(env: &Env, key: &str) -> Option<String> {
+    env.get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// A secret from `KEY`, or from the file named by `KEY_FILE`.
+fn env_secret(env: &Env, key: &str, errors: &mut Errors) -> Option<String> {
+    if let Some(v) = env_str(env, key) {
+        return Some(v);
+    }
+    let file = env_str(env, &format!("{key}_FILE"))?;
+    read_secret(&file).map_err(|e| errors.add(&format!("{key}_FILE"), e)).ok()
+}
+
+fn read_secret(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("cannot read {path}: {e}"))
+}
+
+/// true/false, 1/0, yes/no, on/off; empty means unset.
+fn parse_flag(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "y" | "enabled" => Some(true),
+        "false" | "0" | "no" | "off" | "n" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_flag(env: &Env, key: &str, errors: &mut Errors) -> Option<bool> {
+    let v = env_str(env, key)?;
+    parse_flag(&v).or_else(|| {
+        errors.add(key, "expected true or false");
+        None
+    })
+}
+
+fn env_ms(env: &Env, key: &str, errors: &mut Errors) -> Option<u64> {
+    let v = env_str(env, key)?;
+    v.parse::<u64>().map_err(|_| errors.add(key, "expected a non-negative integer (milliseconds)")).ok()
+}
+
+fn absolute(base: &Path, p: &str) -> PathBuf {
+    let p = Path::new(p);
+    if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
+}
+
+fn is_loopback(addr: &SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+fn valid_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
+}
+
+/// Reads `relay.toml` (if given) and the environment into a validated configuration. Relative
+/// paths resolve against `cwd`. Errors name every invalid setting.
+pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
+    let fc: FileConfig = match file {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?
+        }
+        None => FileConfig::default(),
+    };
+    let mut errors = Errors(Vec::new());
+    let mut ignored = Vec::new();
+
+    let bot_name = env_str(env, "RELAY_BOT_NAME").or(fc.bot_name).unwrap_or_else(|| "The bot".into());
+    let bot_name = bot_name.trim().to_string();
+    if bot_name.is_empty() || bot_name.chars().count() > 64 {
+        errors.add("RELAY_BOT_NAME", "must be 1-64 characters");
+    }
+
+    let state_dir =
+        absolute(cwd, &env_str(env, "RELAY_STATE_DIR").or(fc.state_dir).unwrap_or_else(|| "data".into()));
+    let inbox_dir = env_str(env, "RELAY_INBOX_DIR")
+        .or(fc.inbox_dir)
+        .map_or_else(|| state_dir.join("inbox"), |p| absolute(cwd, &p));
+    let database = env_str(env, "RELAY_DATABASE")
+        .or(fc.database)
+        .map_or_else(|| state_dir.join("relay.db"), |p| absolute(&state_dir, &p));
+
+    // API.
+    let host = env_str(env, "RELAY_HOST");
+    let port = env_str(env, "RELAY_PORT");
+    let listen = match (fc.api.listen, host, port) {
+        (listen, None, None) => listen.unwrap_or_else(|| "127.0.0.1:7780".into()),
+        (listen, host, port) => {
+            let from_file: Option<SocketAddr> = listen.as_deref().and_then(|l| l.parse().ok());
+            let host = host.unwrap_or_else(|| from_file.map_or("127.0.0.1".into(), |a| a.ip().to_string()));
+            let port = port.unwrap_or_else(|| from_file.map_or("7780".into(), |a| a.port().to_string()));
+            let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
+            if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+        }
+    };
+    let listen: SocketAddr = listen.parse().unwrap_or_else(|_| {
+        errors.add("RELAY_HOST/RELAY_PORT", format!("invalid listen address {listen}"));
+        SocketAddr::from(([127, 0, 0, 1], 7780))
+    });
+    let allow_non_loopback =
+        env_flag(env, "RELAY_ALLOW_NON_LOOPBACK", &mut errors).or(fc.api.allow_non_loopback).unwrap_or(false);
+    let tls_cert = env_str(env, "RELAY_TLS_CERT").or(fc.api.tls_cert).map(|p| absolute(cwd, &p));
+    let tls_key = env_str(env, "RELAY_TLS_KEY").or(fc.api.tls_key).map(|p| absolute(cwd, &p));
+    if tls_cert.is_some() != tls_key.is_some() {
+        errors.add("RELAY_TLS_CERT/RELAY_TLS_KEY", "give both the certificate and the key");
+    }
+    if !is_loopback(&listen) && !allow_non_loopback {
+        errors.add(
+            "RELAY_HOST",
+            "must be a loopback address (set RELAY_ALLOW_NON_LOOPBACK=true to listen on a private network)",
+        );
+    }
+    let file_secret = |inline: Option<String>, file: Option<String>, key: &str, errors: &mut Errors| {
+        inline.or_else(|| file.and_then(|f| read_secret(&f).map_err(|e| errors.add(key, e)).ok()))
+    };
+    let token = env_secret(env, "RELAY_API_TOKEN", &mut errors)
+        .or_else(|| file_secret(fc.api.token, fc.api.token_file, "api.token_file", &mut errors));
+    let admin_token = env_secret(env, "RELAY_ADMIN_TOKEN", &mut errors).or_else(|| {
+        file_secret(fc.api.admin_token, fc.api.admin_token_file, "api.admin_token_file", &mut errors)
+    });
+    for (key, t) in [("RELAY_API_TOKEN", &token), ("RELAY_ADMIN_TOKEN", &admin_token)] {
+        if t.as_ref().is_some_and(|t| t.len() < MIN_TOKEN) {
+            errors.add(key, format!("must be at least {MIN_TOKEN} characters"));
+        }
+    }
+    let public_url =
+        env_str(env, "RELAY_PUBLIC_URL").or(fc.api.public_url).map(|u| u.trim_end_matches('/').to_string());
+    if public_url.as_deref().is_some_and(|u| !valid_url(u)) {
+        errors.add("RELAY_PUBLIC_URL", "must be an http(s) URL");
+    }
+
+    // Webhook.
+    let webhook_url = env_str(env, "RELAY_WEBHOOK_URL").or(fc.webhook.url);
+    if webhook_url.as_deref().is_some_and(|u| !valid_url(u)) {
+        errors.add("RELAY_WEBHOOK_URL", "must be an http(s) URL");
+    }
+    let webhook_token = env_secret(env, "RELAY_WEBHOOK_TOKEN", &mut errors)
+        .or_else(|| file_secret(fc.webhook.token, fc.webhook.token_file, "webhook.token_file", &mut errors));
+    let label = |key: &str, file: Option<String>, default: &str, errors: &mut Errors| {
+        let v = env_str(env, key).or(file).unwrap_or_else(|| default.into());
+        if v.is_empty() || v.len() > 64 {
+            errors.add(key, "must be 1-64 characters");
+        }
+        v
+    };
+    let bot_label = label("RELAY_WEBHOOK_BOT_LABEL", fc.webhook.bot_label, "bot", &mut errors);
+    let relay_label = label("RELAY_WEBHOOK_RELAY_LABEL", fc.webhook.relay_label, "relay", &mut errors);
+
+    // Debounce: the cap is never shorter than the quiet time.
+    let quiet_ms = env_ms(env, "RELAY_DEBOUNCE_MS", &mut errors).or(fc.debounce.quiet_ms).unwrap_or(8_000);
+    let max_wait_ms =
+        env_ms(env, "RELAY_DEBOUNCE_MAX_WAIT_MS", &mut errors).or(fc.debounce.max_wait_ms).unwrap_or(30_000);
+    let answer_quiet_ms =
+        env_ms(env, "RELAY_ANSWER_DEBOUNCE_MS", &mut errors).or(fc.debounce.answer_quiet_ms).unwrap_or(3_000);
+    let answer_max_wait_ms = env_ms(env, "RELAY_ANSWER_DEBOUNCE_MAX_WAIT_MS", &mut errors)
+        .or(fc.debounce.answer_max_wait_ms)
+        .unwrap_or(10_000);
+    let debounce = DebounceConfig {
+        quiet_ms,
+        max_wait_ms: max_wait_ms.max(quiet_ms),
+        answer_quiet_ms,
+        answer_max_wait_ms: answer_max_wait_ms.max(answer_quiet_ms),
+    };
+
+    let transcription = TranscriptionConfig {
+        ffmpeg: env_str(env, "RELAY_FFMPEG_BIN")
+            .or(fc.transcription.ffmpeg)
+            .unwrap_or_else(|| "ffmpeg".into()),
+        whisper: env_str(env, "RELAY_WHISPER_BIN").or(fc.transcription.whisper),
+        model: env_str(env, "RELAY_WHISPER_MODEL").or(fc.transcription.model),
+        language: env_str(env, "RELAY_WHISPER_LANG")
+            .or(fc.transcription.language)
+            .unwrap_or_else(|| "auto".into()),
+        echo: env_flag(env, "RELAY_TRANSCRIPT_ECHO", &mut errors).or(fc.transcription.echo).unwrap_or(true),
+    };
+
+    let all_label = env_str(env, "RELAY_TELEGRAM_ALL_LABEL")
+        .or(fc.questions.all_label)
+        .unwrap_or_else(|| relay_core::questions::DEFAULT_ALL_LABEL.into());
+    if all_label.is_empty() || all_label.chars().count() > 60 {
+        errors.add("RELAY_TELEGRAM_ALL_LABEL", "must be 1-60 characters");
+    }
+
+    // Connectors from the file.
+    let mut connectors: Vec<ConnectorConfig> = Vec::new();
+    for (i, c) in fc.connectors.into_iter().enumerate() {
+        let at = format!("connector[{i}]");
+        if c.id.is_empty() || !c.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+            errors.add(&format!("{at}.id"), "must be letters, digits, - or _");
+        }
+        if !matches!(c.kind.as_str(), "telegram" | "whatsapp-rust" | "external") {
+            errors.add(&format!("{at}.kind"), "must be telegram, whatsapp-rust or external");
+        }
+        if c.kind == "external" && c.command.is_empty() {
+            errors.add(&format!("{at}.command"), "an external connector needs a command");
+        }
+        let settings =
+            c.settings.map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).unwrap_or_else(|| json!({}));
+        connectors.push(ConnectorConfig {
+            channel: c.channel.unwrap_or_else(|| default_channel(&c.kind, &c.id)),
+            id: c.id,
+            kind: c.kind,
+            command: c.command,
+            settings,
+            enabled: c.enabled.unwrap_or(true),
+        });
+    }
+
+    apply_telegram_env(env, &mut connectors, &mut errors);
+    apply_whatsapp_env(env, &mut connectors, &mut errors);
+
+    let mut seen = std::collections::HashSet::new();
+    for c in connectors.iter().filter(|c| c.enabled) {
+        if !seen.insert(c.channel.clone()) {
+            errors.add("connector", format!("two enabled connectors serve the channel {}", c.channel));
+        }
+    }
+
+    for key in ["RELAY_BRIDGE_URL", "RELAY_BRIDGE_TOKEN", "RELAY_BRIDGE_ADDR", "RELAY_BRIDGE_INBOUND_URL"] {
+        if env_str(env, key).is_some() {
+            ignored.push(format!("{key} (wa-bridge is now a connector the relay starts itself)"));
+        }
+    }
+
+    if !errors.0.is_empty() {
+        return Err(format!("Invalid configuration:\n  {}", errors.0.join("\n  ")));
+    }
+    Ok(Config {
+        bot_name,
+        state_dir,
+        inbox_dir,
+        database,
+        api: ApiConfig { listen, token, admin_token, allow_non_loopback, public_url, tls_cert, tls_key },
+        webhook: WebhookConfig { url: webhook_url, token: webhook_token, bot_label, relay_label },
+        debounce,
+        transcription,
+        all_label,
+        connectors,
+        ignored,
+    })
+}
+
+fn default_channel(kind: &str, id: &str) -> String {
+    match kind {
+        "telegram" => "telegram".into(),
+        "whatsapp-rust" => "whatsapp".into(),
+        _ => id.into(),
+    }
+}
+
+fn settings_mut(c: &mut ConnectorConfig) -> &mut Map<String, Value> {
+    if !c.settings.is_object() {
+        c.settings = json!({});
+    }
+    c.settings.as_object_mut().expect("settings is an object")
+}
+
+/// `RELAY_TELEGRAM_*`: configure (or create) the Telegram connector.
+fn apply_telegram_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: &mut Errors) {
+    let token = env_secret(env, "RELAY_TELEGRAM_BOT_TOKEN", errors);
+    let users = env_str(env, "RELAY_TELEGRAM_ALLOWED_USERS");
+    let api_url = env_str(env, "RELAY_TELEGRAM_API_URL");
+    if let Some(u) = &api_url
+        && !valid_url(u)
+    {
+        errors.add("RELAY_TELEGRAM_API_URL", "must be an http(s) URL");
+    }
+    let existing = connectors.iter().position(|c| c.kind == "telegram");
+    if existing.is_none() && token.is_none() {
+        return;
+    }
+    let index = existing.unwrap_or_else(|| {
+        connectors.push(ConnectorConfig {
+            id: "telegram".into(),
+            kind: "telegram".into(),
+            channel: "telegram".into(),
+            command: Vec::new(),
+            settings: json!({}),
+            enabled: true,
+        });
+        connectors.len() - 1
+    });
+    let s = settings_mut(&mut connectors[index]);
+    if let Some(t) = token {
+        s.insert("token".into(), Value::String(t));
+    }
+    if let Some(u) = users {
+        let ids: Vec<Value> = u
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .map(|v| Value::String(v.into()))
+            .collect();
+        s.insert("allowed".into(), Value::Array(ids));
+    }
+    if let Some(u) = api_url {
+        s.insert("apiUrl".into(), Value::String(u.trim_end_matches('/').into()));
+    }
+    if !s.get("token").is_some_and(|t| t.as_str().is_some_and(|t| !t.is_empty())) {
+        errors.add("RELAY_TELEGRAM_BOT_TOKEN", "the telegram connector needs a bot token");
+    }
+}
+
+/// `RELAY_WHATSAPP_ENABLED` / `RELAY_ALLOWED_NUMBERS`: configure (or create) the WhatsApp
+/// connector (the whatsmeow connector unless `RELAY_WHATSAPP_CONNECTOR` says otherwise).
+fn apply_whatsapp_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: &mut Errors) {
+    let enabled = env_flag(env, "RELAY_WHATSAPP_ENABLED", errors);
+    let numbers: Option<Vec<String>> = env_str(env, "RELAY_ALLOWED_NUMBERS").map(|raw| {
+        raw.split(',')
+            .map(|n| n.chars().filter(char::is_ascii_digit).collect::<String>())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    let existing = connectors.iter().position(|c| c.channel == "whatsapp");
+    if enabled == Some(false) {
+        if let Some(i) = existing {
+            connectors[i].enabled = false;
+        }
+        return;
+    }
+    if existing.is_none() && numbers.as_ref().is_none_or(Vec::is_empty) {
+        if enabled == Some(true) {
+            errors.add(
+                "RELAY_ALLOWED_NUMBERS",
+                "must list at least one phone number while WhatsApp is enabled",
+            );
+        }
+        return;
+    }
+    let index = existing.unwrap_or_else(|| {
+        let (kind, command) = match env_str(env, "RELAY_WHATSAPP_CONNECTOR").as_deref() {
+            Some("whatsapp-rust") => ("whatsapp-rust", Vec::new()),
+            Some("whatsmeow") | None => ("external", vec!["whatsmeow-connector".to_string()]),
+            Some(other) => ("external", other.split_whitespace().map(String::from).collect()),
+        };
+        connectors.push(ConnectorConfig {
+            id: "whatsapp".into(),
+            kind: kind.into(),
+            channel: "whatsapp".into(),
+            command,
+            settings: json!({}),
+            enabled: true,
+        });
+        connectors.len() - 1
+    });
+    let c = &mut connectors[index];
+    c.enabled = true;
+    let s = settings_mut(c);
+    if let Some(n) = numbers {
+        s.insert("allowed".into(), Value::Array(n.into_iter().map(Value::String).collect()));
+    }
+    if let Some(db) = env_str(env, "RELAY_WA_DB") {
+        s.insert("db".into(), Value::String(db));
+    }
+}
+
+impl Config {
+    /// The webhook label for a stored sender value (`bot`, `relay`, `owner`).
+    pub fn label(&self, from: &str) -> String {
+        match from {
+            "bot" => self.webhook.bot_label.clone(),
+            "relay" => self.webhook.relay_label.clone(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Whether the API is served on a loopback address.
+    pub fn loopback(&self) -> bool {
+        is_loopback(&self.api.listen)
+    }
+
+    /// Effective configuration with secrets masked (`orca-relay config check`).
+    pub fn masked(&self) -> Value {
+        let mask = |s: &Option<String>| s.as_ref().map(|_| "********");
+        let connectors: Vec<Value> = self
+            .connectors
+            .iter()
+            .map(|c| {
+                let mut settings = c.settings.clone();
+                if let Some(obj) = settings.as_object_mut() {
+                    for (k, v) in obj.iter_mut() {
+                        let k = k.to_ascii_lowercase();
+                        if k.contains("token") || k.contains("secret") || k.contains("password") || k.contains("key") {
+                            *v = json!("********");
+                        }
+                    }
+                }
+                json!({"id": c.id, "kind": c.kind, "channel": c.channel, "command": c.command, "enabled": c.enabled, "settings": settings})
+            })
+            .collect();
+        json!({
+            "botName": self.bot_name,
+            "stateDir": self.state_dir,
+            "inboxDir": self.inbox_dir,
+            "database": self.database,
+            "api": {
+                "listen": self.api.listen.to_string(),
+                "token": mask(&self.api.token),
+                "adminToken": mask(&self.api.admin_token),
+                "allowNonLoopback": self.api.allow_non_loopback,
+                "publicUrl": self.api.public_url,
+                "tls": self.api.tls_cert.is_some(),
+            },
+            "webhook": {
+                "url": self.webhook.url.as_ref().map(|_| "(set)"),
+                "token": mask(&self.webhook.token),
+                "botLabel": self.webhook.bot_label,
+                "relayLabel": self.webhook.relay_label,
+            },
+            "debounce": {
+                "quietMs": self.debounce.quiet_ms,
+                "maxWaitMs": self.debounce.max_wait_ms,
+                "answerQuietMs": self.debounce.answer_quiet_ms,
+                "answerMaxWaitMs": self.debounce.answer_max_wait_ms,
+            },
+            "transcription": {
+                "ffmpeg": self.transcription.ffmpeg,
+                "whisper": self.transcription.whisper,
+                "model": self.transcription.model,
+                "language": self.transcription.language,
+                "echo": self.transcription.echo,
+            },
+            "allLabel": self.all_label,
+            "connectors": connectors,
+        })
+    }
+}
+
+/// Reads `KEY=VALUE` lines of a `.env` file (comments, `export`, single or double quotes) into
+/// the environment map, without overriding variables that are already set.
+pub fn merge_dotenv(text: &str, env: &mut Env) {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || env.contains_key(key) {
+            continue;
+        }
+        let value = value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value[1..value.len() - 1].to_string()
+        } else {
+            // Unquoted: a ` #` starts a comment.
+            value.split(" #").next().unwrap_or("").trim().to_string()
+        };
+        env.insert(key.to_string(), value);
+    }
+}
+
+/// Whether an IP is a loopback address (exported for `doctor`).
+pub fn ip_is_loopback(ip: IpAddr) -> bool {
+    ip.is_loopback()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Env {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn cwd() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn defaults_match_the_typescript_relay() {
+        let c = load(None, &env(&[]), &cwd()).unwrap();
+        assert_eq!(c.api.listen.to_string(), "127.0.0.1:7780");
+        assert_eq!(c.bot_name, "The bot");
+        assert_eq!(c.state_dir, cwd().join("data"));
+        assert_eq!(c.inbox_dir, cwd().join("data").join("inbox"));
+        assert_eq!(c.database, cwd().join("data").join("relay.db"));
+        assert_eq!(
+            c.debounce,
+            DebounceConfig {
+                quiet_ms: 8_000,
+                max_wait_ms: 30_000,
+                answer_quiet_ms: 3_000,
+                answer_max_wait_ms: 10_000
+            }
+        );
+        assert!(c.transcription.echo);
+        assert_eq!(c.transcription.language, "auto");
+        assert_eq!(c.all_label, "All recommended");
+        assert!(c.connectors.is_empty());
+    }
+
+    #[test]
+    fn maps_the_old_environment() {
+        let c = load(
+            None,
+            &env(&[
+                ("RELAY_PORT", "7790"),
+                ("RELAY_API_TOKEN", TOKEN),
+                ("RELAY_WEBHOOK_URL", "http://127.0.0.1:9/hook"),
+                ("RELAY_DEBOUNCE_MS", "40000"),
+                ("RELAY_TRANSCRIPT_ECHO", "off"),
+                ("RELAY_TELEGRAM_BOT_TOKEN", "123:abc"),
+                ("RELAY_TELEGRAM_ALLOWED_USERS", "42, x, 7"),
+                ("RELAY_ALLOWED_NUMBERS", "+1 (555) 123-4567"),
+                ("RELAY_BRIDGE_TOKEN", TOKEN),
+            ]),
+            &cwd(),
+        )
+        .unwrap();
+        assert_eq!(c.api.listen.port(), 7790);
+        assert_eq!(c.debounce.max_wait_ms, 40_000);
+        assert!(!c.transcription.echo);
+        let tg = c.connectors.iter().find(|c| c.kind == "telegram").unwrap();
+        assert_eq!(tg.allowed(), vec!["42", "7"]);
+        assert_eq!(tg.settings["token"], "123:abc");
+        let wa = c.connectors.iter().find(|c| c.channel == "whatsapp").unwrap();
+        assert_eq!(wa.kind, "external");
+        assert_eq!(wa.command, vec!["whatsmeow-connector"]);
+        assert_eq!(wa.allowed(), vec!["15551234567"]);
+        assert_eq!(c.ignored.len(), 1);
+    }
+
+    #[test]
+    fn refuses_invalid_values_naming_them() {
+        let err = load(
+            None,
+            &env(&[
+                ("RELAY_HOST", "0.0.0.0"),
+                ("RELAY_API_TOKEN", "short"),
+                ("RELAY_WEBHOOK_URL", "not a url"),
+                ("RELAY_DEBOUNCE_MS", "-1"),
+                ("RELAY_WHATSAPP_ENABLED", "true"),
+            ]),
+            &cwd(),
+        )
+        .unwrap_err();
+        for key in [
+            "RELAY_HOST",
+            "RELAY_API_TOKEN",
+            "RELAY_WEBHOOK_URL",
+            "RELAY_DEBOUNCE_MS",
+            "RELAY_ALLOWED_NUMBERS",
+        ] {
+            assert!(err.contains(key), "{key} missing from {err}");
+        }
+    }
+
+    #[test]
+    fn whatsapp_can_be_turned_off() {
+        let c =
+            load(None, &env(&[("RELAY_WHATSAPP_ENABLED", "false"), ("RELAY_ALLOWED_NUMBERS", "1")]), &cwd())
+                .unwrap();
+        assert!(c.connectors.is_empty());
+    }
+
+    #[test]
+    fn reads_the_toml_file_with_env_overrides() {
+        let dir = std::env::temp_dir().join(format!("relay-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("relay.toml");
+        std::fs::write(dir.join("token.txt"), format!("{TOKEN}\n")).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                r#"
+bot_name = "Nova"
+state_dir = "state"
+[api]
+listen = "127.0.0.1:7781"
+token_file = "{}"
+[webhook]
+url = "https://example.invalid/hook"
+bot_label = "nova"
+[[connector]]
+id = "wa"
+kind = "external"
+channel = "whatsapp"
+command = ["node", "connectors/baileys/src/main.js"]
+[connector.settings]
+allowed = ["15551234567"]
+"#,
+                dir.join("token.txt").display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let c = load(Some(&file), &env(&[("RELAY_BOT_NAME", "Override")]), &dir).unwrap();
+        assert_eq!(c.bot_name, "Override");
+        assert_eq!(c.state_dir, dir.join("state"));
+        assert_eq!(c.api.token.as_deref(), Some(TOKEN));
+        assert_eq!(c.api.listen.port(), 7781);
+        assert_eq!(c.label("bot"), "nova");
+        assert_eq!(c.connectors[0].allowed(), vec!["15551234567"]);
+        assert_eq!(c.masked()["api"]["token"], "********");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_dotenv_files() {
+        let mut e = env(&[("RELAY_PORT", "1")]);
+        merge_dotenv(
+            "# comment\nRELAY_PORT=2\nexport RELAY_BOT_NAME=\"Nova Bot\"\nRELAY_X=a # note\nEMPTY=\n",
+            &mut e,
+        );
+        assert_eq!(e["RELAY_PORT"], "1");
+        assert_eq!(e["RELAY_BOT_NAME"], "Nova Bot");
+        assert_eq!(e["RELAY_X"], "a");
+        assert_eq!(e["EMPTY"], "");
+    }
+}

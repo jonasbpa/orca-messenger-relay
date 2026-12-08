@@ -1,0 +1,344 @@
+//! External connectors: child processes speaking JSON-RPC over stdio. [`StdioConnector`]
+//! implements the same [`Connector`] trait as the built-ins, so the rest of the relay does not
+//! know the difference. It restarts a connector that exits (1 s doubling to 60 s, reset after
+//! 5 minutes up).
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use relay_connector::rpc::{Incoming, RpcPeer};
+use relay_connector::{
+    Answer, AuditEvent, Command, CommandResult, Connector, ConnectorContext, ConnectorError, ConnectorState,
+    Inbound, InitializeResult, LogLine, Pairing, Status,
+};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command as Process};
+use tokio::sync::{Mutex, mpsc};
+use tracing::{debug, error, info, warn};
+
+use crate::process::{find_on_path, without_secrets};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Uploads to a platform can take a while.
+const CALL_TIMEOUT: Duration = Duration::from_secs(180);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const STABLE_AFTER: Duration = Duration::from_secs(5 * 60);
+
+struct Running {
+    peer: RpcPeer,
+    child: Child,
+}
+
+pub struct StdioConnector {
+    id: String,
+    command: Vec<String>,
+    base_dir: PathBuf,
+    current: Arc<Mutex<Option<Running>>>,
+    peer: Arc<std::sync::Mutex<Option<RpcPeer>>>,
+    stopping: Arc<AtomicBool>,
+    /// Lines on stdout that were not JSON-RPC (the conformance suite fails on any).
+    pub invalid_lines: Arc<AtomicU64>,
+}
+
+impl StdioConnector {
+    /// `command[0]` is resolved next to the relay binary, then against `base_dir`, then on PATH.
+    pub fn new(id: &str, command: Vec<String>, base_dir: PathBuf) -> Self {
+        Self {
+            id: id.into(),
+            command,
+            base_dir,
+            current: Arc::default(),
+            peer: Arc::default(),
+            stopping: Arc::default(),
+            invalid_lines: Arc::default(),
+        }
+    }
+
+    fn peer(&self) -> Option<RpcPeer> {
+        self.peer.lock().ok()?.clone()
+    }
+}
+
+/// Finds the program of an external connector.
+pub fn resolve_program(program: &str, base_dir: &Path) -> PathBuf {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if program.contains(['/', '\\']) {
+        return base_dir.join(path);
+    }
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        for name in [format!("{program}{exe_suffix}"), program.to_string()] {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    find_on_path(program).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Starts the process and runs the handshake.
+async fn launch(
+    id: &str,
+    command: &[String],
+    base_dir: &Path,
+    ctx: &ConnectorContext,
+    invalid: Arc<AtomicU64>,
+) -> Result<(Running, InitializeResult), ConnectorError> {
+    let program = command.first().ok_or_else(|| ConnectorError::invalid("empty connector command"))?;
+    let program = resolve_program(program, base_dir);
+    let mut cmd = Process::new(&program);
+    cmd.args(&command[1..])
+        .current_dir(base_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    without_secrets(&mut cmd);
+    if ctx.params.conformance {
+        cmd.env("RELAY_CONFORMANCE", "1");
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn().map_err(|e| {
+        ConnectorError::failed(format!("connector {id}: cannot start {}: {e}", program.display()))
+    })?;
+    let stdin = child.stdin.take().ok_or_else(|| ConnectorError::failed("no stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| ConnectorError::failed("no stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| ConnectorError::failed("no stderr"))?;
+    let peer = RpcPeer::new(stdin);
+
+    // stderr → the relay's log.
+    let tag = id.to_string();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = line.trim_end();
+            if !line.is_empty() {
+                info!(target: "connector", "[{tag}] {line}");
+            }
+        }
+    });
+
+    // Requests from the connector are served in order by one worker, so inbound messages keep
+    // their order; the reader itself never blocks on the relay.
+    let (requests, mut queue) = mpsc::unbounded_channel::<(Value, String, Value)>();
+    let worker_peer = peer.clone();
+    let worker_ctx = ctx.clone();
+    tokio::spawn(async move {
+        while let Some((rid, method, params)) = queue.recv().await {
+            let result = serve(&worker_ctx, &method, params).await;
+            let _ = worker_peer.respond(rid, result).await;
+        }
+    });
+    let reader_peer = peer.clone();
+    let reader_ctx = ctx.clone();
+    let tag = id.to_string();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match reader_peer.handle_line(&line) {
+                Incoming::Request { id: rid, method, params } => {
+                    let _ = requests.send((rid, method, params));
+                }
+                Incoming::Notification { method, params } => notify(&reader_ctx, &method, params).await,
+                Incoming::Response => {}
+                Incoming::Invalid(_) => {
+                    invalid.fetch_add(1, Ordering::Relaxed);
+                    warn!("[{tag}] connector wrote a line that is not JSON-RPC on stdout (ignored)");
+                }
+            }
+        }
+        reader_peer.close().await;
+    });
+
+    let params = serde_json::to_value(&ctx.params).unwrap_or(Value::Null);
+    let result = peer.request("initialize", params, HANDSHAKE_TIMEOUT).await;
+    let result = match result {
+        Ok(v) => serde_json::from_value::<InitializeResult>(v)
+            .map_err(|e| ConnectorError::failed(format!("connector {id}: invalid initialize result: {e}")))?,
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(ConnectorError::failed(format!("connector {id}: handshake failed: {e}")));
+        }
+    };
+    if relay_connector::negotiate(&result.protocol).is_none() {
+        let _ = child.start_kill();
+        return Err(ConnectorError::failed(format!(
+            "connector {id} speaks protocol {} (this relay speaks {})",
+            result.protocol,
+            relay_connector::PROTOCOL_VERSION
+        )));
+    }
+    let _ = peer.notify("initialized", Value::Object(Default::default())).await;
+    Ok((Running { peer, child }, result))
+}
+
+/// A request from the connector.
+async fn serve(ctx: &ConnectorContext, method: &str, params: Value) -> Result<Value, ConnectorError> {
+    fn to_value<T: serde::Serialize>(v: Result<T, ConnectorError>) -> Result<Value, ConnectorError> {
+        v.map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+    }
+    match method {
+        "inbound" => {
+            let message: Inbound = serde_json::from_value(params)
+                .map_err(|e| ConnectorError::invalid(format!("inbound: {e}")))?;
+            to_value(ctx.events.inbound(message).await)
+        }
+        "answer" => {
+            let answer: Answer = serde_json::from_value(params)
+                .map_err(|e| ConnectorError::invalid(format!("answer: {e}")))?;
+            to_value(ctx.events.answer(answer).await)
+        }
+        other => Err(ConnectorError::new(
+            relay_connector::ErrorKind::MethodNotFound,
+            format!("method not found: {other}"),
+        )),
+    }
+}
+
+async fn notify(ctx: &ConnectorContext, method: &str, params: Value) {
+    match method {
+        "status" => {
+            if let Ok(s) = serde_json::from_value::<Status>(params) {
+                ctx.events.status(s).await;
+            }
+        }
+        "pairing" => {
+            if let Ok(p) = serde_json::from_value::<Pairing>(params) {
+                ctx.events.pairing(p).await;
+            }
+        }
+        "log" => {
+            if let Ok(l) = serde_json::from_value::<LogLine>(params) {
+                ctx.events.log(&l.level, l.message).await;
+            }
+        }
+        "audit" => {
+            if let Ok(a) = serde_json::from_value::<AuditEvent>(params) {
+                ctx.events.audit(a).await;
+            }
+        }
+        other => debug!("ignored connector notification {other}"),
+    }
+}
+
+#[async_trait]
+impl Connector for StdioConnector {
+    fn kind(&self) -> &str {
+        "external"
+    }
+
+    async fn start(&self, ctx: ConnectorContext) -> Result<InitializeResult, ConnectorError> {
+        let (running, result) =
+            launch(&self.id, &self.command, &self.base_dir, &ctx, self.invalid_lines.clone()).await?;
+        *self.peer.lock().map_err(|_| ConnectorError::failed("poisoned"))? = Some(running.peer.clone());
+        *self.current.lock().await = Some(running);
+
+        // Supervisor: restart the connector when it exits.
+        let (id, command, base_dir) = (self.id.clone(), self.command.clone(), self.base_dir.clone());
+        let (current, peer_slot, stopping, invalid) =
+            (self.current.clone(), self.peer.clone(), self.stopping.clone(), self.invalid_lines.clone());
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            let mut started = Instant::now();
+            loop {
+                // Wait for the current process to exit (polling keeps the child in `current`
+                // so shutdown can reach it).
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let mut guard = current.lock().await;
+                    match guard.as_mut() {
+                        None => return,
+                        Some(r) => match r.child.try_wait() {
+                            Ok(Some(status)) => {
+                                guard.take();
+                                if !stopping.load(Ordering::SeqCst) {
+                                    error!("connector {id} exited ({status})");
+                                }
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                guard.take();
+                                break;
+                            }
+                        },
+                    }
+                }
+                if let Ok(mut p) = peer_slot.lock() {
+                    p.take();
+                }
+                if stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                ctx.events
+                    .status(Status::new(
+                        ConnectorState::Disconnected,
+                        Some("connector process exited".into()),
+                    ))
+                    .await;
+                if started.elapsed() >= STABLE_AFTER {
+                    backoff = Duration::from_secs(1);
+                }
+                loop {
+                    warn!("restarting connector {id} in {}s", backoff.as_secs());
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    if stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match launch(&id, &command, &base_dir, &ctx, invalid.clone()).await {
+                        Ok((running, _)) => {
+                            if let Ok(mut p) = peer_slot.lock() {
+                                *p = Some(running.peer.clone());
+                            }
+                            *current.lock().await = Some(running);
+                            started = Instant::now();
+                            break;
+                        }
+                        Err(e) => error!("{e}"),
+                    }
+                }
+            }
+        });
+        Ok(result)
+    }
+
+    async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
+        let peer = self
+            .peer()
+            .ok_or_else(|| ConnectorError::not_connected(format!("connector {} is not running", self.id)))?;
+        let value = peer.request(command.method(), command.params(), CALL_TIMEOUT).await?;
+        CommandResult::from_value(&command, value).map_err(|e| {
+            ConnectorError::failed(format!("connector {}: invalid {} result: {e}", self.id, command.method()))
+        })
+    }
+
+    async fn shutdown(&self) -> Result<(), ConnectorError> {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(peer) = self.peer() {
+            let _ = peer.request("shutdown", Value::Object(Default::default()), SHUTDOWN_TIMEOUT).await;
+            peer.close().await;
+        }
+        if let Some(mut running) = self.current.lock().await.take()
+            && tokio::time::timeout(SHUTDOWN_TIMEOUT, running.child.wait()).await.is_err()
+        {
+            warn!("connector {} did not exit in time; killing it", self.id);
+            let _ = running.child.kill().await;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,92 @@
+//! Runs the relay: store, connectors, replay of what a previous run left, the API, and a clean
+//! stop (open batches flushed, connectors shut down).
+
+use std::future::Future;
+use std::sync::Arc;
+
+use anyhow::Context;
+use relay_store::Store;
+use tracing::{info, warn};
+
+use crate::api::router;
+use crate::config::Config;
+use crate::core::{ConnectorFactory, Core, LegacyTelegram};
+
+pub struct RunOptions {
+    pub factory: ConnectorFactory,
+    pub legacy_telegram: Option<LegacyTelegram>,
+}
+
+/// Runs until `shutdown` resolves.
+pub async fn run(
+    config: Config,
+    options: RunOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    for setting in &config.ignored {
+        warn!("ignored setting {setting}");
+    }
+    std::fs::create_dir_all(&config.state_dir)
+        .with_context(|| format!("cannot create {}", config.state_dir.display()))?;
+    std::fs::create_dir_all(&config.inbox_dir)
+        .with_context(|| format!("cannot create {}", config.inbox_dir.display()))?;
+    let store = Store::open(&config.database)?;
+    if config.webhook.url.is_none() {
+        warn!("RELAY_WEBHOOK_URL is not set: inbound messages will be dropped.");
+    }
+    if config.api.token.is_none() {
+        warn!("RELAY_API_TOKEN is not set: the API refuses every call.");
+    }
+    let d = config.debounce;
+    info!(
+        "debounce: {} ms quiet, {} ms max per batch (answers: {} ms, {} ms)",
+        d.quiet_ms, d.max_wait_ms, d.answer_quiet_ms, d.answer_max_wait_ms
+    );
+    let listen = config.api.listen;
+    let tls = config.api.tls_cert.clone().zip(config.api.tls_key.clone());
+    let core = Core::new(config, store, options.factory, options.legacy_telegram)?;
+    core.transcriber.report();
+
+    let listener =
+        tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
+    core.start_connectors().await;
+    core.replay();
+
+    let summary = format!(
+        "relay listening on {}://{listen} (webhook: {}, connectors: {})",
+        if tls.is_some() { "https" } else { "http" },
+        if core.config.webhook.url.is_some() { "set" } else { "NOT SET" },
+        if core.handles.is_empty() {
+            "none".to_string()
+        } else {
+            core.handles.iter().map(|h| h.config.id.clone()).collect::<Vec<_>>().join(", ")
+        }
+    );
+    info!("{summary}");
+    let app = router(core.clone());
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop_tx.send(true);
+    });
+    let mut stop = stop_rx.clone();
+    let wait_stop = async move {
+        let _ = stop.wait_for(|s| *s).await;
+    };
+    match tls {
+        #[cfg(feature = "tls")]
+        Some((cert, key)) => crate::tls::serve(listener, app, &cert, &key, wait_stop).await?,
+        #[cfg(not(feature = "tls"))]
+        Some(_) => anyhow::bail!("TLS is configured but this build has no `tls` feature"),
+        None => axum::serve(listener, app).with_graceful_shutdown(wait_stop).await?,
+    }
+    info!("stopping");
+    core.shutdown().await;
+    Ok(())
+}
+
+/// Opens the store and builds the hub without serving (tests, tools).
+pub fn build(config: Config, options: RunOptions) -> anyhow::Result<Arc<Core>> {
+    let store = Store::open(&config.database)?;
+    Core::new(config, store, options.factory, options.legacy_telegram)
+}

@@ -1,0 +1,396 @@
+//! Forwards every allowed inbound message to the Orca bot through its webhook. Consecutive
+//! messages of a chat are debounced into one POST; answers to questions join the same batch with
+//! a shorter timing.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use relay_connector::{Capability, Command, Inbound, MediaDownload, MessageKind, SendText};
+use relay_core::history::{Direction, HistoryRecord};
+use relay_core::time::{now_ms, parse_iso};
+use relay_core::webhook::{
+    RETRY_DELAYS_MS, WEBHOOK_SCHEMA, WebhookMessage, WebhookPayload, merge_messages, retryable, to_payload,
+    transcript_echo,
+};
+use serde_json::json;
+use tracing::{error, info, warn};
+
+use crate::core::Core;
+use crate::files::file_id;
+
+const POST_TIMEOUT: Duration = Duration::from_secs(30);
+/// One short webhook attempt per batch while stopping; what fails is replayed on the next start.
+const SHUTDOWN_POST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One message (or answer) waiting in a chat's batch.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub channel: String,
+    pub chat: String,
+    /// The inbound message; `None` for an answer to a question.
+    pub message: Option<Inbound>,
+    pub payload: WebhookMessage,
+    /// Kept in the buffer until done with.
+    pub persisted: bool,
+    /// Its media was still on its way when the relay stopped: replay it rather than send it bare.
+    pub cut_short: bool,
+}
+
+pub(crate) fn batch_key(channel: &str, chat: &str) -> String {
+    format!("{channel}\u{1f}{chat}")
+}
+
+impl Core {
+    /// Queues a message in its chat's batch. The future resolves once that batch is done with
+    /// (delivered, or the owner told it was not) and fails when the relay stopped first (the
+    /// message stays buffered for the next start). A message seen before resolves at once.
+    pub(crate) fn process(
+        self: &Arc<Self>,
+        channel: &str,
+        message: Inbound,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let fresh = self.first_sight(format!(
+            "{channel}|{}|{}|{}|{}",
+            message.chat,
+            message.id,
+            message.edited as u8 + 2 * message.deleted as u8,
+            message.ts
+        ));
+        let core = self.clone();
+        let fallback_core = self.clone();
+        let fallback_message = message.clone();
+        let channel_name = channel.to_string();
+        let fallback_channel = channel.to_string();
+        let added = fresh.then(|| {
+            self.debouncer.add(
+                batch_key(channel, &message.chat),
+                async move {
+                    let chat = message.chat.clone();
+                    let full = core.with_media(&channel_name, message).await;
+                    let payload = core.payload(&channel_name, &full).await;
+                    Ok(Item {
+                        channel: channel_name,
+                        chat,
+                        message: Some(full),
+                        payload,
+                        persisted: true,
+                        cut_short: false,
+                    })
+                },
+                move |reason| Item {
+                    channel: fallback_channel.clone(),
+                    chat: fallback_message.chat.clone(),
+                    payload: fallback_core.fallback(&fallback_channel, &fallback_message, &reason),
+                    message: Some(fallback_message),
+                    persisted: true,
+                    cut_short: fallback_core.stopping(),
+                },
+                None,
+            )
+        });
+        async move {
+            match added {
+                Some(done) => done.await,
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// The owner's answer to a question (button tap, poll vote). It joins the chat's batch with
+    /// the short answer timing: Orca folds webhook calls that arrive while a run is starting into
+    /// one run that only sees the first body, so taps close together must reach it as one POST,
+    /// together with any typed messages still waiting. Answers are not replayed after a crash.
+    pub(crate) fn forward_answer(self: &Arc<Self>, channel: &str, payload: WebhookMessage) {
+        let item = Item {
+            channel: channel.into(),
+            chat: payload.chat_id.clone(),
+            message: None,
+            payload,
+            persisted: false,
+            cut_short: false,
+        };
+        let fallback = item.clone();
+        let done = self.debouncer.add(
+            batch_key(channel, &item.chat),
+            async move { Ok(item) },
+            move |_| fallback,
+            Some(self.answer_timing()),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = done.await {
+                error!("answer not forwarded: {e}");
+            }
+        });
+    }
+
+    /// Downloads media the connector left for later (`ref`), inside the batch's window.
+    async fn with_media(&self, channel: &str, mut message: Inbound) -> Inbound {
+        let Some(media) = message.media.as_mut() else { return message };
+        let (Some(reference), None, None) = (media.reference.clone(), &media.path, &media.error) else {
+            return message;
+        };
+        let Some(handle) = self.by_channel(channel) else { return message };
+        let mut cmd = MediaDownload::default();
+        cmd.chat = message.chat.clone();
+        cmd.message_id = message.id.clone();
+        cmd.reference = reference;
+        cmd.mime = media.mime.clone();
+        cmd.file_name = media.file_name.clone();
+        match handle.call(Command::MediaDownload(cmd)).await {
+            Ok(relay_connector::CommandResult::Downloaded(d)) => media.path = Some(d.path),
+            Ok(_) => media.error = Some("download failed".into()),
+            Err(e) => {
+                warn!("download failed: {e}");
+                media.error = Some(match e.kind {
+                    relay_connector::ErrorKind::TooLarge => e.message,
+                    _ => "download failed".into(),
+                });
+            }
+        }
+        message
+    }
+
+    /// Webhook message for an inbound message, with its transcript (voice notes).
+    async fn payload(&self, channel: &str, message: &Inbound) -> WebhookMessage {
+        let stored = self.stored_quote(channel, message);
+        let mut payload = to_payload(channel, message, &self.config.inbox_dir, stored.as_ref());
+        self.decorate(&mut payload);
+        let path = payload.attachments.first().map(|a| a.path.clone());
+        if let (MessageKind::Audio, Some(path)) = (message.kind, path) {
+            let (transcript, error) = match self.transcriber.unavailable() {
+                Some(problem) => (None, Some(problem)),
+                None => {
+                    let t = self.transcriber.transcribe(Path::new(&path)).await;
+                    (t.text, t.error)
+                }
+            };
+            payload.transcript = transcript.clone();
+            // The audio file still goes along as an attachment; say why there is no transcript.
+            if let (Some(e), None) = (&error, &payload.media_error) {
+                payload.media_error = Some(format!("not transcribed: {e}"));
+                payload.media_error_late = true;
+            }
+            if self.config.transcription.echo {
+                self.echo(
+                    channel,
+                    message,
+                    &payload,
+                    transcript_echo(transcript.as_deref(), error.as_deref()),
+                )
+                .await;
+            }
+        }
+        payload
+    }
+
+    /// The message without its media work, when the download or transcription took too long.
+    fn fallback(&self, channel: &str, message: &Inbound, reason: &str) -> WebhookMessage {
+        if !self.stopping() {
+            warn!("message {} went without its media: {reason}", message.id);
+        }
+        let stored = self.stored_quote(channel, message);
+        let mut payload = to_payload(channel, message, &self.config.inbox_dir, stored.as_ref());
+        self.decorate(&mut payload);
+        if payload.media_error.is_none() {
+            let what =
+                if message.kind == MessageKind::Audio { "not transcribed" } else { "media not processed" };
+            payload.media_error = Some(format!("{what}: {reason}"));
+            payload.media_error_late = true;
+        }
+        payload
+    }
+
+    /// Labels and download URLs the configuration asks for.
+    fn decorate(&self, payload: &mut WebhookMessage) {
+        if let Some(q) = payload.quoted.as_mut() {
+            q.from = self.config.label(&q.from);
+        }
+        if let Some(base) = &self.config.api.public_url {
+            for a in payload.attachments.iter_mut() {
+                if let Some(id) = file_id(&self.config.inbox_dir, Path::new(&a.path)) {
+                    a.url = Some(format!("{base}/v1/files/{id}"));
+                }
+            }
+        }
+    }
+
+    /// The history's copy of the quoted message, to fill what the platform did not send.
+    fn stored_quote(&self, channel: &str, message: &Inbound) -> Option<HistoryRecord> {
+        let q = message.quoted.as_ref()?;
+        self.store.find(channel, &message.chat, &q.id).ok().flatten()
+    }
+
+    /// Replies to the voice note with its transcript (or a failure notice), kept in the history.
+    async fn echo(&self, channel: &str, message: &Inbound, payload: &WebhookMessage, text: String) {
+        let Some(handle) = self.by_channel(channel) else { return };
+        let mut cmd = SendText::default();
+        cmd.chat = message.chat.clone();
+        cmd.text = text.clone();
+        cmd.reply_to = handle.caps().supports(Capability::Reply).then(|| message.id.clone());
+        match handle.call(Command::SendText(cmd)).await {
+            Ok(result) => self.store.record(&HistoryRecord {
+                channel: channel.into(),
+                chat_id: payload.chat_id.clone(),
+                message_id: result.message_id().map(String::from),
+                direction: Direction::Out,
+                from: "relay".into(),
+                text,
+                reply_to: Some(payload.message_id.clone()),
+                ts: now_ms(),
+                ..Default::default()
+            }),
+            Err(e) => warn!("could not echo the transcript: {e}"),
+        }
+    }
+
+    /// One webhook POST for a closed batch of one chat.
+    pub(crate) async fn deliver(self: &Arc<Self>, items: Vec<Item>) -> Result<(), String> {
+        let Some(first) = items.first() else { return Ok(()) };
+        let (channel, chat) = (first.channel.clone(), first.chat.clone());
+        let payload = merge_messages(items.iter().map(|i| i.payload.clone()).collect());
+        let answers = items.iter().filter(|i| i.message.is_none()).count();
+        let count = format!(
+            "{} {channel} message(s){}",
+            items.len(),
+            if answers > 0 { format!(" ({answers} answer(s))") } else { String::new() }
+        );
+        if items.iter().any(|i| i.cut_short) {
+            // Kept whole in the buffer, so the next start downloads and transcribes again and
+            // sends the batch once, complete.
+            warn!("stopping: {count} still processing media; kept for the next start");
+            return Err("media still processing at shutdown".into());
+        }
+        let url = self.config.webhook.url.clone();
+        let mut delivered = false;
+        match &url {
+            None => warn!("RELAY_WEBHOOK_URL is not set: dropped {count}."),
+            Some(url) => {
+                delivered = self.post(url, &payload).await;
+                if let Ok(mut last) = self.last_webhook.lock() {
+                    *last = Some((now_ms(), delivered));
+                }
+                let mut fields = json!({"channel": channel, "delivered": delivered, "messages": items.len()});
+                if answers > 0 {
+                    fields["answers"] = json!(answers);
+                }
+                self.audit.write("relay-forward", fields);
+                if !delivered && self.stopping() {
+                    error!("stopping: could not deliver {count}; kept for the next start");
+                    return Err("not delivered before shutdown".into());
+                }
+                if delivered {
+                    info!("forwarded {count} as one webhook POST");
+                }
+            }
+        }
+        for item in &items {
+            self.remember(item);
+            if let (true, Some(m)) = (item.persisted, &item.message) {
+                let _ = self.store.buffer_done(&item.channel, m);
+            }
+        }
+        if url.is_some() && !delivered {
+            let bot = &self.config.bot_name;
+            let text = if answers == items.len() {
+                let what = if answers > 1 { format!("last {answers} answers") } else { "answer".into() };
+                format!(
+                    "⚠️ {bot} did not receive your {what} (the Orca webhook is unreachable). Try again in a moment."
+                )
+            } else if items.len() > 1 {
+                format!(
+                    "⚠️ {bot} did not receive your last {} messages (the Orca webhook is unreachable). Try again in a moment.",
+                    items.len()
+                )
+            } else {
+                format!(
+                    "⚠️ {bot} did not receive this message (the Orca webhook is unreachable). Try again in a moment."
+                )
+            };
+            self.tell(&channel, &chat, &text, None).await;
+        }
+        Ok(())
+    }
+
+    /// Records a forwarded message. An answer has no message id of its own: it is stored as a
+    /// reply to the question.
+    fn remember(&self, item: &Item) {
+        if item.message.as_ref().is_some_and(|m| m.deleted) {
+            return;
+        }
+        let p = &item.payload;
+        self.store.record(&HistoryRecord {
+            channel: p.channel.clone(),
+            chat_id: p.chat_id.clone(),
+            message_id: item.message.as_ref().map(|_| p.message_id.clone()),
+            direction: Direction::In,
+            from: "owner".into(),
+            from_name: p.from_name.clone(),
+            text: p.text.clone(),
+            transcript: p.transcript.clone(),
+            attachments: p.attachments.iter().map(|a| a.path.clone()).collect(),
+            reply_to: p.reply_to.clone(),
+            ts: parse_iso(&p.ts).unwrap_or_else(now_ms),
+        });
+    }
+
+    /// POSTs with retries and backoff (one short try while stopping); `true` once accepted.
+    async fn post(&self, url: &str, payload: &WebhookPayload) -> bool {
+        let body = match serde_json::to_vec(payload) {
+            Ok(b) => b,
+            Err(e) => {
+                error!("could not encode the webhook body: {e}");
+                return false;
+            }
+        };
+        let attempts = if self.stopping() { 1 } else { RETRY_DELAYS_MS.len() + 1 };
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
+            }
+            let timeout = if self.stopping() { SHUTDOWN_POST_TIMEOUT } else { POST_TIMEOUT };
+            let mut req = self
+                .http
+                .post(url)
+                .header("content-type", "application/json")
+                .header("x-relay-schema", WEBHOOK_SCHEMA)
+                .timeout(timeout)
+                .body(body.clone());
+            if let Some(token) = &self.config.webhook.token {
+                req = req.bearer_auth(token);
+            }
+            match req.send().await {
+                Ok(res) if res.status().is_success() => return true,
+                Ok(res) => {
+                    let status = res.status().as_u16();
+                    warn!("webhook answered {status} (attempt {})", attempt + 1);
+                    if !retryable(status) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let kind = if e.is_timeout() {
+                        "timeout"
+                    } else if e.is_connect() {
+                        "connection refused"
+                    } else {
+                        "error"
+                    };
+                    warn!("webhook unreachable (attempt {}): {kind}", attempt + 1);
+                }
+            }
+            // A stop arrived while retrying: stop here, the batch is kept for the next start.
+            if self.stopping() {
+                break;
+            }
+        }
+        let n = payload.messages.len();
+        error!(
+            "gave up forwarding {} message {}{}",
+            payload.top.channel,
+            payload.top.message_id,
+            if n > 1 { format!(" (batch of {n})") } else { String::new() }
+        );
+        false
+    }
+}
