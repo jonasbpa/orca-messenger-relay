@@ -42,7 +42,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
   "capabilities":{ /* see Capabilities */ }}}
 ```
 
-`protocol` is `major.minor`. The connector answers with the highest version it speaks that has the relay's major; a connector that does not speak the major answers error `-32600` with `data.kind = "invalid"` and exits. The relay speaks major 1.
+`protocol` is `major.minor`. The connector answers with the highest version it speaks that has the relay's major; a connector that does not speak the major answers error `-32600` with `data.kind = "invalid"` (the relay then stops it). The relay speaks major 1.
 
 ## Capabilities
 
