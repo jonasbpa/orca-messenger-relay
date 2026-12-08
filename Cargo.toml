@@ -5,8 +5,9 @@ members = [
   "crates/relay-core",
   "crates/relay-store",
   "crates/relay-server",
-  "connectors/telegram",
   "crates/relay-conformance",
+  "crates/orca-relay",
+  "connectors/telegram",
   "connectors/whatsapp-rust",
 ]
 default-members = ["crates/orca-relay"]
