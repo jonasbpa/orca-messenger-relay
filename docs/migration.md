@@ -18,7 +18,7 @@ The database is migrated in place on first start (schema version 2), so the prev
 
 ## The same machine, same folder
 
-1. Stop the old relay cleanly (Ctrl+C in its terminal): it flushes open batches; messages still waiting stay in its database.
+1. Stop the old relay cleanly (Ctrl+C in its terminal): it flushes open batches; messages still waiting stay in its database. If something starts it at logon (a Task Scheduler task, a systemd unit, a script in the startup folder), disable that too: `orca-relay service install` registers its own task ("Orca Messenger Relay") and does not replace one with another name, and two relays polling the same Telegram token steal each other's updates.
 2. Put `orca-relay` (and `whatsmeow-connector` for WhatsApp) in the repository folder or on `PATH`.
 3. Start `orca-relay run` in that folder: it reads the same `.env` and `data/`. Messages left waiting are replayed.
 
