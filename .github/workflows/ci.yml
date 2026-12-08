@@ -55,6 +55,9 @@ jobs:
       - name: Protocol schema is up to date
         run: cargo run -q -p orca-relay -- schema --out schema/v1 --check
 
+      - name: A release version bump keeps locked builds working
+        run: bash scripts/sync-lockfile.sh --check
+
   connectors:
     name: External connectors and conformance
     runs-on: ubuntu-24.04

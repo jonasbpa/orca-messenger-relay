@@ -78,7 +78,7 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           version="${TAG#v}"
-          cargo build --release -p orca-relay --features whatsapp-rust,tls --target ${{ matrix.target }}
+          cargo build --release --locked -p orca-relay --features whatsapp-rust,tls --target ${{ matrix.target }}
           ext=""; [ "${{ matrix.goos }}" = windows ] && ext=".exe"
           (cd connectors/whatsmeow && go build -trimpath -ldflags "-s -w -X main.version=$version" -o "../../whatsmeow-connector$ext" .)
           name="orca-relay-$version-${{ matrix.target }}"

@@ -21,13 +21,13 @@ repository = "https://github.com/jonasbpa/orca-messenger-relay"
 authors = ["orca-messenger-relay contributors"]
 
 [workspace.dependencies]
-relay-connector = { path = "crates/relay-connector", version = "0.1.0" }
-relay-core = { path = "crates/relay-core", version = "0.1.0" }
-relay-store = { path = "crates/relay-store", version = "0.1.0" }
-relay-server = { path = "crates/relay-server", version = "0.1.0" }
-relay-conformance = { path = "crates/relay-conformance", version = "0.1.0" }
-relay-connector-telegram = { path = "connectors/telegram", version = "0.1.0" }
-relay-connector-whatsapp-rust = { path = "connectors/whatsapp-rust", version = "0.1.0" }
+relay-connector = { path = "crates/relay-connector" }
+relay-core = { path = "crates/relay-core" }
+relay-store = { path = "crates/relay-store" }
+relay-server = { path = "crates/relay-server" }
+relay-conformance = { path = "crates/relay-conformance" }
+relay-connector-telegram = { path = "connectors/telegram" }
+relay-connector-whatsapp-rust = { path = "connectors/whatsapp-rust" }
 
 anyhow = "1"
 async-trait = "0.1"

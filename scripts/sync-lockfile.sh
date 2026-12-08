@@ -9,8 +9,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ "${1:-}" = "--check" ]; then
-  trap 'git checkout -- Cargo.toml Cargo.lock' EXIT
-  sed -i.bak -E '0,/^version = "[0-9]+\.[0-9]+\.[0-9]+"/s//version = "99.0.0"/' Cargo.toml && rm -f Cargo.toml.bak
+  saved="$(mktemp -d)"
+  cp Cargo.toml Cargo.lock "$saved/"
+  trap 'cp "$saved/Cargo.toml" "$saved/Cargo.lock" . && rm -rf "$saved"' EXIT
+  sed -i -E '0,/^version = "[0-9]+\.[0-9]+\.[0-9]+"/s//version = "99.0.0"/' Cargo.toml
   if cargo metadata --locked --format-version 1 >/dev/null 2>&1; then
     echo "expected the bump to make Cargo.lock stale" >&2
     exit 1
