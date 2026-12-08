@@ -1,0 +1,23 @@
+# Categories for GitHub's generated release notes (used when a release is drafted by hand).
+# Release Please writes its own notes from the conventional commits in CHANGELOG.md.
+changelog:
+  exclude:
+    labels:
+      - 'autorelease: pending'
+      - 'autorelease: tagged'
+    authors:
+      - dependabot
+      - github-actions
+  categories:
+    - title: Breaking changes
+      labels: [breaking-change]
+    - title: Features
+      labels: [enhancement, feature]
+    - title: Bug fixes
+      labels: [bug, fix]
+    - title: Documentation
+      labels: [documentation]
+    - title: Dependencies
+      labels: [dependencies]
+    - title: Other changes
+      labels: ['*']
