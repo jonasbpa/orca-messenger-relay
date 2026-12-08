@@ -188,7 +188,9 @@ impl Api {
             },
         };
         let token = args.token.clone().or_else(|| local.and_then(|l| l.config.api.token));
-        Ok(Self { base, token, http: reqwest::Client::builder().build()? })
+        // No redirects: a redirect could carry the bearer token to another origin.
+        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        Ok(Self { base, token, http })
     }
 
     /// Whether the relay runs on this machine (paths can be passed instead of uploads).
@@ -397,8 +399,28 @@ pub async fn history(global: &Global, a: HistoryArgs) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Whether `url` is a file of the relay at `base` (same scheme, host and port, under
+/// `/v1/files/`): only then may the bearer token go with the request.
+pub fn is_relay_file(url: &str, base: &str) -> bool {
+    let (Ok(u), Ok(b)) = (Url::parse(url), Url::parse(base)) else { return false };
+    let base_path = b.path().trim_end_matches('/');
+    u.scheme() == b.scheme()
+        && u.host_str() == b.host_str()
+        && u.port_or_known_default() == b.port_or_known_default()
+        && u.username().is_empty()
+        && u.path().starts_with(&format!("{base_path}/v1/files/"))
+        && !u.path().contains("/../")
+}
+
 pub async fn fetch(global: &Global, a: FetchArgs) -> anyhow::Result<bool> {
     let api = Api::resolve(global, &a.api)?;
+    if !is_relay_file(&a.url, &api.base) {
+        anyhow::bail!(
+            "{} is not a file of the relay at {} (set --api-url or RELAY_API_URL to the relay the URL came from)",
+            a.url,
+            api.base
+        );
+    }
     let mut req = api.client().get(&a.url);
     if let Some(t) = &api.token {
         req = req.bearer_auth(t);
@@ -463,6 +485,25 @@ mod tests {
     fn body(args: &[&str]) -> Value {
         let t = T::parse_from(std::iter::once("send").chain(args.iter().copied()));
         send_body(&t.send).unwrap()
+    }
+
+    #[test]
+    fn sends_the_token_only_to_the_relays_file_route() {
+        let base = "http://100.64.0.10:7780";
+        assert!(is_relay_file("http://100.64.0.10:7780/v1/files/6162", base));
+        assert!(is_relay_file("http://100.64.0.10/v1/files/6162", "http://100.64.0.10:80"));
+        for other in [
+            "https://100.64.0.10:7780/v1/files/6162",
+            "http://100.64.0.11:7780/v1/files/6162",
+            "http://100.64.0.10:7781/v1/files/6162",
+            "http://100.64.0.10:7780/v1/send",
+            "http://100.64.0.10:7780/v1/files/../status",
+            "http://user@100.64.0.10:7780/v1/files/6162",
+            "https://example.com/v1/files/6162",
+            "not a url",
+        ] {
+            assert!(!is_relay_file(other, base), "{other}");
+        }
     }
 
     #[test]
