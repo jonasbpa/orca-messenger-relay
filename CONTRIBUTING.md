@@ -1,34 +1,49 @@
-# Contributing
+# Contributing to orca-messenger-relay
 
-Issues and pull requests are welcome. Keep changes small and focused.
+Everyone taking part in the project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Setup
 
-Node 24+ with Corepack, and Go 1.24+ for `wa-bridge/`.
+- Rust through [rustup](https://rustup.rs): the toolchain pinned in `rust-toolchain.toml` (with rustfmt and clippy) installs itself on the first `cargo` command.
+- Go (the version in `connectors/whatsmeow/go.mod`) for the whatsmeow connector.
+- Node 24 with Corepack (pnpm) for the Baileys connector.
+- On Windows, the MSVC build tools (Visual Studio Build Tools with "Desktop development with C++").
+
+## Checks
+
+Run these from the repository root before opening a pull request; CI runs the same on Linux, Windows and macOS:
 
 ```sh
-corepack pnpm install
-corepack pnpm build
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo run -q -p orca-relay -- schema --out schema/v1 --check
+
+# connectors
+(cd connectors/whatsmeow && gofmt -l . && go vet ./... && go test ./... && go build -o whatsmeow-connector .)
+(cd connectors/baileys && corepack pnpm install && corepack pnpm test)
+
+# conformance, every connector
+cargo build -p orca-relay --features whatsapp-rust
+./target/debug/orca-relay conformance --builtin telegram --allowed 100001
+./target/debug/orca-relay conformance --builtin whatsapp-rust --allowed 15551234567
+./target/debug/orca-relay conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
+./target/debug/orca-relay conformance --allowed 15551234567 -- node connectors/baileys/src/main.js
 ```
 
-## Before opening a pull request
+Try a change against a running relay with explicit settings and another port, never with the real Telegram token of a relay that is running: two pollers steal each other's updates. Tests use fakes (a fake Orca webhook, a fake Bot API, connectors in conformance mode); keep it that way.
 
-```sh
-corepack pnpm lint
-corepack pnpm typecheck
-corepack pnpm test
-corepack pnpm test:bridge
-corepack pnpm format:check
-```
+## Rules
 
-## Guidelines
+- Keep commits atomic and use [Conventional Commits](https://www.conventionalcommits.org/). Releases are versioned from them: `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. See [Releasing](docs/releasing.md).
+- The webhook body (schema 1) and the `/v1` + `/internal` API are a contract with every bot using the relay: only add optional fields, and document changes in [docs/reference.md](docs/reference.md).
+- Pure logic goes in `relay-core` (or a connector's mapping module) with unit tests beside it; I/O lives in `relay-server` and the connectors, covered by the end-to-end and conformance tests.
+- Database changes are new entries in `MIGRATIONS` (`crates/relay-store`); never edit the baseline or an existing migration.
+- English everywhere. Use synthetic data in fixtures, tests and issues; keep tokens, phone numbers and real chats out of the repository.
+- Describe what changed and how you tested it in the pull request.
 
-- **Stay a relay.** The bot decides what to do with a message; the relay only forwards, sends and stores what it needs for that. It never acts on message content.
-- **Keep the contract.** The webhook JSON and the `/internal/*` API are used by running bots: changes must be backward compatible and documented in `README.md`.
-- **Pure logic, tested.** Logic lives in plain modules with a `*.test.ts` beside them; `*.service.ts` and controllers do I/O and wiring.
-- **Settings** go through the zod schema in `src/config/env.ts` and into `.env.example`.
-- **Database migrations** are append-only (`src/db/database.ts`): never edit an existing one.
-- **Lint rules:** no `console` (use Nest's `Logger`), inline `import { type X }`, exhaustive `switch` on unions.
-- **PowerShell scripts** run on Windows PowerShell 5.1: keep them ASCII.
-- **No secrets** in code, tests, fixtures or commits. Use obviously fake values (`15551234567`, chat id `42`).
-- Commits follow [Conventional Commits](https://www.conventionalcommits.org/) and explain why.
+## Adding a connector
+
+New platforms are welcome as connectors, in Rust (built in) or in any language (external, over stdio). [docs/connectors.md](docs/connectors.md) explains both paths and the conformance suite every connector must pass; the Go and Node WhatsApp connectors are complete examples.
+
+Contributions are licensed under the [MIT License](LICENSE). Report vulnerabilities through the [private reporting process](SECURITY.md).
