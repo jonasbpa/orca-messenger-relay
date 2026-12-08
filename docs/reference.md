@@ -124,7 +124,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
 | `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
-| `GET /healthz` | no token | `{ ok: true }` |
+| `GET /healthz` | no token; answers only on the relay's machine (loopback clients) | `{ ok: true }` |
 
 **Send.** Long text is split into several messages (at the connector's limit); the first one quotes `replyTo`. `files` are absolute paths on the relay's machine (up to 10), sent after the text, images as photos and everything else as documents. `POST /v1/send` also takes `multipart/form-data`: the JSON body in a `request` field, the files as file fields, and a sticker as a field named `sticker` (`orca-relay send` does this by itself when the relay is not local). Each upload gets its own folder, removed once the send is done. When the API listens off loopback, `files` and sticker paths must be uploads, received files (the inbox) or lie in `api.send_dirs` (`RELAY_SEND_DIRS`); on loopback any path on the relay's machine works, as before. Links are resolved before these folder checks. `messageId` is the first message sent. Polls, stickers, locations and contacts are sent alone:
 

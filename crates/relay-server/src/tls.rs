@@ -20,9 +20,45 @@ use tracing::debug;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Hands out connections whose TLS handshake finished. Handshakes run concurrently, each
+/// bounded by its own timeout, so a stalled client never holds up the others.
 struct TlsListener {
-    inner: TcpListener,
-    acceptor: TlsAcceptor,
+    ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    local: SocketAddr,
+}
+
+impl TlsListener {
+    fn new(mut inner: TcpListener, acceptor: TlsAcceptor) -> io::Result<Self> {
+        let local = inner.local_addr()?;
+        let (tx, ready) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let (stream, addr) = Listener::accept(&mut inner).await;
+                let (acceptor, ready_tx) = (acceptor.clone(), tx.clone());
+                tokio::spawn(async move {
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => {
+                            let _ = ready_tx.send((tls, addr)).await;
+                        }
+                        Ok(Err(e)) => debug!("TLS handshake with {addr} failed: {e}"),
+                        Err(_) => debug!("TLS handshake with {addr} timed out"),
+                    }
+                });
+                if tx.is_closed() {
+                    return;
+                }
+            }
+        });
+        Ok(Self { ready, local })
+    }
+}
+
+impl<'a> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, TlsListener>>
+    for crate::api::Peer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'a, TlsListener>) -> Self {
+        crate::api::Peer(*stream.remote_addr())
+    }
 }
 
 impl Listener for TlsListener {
@@ -30,18 +66,15 @@ impl Listener for TlsListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (stream, addr) = Listener::accept(&mut self.inner).await;
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await {
-                Ok(Ok(tls)) => return (tls, addr),
-                Ok(Err(e)) => debug!("TLS handshake with {addr} failed: {e}"),
-                Err(_) => debug!("TLS handshake with {addr} timed out"),
-            }
+        match self.ready.recv().await {
+            Some(conn) => conn,
+            // The accept task ended (the server is shutting down): wait for the shutdown.
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.inner.local_addr()
+        Ok(self.local)
     }
 }
 
@@ -69,6 +102,9 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(Arc::new(server_config(cert, key)?));
-    axum::serve(TlsListener { inner: listener, acceptor }, app).with_graceful_shutdown(shutdown).await?;
+    let listener = TlsListener::new(listener, acceptor)?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<crate::api::Peer>())
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }

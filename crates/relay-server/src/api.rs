@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as UrlPath, Query, Request, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Path as UrlPath, Query, Request, State,
+};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +26,18 @@ use crate::send::SendError;
 const UPLOAD_LIMIT: usize = 100 << 20;
 
 type AppState = Arc<Core>;
+
+/// The address of the client of a request (plain or TLS listener).
+#[derive(Clone, Copy, Debug)]
+pub struct Peer(pub std::net::SocketAddr);
+
+impl<'a> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, tokio::net::TcpListener>>
+    for Peer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'a, tokio::net::TcpListener>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
 
 /// An error answer: `{ok: false, error}`.
 struct ApiError(StatusCode, String);
@@ -98,8 +112,13 @@ pub fn router(core: Arc<Core>) -> Router {
         .with_state(core)
 }
 
-async fn healthz() -> Json<Value> {
-    Json(json!({"ok": true}))
+/// Unauthenticated, so it only answers on the relay's own machine (also inside a container,
+/// where the health check connects over loopback).
+async fn healthz(ConnectInfo(Peer(peer)): ConnectInfo<Peer>) -> Result<Json<Value>, ApiError> {
+    if !peer.ip().to_canonical().is_loopback() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+    }
+    Ok(Json(json!({"ok": true})))
 }
 
 fn parse_json(bytes: &Bytes) -> Result<Value, ApiError> {

@@ -83,7 +83,11 @@ pub async fn run(
         Some((cert, key)) => crate::tls::serve(listener, app, &cert, &key, wait_stop).await?,
         #[cfg(not(feature = "tls"))]
         Some(_) => anyhow::bail!("TLS is configured but this build has no `tls` feature"),
-        None => axum::serve(listener, app).with_graceful_shutdown(wait_stop).await?,
+        None => {
+            axum::serve(listener, app.into_make_service_with_connect_info::<crate::api::Peer>())
+                .with_graceful_shutdown(wait_stop)
+                .await?
+        }
     }
     info!("stopping");
     core.shutdown().await;
