@@ -1,4 +1,5 @@
-# Runs the relay (node dist/main.js with .env) and restarts it when it exits, with backoff:
+# Runs the relay (orca-relay run, which reads relay.toml and .env from the repo root) and
+# restarts it when it exits, with backoff:
 # 5 s, doubling up to 60 s, back to 5 s once a run stayed up for 5 minutes. Each restart is
 # logged to data/logs/relay-restarts.log.
 #
@@ -17,6 +18,9 @@ $maxDelay = 60
 $healthySeconds = 300
 $delay = $minDelay
 
+$relay = @('bin\orca-relay.exe', 'target\release\orca-relay.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $relay) { $relay = 'orca-relay' }
+
 function Write-Restart([string]$message) {
   $line = "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) $message"
   Write-Host $line
@@ -25,7 +29,7 @@ function Write-Restart([string]$message) {
 
 while ($true) {
   $started = Get-Date
-  & node --env-file-if-exists=.env dist/main.js
+  & $relay run
   $code = $LASTEXITCODE
   $ran = [int]((Get-Date) - $started).TotalSeconds
 

@@ -1,16 +1,14 @@
-# Starts wa-bridge in the background (unless RELAY_WHATSAPP_ENABLED is false) and the relay
-# inside a visible "Messenger relay" Orca terminal. The relay forwards WhatsApp/Telegram messages
-# to the Orca bot's webhook and sends its answers back (scripts/relay-send.ps1). The terminal
-# runs scripts/relay-loop.ps1, which restarts the relay when it exits.
+# Optional Orca-terminal mode: runs the relay inside a visible "Messenger relay" Orca terminal
+# under scripts/relay-loop.ps1, which restarts it when it exits. For a plain background start at
+# logon, prefer `orca-relay service install` (no Orca terminal needed).
 #
 # Every orca call is bounded: `orca open` is launched without waiting on it (at logon it can
 # block while Orca starts), and the runtime is then polled for up to -OrcaTimeoutSeconds.
-# Exits 1 when a step fails (build, Orca unreachable, terminal not created), so a Task
+# Exits 1 when a step fails (binary missing, Orca unreachable, terminal not created), so a Task
 # Scheduler task with restart-on-failure tries again. Each phase is logged with a timestamp
 # to data/logs/start-relay.log.
 #
-# -SkipTerminal is a dry run: it checks Orca and the existing terminals but starts nothing
-# (no wa-bridge, no terminal).
+# -SkipTerminal is a dry run: it checks Orca and the existing terminals but starts nothing.
 #
 # Register it to run at logon, without a window (conhost --headless), from the repo root:
 #
@@ -97,28 +95,11 @@ try {
   $script:orcaExe = (Get-Command orca -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
   if (-not $script:orcaExe) { Stop-WithError 'orca CLI not found on PATH' }
 
-  if (-not (Test-Path 'dist\main.js')) {
-    Write-Log 'dist\main.js missing: building'
-    corepack pnpm build | Out-Null
-    if ($LASTEXITCODE -ne 0) { Stop-WithError "build (corepack pnpm build) failed (exit $LASTEXITCODE)" }
-  }
-
-  # RELAY_WHATSAPP_ENABLED from the environment, else from .env; default on.
-  $whatsapp = [Environment]::GetEnvironmentVariable('RELAY_WHATSAPP_ENABLED')
-  if (-not $whatsapp -and (Test-Path -LiteralPath '.env')) {
-    foreach ($line in Get-Content -LiteralPath '.env' -Encoding UTF8) {
-      if ($line -match '^\s*RELAY_WHATSAPP_ENABLED\s*=\s*(.*)$') { $whatsapp = $Matches[1].Trim().Trim('"').Trim("'") }
-    }
-  }
-  if ($whatsapp -and $whatsapp -match '^(false|0|no|off|n|disabled)$') {
-    Write-Log 'WhatsApp is disabled (RELAY_WHATSAPP_ENABLED): wa-bridge not started.'
-  } elseif ($SkipTerminal) {
-    Write-Log 'dry run: wa-bridge not started.'
-  } else {
-    Start-Process -FilePath 'node' -ArgumentList 'scripts/bridge.mjs' -WorkingDirectory $root -WindowStyle Hidden `
-      -RedirectStandardOutput (Join-Path $logs 'bridge.out.log') -RedirectStandardError (Join-Path $logs 'bridge.err.log')
-    Write-Log 'wa-bridge started.'
-  }
+  # The relay binary: bin\orca-relay.exe (release archive), a cargo build, or PATH.
+  $relay = @('bin\orca-relay.exe', 'target\release\orca-relay.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $relay) { $relay = (Get-Command orca-relay -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+  if (-not $relay) { Stop-WithError 'orca-relay not found (bin\, target\release\ or PATH)' }
+  Write-Log "relay binary: $relay"
 
   # Orca may still be starting (at logon), and `orca open` can block until it is up: send it
   # without waiting, then poll the runtime with a bounded wait.
