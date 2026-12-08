@@ -435,6 +435,108 @@ pub fn copy_database(
     Ok(counts)
 }
 
+/// What an import reads and where it writes.
+pub struct Plan {
+    pub source: PathBuf,
+    pub to: PathBuf,
+    pub config_out: PathBuf,
+    pub force: bool,
+    pub bot_label: Option<String>,
+    pub relay_label: Option<String>,
+    pub keep_labels: bool,
+}
+
+pub struct Imported {
+    pub counts: Counts,
+    pub bot: String,
+    pub relay: String,
+    pub labels: bool,
+}
+
+/// A path's identity: canonical when it exists, else its canonical folder plus its name.
+fn identity(path: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return p;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => {
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).join(name)
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+fn sqlite_sidecars(db: &Path) -> [PathBuf; 3] {
+    let s = db.as_os_str().to_string_lossy();
+    [db.to_path_buf(), PathBuf::from(format!("{s}-wal")), PathBuf::from(format!("{s}-shm"))]
+}
+
+fn remove_db(db: &Path) -> std::io::Result<()> {
+    for f in sqlite_sidecars(db) {
+        match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Copies the old database into a staged new one and writes a staged config; both replace the
+/// destination only once everything succeeded. The source is opened read-only and must not be
+/// (an alias of) the destination database or config.
+pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
+    std::fs::create_dir_all(&plan.to)?;
+    let new_db = plan.to.join("relay.db");
+    let source = identity(&plan.source);
+    if source == identity(&new_db) || source == identity(&plan.config_out) {
+        anyhow::bail!(
+            "the source database {} is the destination; import into another folder",
+            plan.source.display()
+        );
+    }
+    for p in [&new_db, &plan.config_out] {
+        if p.exists() && !plan.force {
+            anyhow::bail!("{} exists; pass --force to overwrite it", p.display());
+        }
+    }
+    let staged_db = plan.to.join("relay.db.importing");
+    let staged_config = PathBuf::from(format!("{}.importing", plan.config_out.display()));
+    remove_db(&staged_db)?;
+    let result = (|| -> anyhow::Result<Imported> {
+        let old = Connection::open_with_flags(
+            &plan.source,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let (detected_bot, detected_relay) = detect_labels(&old);
+        let bot = plan.bot_label.clone().unwrap_or(detected_bot);
+        let relay = plan.relay_label.clone().unwrap_or(detected_relay);
+        let counts = {
+            let store = Store::open(&staged_db)?;
+            copy_database(&old, &store, &bot, &relay)?
+        };
+        let labels = plan.keep_labels && (bot != "bot" || relay != "relay");
+        let state_dir = std::fs::canonicalize(&plan.to).unwrap_or_else(|_| plan.to.clone());
+        let text = render_config(env, &state_dir, labels.then_some((bot.as_str(), relay.as_str())));
+        write_private(&staged_config, &text)?;
+        Ok(Imported { counts, bot, relay, labels })
+    })();
+    let imported = match result {
+        Ok(i) => i,
+        Err(e) => {
+            let _ = remove_db(&staged_db);
+            let _ = std::fs::remove_file(&staged_config);
+            return Err(e);
+        }
+    };
+    // Everything is written: publish.
+    remove_db(&new_db)?;
+    std::fs::rename(&staged_db, &new_db)?;
+    let _ = std::fs::remove_file(&plan.config_out);
+    std::fs::rename(&staged_config, &plan.config_out)?;
+    Ok(imported)
+}
+
 async fn old_relay_answers(env: &Env) -> bool {
     let host = env.get("RELAY_HOST").map_or("127.0.0.1", String::as_str);
     let host = if host == "localhost" { "127.0.0.1" } else { host };
@@ -463,29 +565,17 @@ pub async fn import(a: ImportArgs) -> anyhow::Result<bool> {
             "something answers on the old relay's port; stop the old relay first (two Telegram pollers would steal each other's updates)"
         );
     }
-    let new_db = a.to.join("relay.db");
     let config_out = a.config_out.clone().unwrap_or_else(|| a.to.join("relay.toml"));
-    for p in [&new_db, &config_out] {
-        if p.exists() && !a.force {
-            anyhow::bail!("{} exists; pass --force to overwrite it", p.display());
-        }
-    }
-    if new_db.exists() {
-        std::fs::remove_file(&new_db)?;
-    }
-    let old = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    let (detected_bot, detected_relay) = detect_labels(&old);
-    let bot = a.legacy_bot_label.clone().unwrap_or(detected_bot);
-    let relay = a.legacy_relay_label.clone().unwrap_or(detected_relay);
-    let store = Store::open(&new_db)?;
-    let counts = copy_database(&old, &store, &bot, &relay)?;
-    let labels =
-        (a.keep_labels && (bot != "bot" || relay != "relay")).then_some((bot.as_str(), relay.as_str()));
-    let state_dir = std::fs::canonicalize(&a.to).unwrap_or_else(|_| a.to.clone());
-    write_private(&config_out, &render_config(&env, &state_dir, labels))?;
+    let plan = Plan {
+        source: db_path.clone(),
+        to: a.to.clone(),
+        config_out: config_out.clone(),
+        force: a.force,
+        bot_label: a.legacy_bot_label.clone(),
+        relay_label: a.legacy_relay_label.clone(),
+        keep_labels: a.keep_labels,
+    };
+    let Imported { counts, bot, relay, labels } = import_files(&plan, &env)?;
     println!("imported from {} (settings prefix {prefix}):", db_path.display());
     println!(
         "  history: {} message(s), questions: {}, polls: {}, waiting: {} telegram + {} buffered, telegram offset: {}",
@@ -499,7 +589,7 @@ pub async fn import(a: ImportArgs) -> anyhow::Result<bool> {
     if bot != "bot" || relay != "relay" {
         println!(
             "  history sender labels \"{bot}\"/\"{relay}\" became \"bot\"/\"relay\"{}",
-            if labels.is_some() {
+            if labels {
                 "; the webhook and history API keep showing the old labels (webhook.bot_label)"
             } else {
                 ""
@@ -604,6 +694,48 @@ mod tests {
         assert_eq!(config.connectors[0].allowed(), vec!["42"]);
         drop(store);
         drop(old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forced_import_onto_its_own_database_is_refused_and_leaves_it_intact() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-import-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("relay.db");
+        legacy_db(&db);
+        let before = std::fs::read(&db).unwrap();
+        let plan = |to: &Path, force| Plan {
+            source: db.clone(),
+            to: to.to_path_buf(),
+            config_out: to.join("relay.toml"),
+            force,
+            bot_label: None,
+            relay_label: None,
+            keep_labels: false,
+        };
+        // Same folder, and the same folder spelled differently.
+        let err = import_files(&plan(&dir, true), &Env::new()).err().unwrap().to_string();
+        assert!(err.contains("is the destination"), "{err}");
+        assert!(import_files(&plan(&dir.join(".").join("sub").join(".."), true), &Env::new()).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+
+        // A failing import (unreadable source) leaves an existing destination untouched.
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("relay.db"), b"previous good database").unwrap();
+        std::fs::write(dest.join("relay.toml"), b"previous config").unwrap();
+        let mut bad = plan(&dest, true);
+        bad.source = dir.join("missing.db");
+        assert!(import_files(&bad, &Env::new()).is_err());
+        assert_eq!(std::fs::read(dest.join("relay.db")).unwrap(), b"previous good database");
+        assert_eq!(std::fs::read(dest.join("relay.toml")).unwrap(), b"previous config");
+        assert!(!dest.join("relay.db.importing").exists());
+
+        // A good import replaces it.
+        let done = import_files(&plan(&dest, true), &Env::new()).unwrap();
+        assert_eq!(done.counts.history, 3);
+        assert!(Store::open(&dest.join("relay.db")).unwrap().find("telegram", "42", "2").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
