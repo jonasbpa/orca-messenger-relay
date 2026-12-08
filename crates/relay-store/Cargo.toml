@@ -1,0 +1,21 @@
+[package]
+name = "relay-store"
+description = "SQLite store of orca-relay: history, buffered messages, questions, connector state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+relay-connector.workspace = true
+relay-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
