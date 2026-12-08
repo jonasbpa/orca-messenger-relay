@@ -1,4 +1,4 @@
-module github.com/jonasbpa/orca-messenger-relay/wa-bridge
+module github.com/jonasbpa/orca-messenger-relay/connectors/whatsmeow
 
 go 1.27.4
 
