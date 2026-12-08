@@ -112,7 +112,7 @@ The owner tapped a button or voted in a poll the bot sent (connectors with `ques
 → {"result":{"toast":"✅ Yes", "edit":{"text":"Deploy now?\n\n✅ Yes","buttons":[]}, "closePoll":false}}
 ```
 
-The connector shows `toast` as the tap acknowledgement (Telegram `answerCallbackQuery`), applies `edit` to the question message (new text and remaining buttons; `[]` removes them) and stops the poll when `closePoll` is true.
+The connector shows `toast` as the tap acknowledgement (Telegram `answerCallbackQuery`), applies `edit` to the question message (new text, or the same text when `text` is missing, and the remaining buttons; `[]` removes them) and stops the poll when `closePoll` is true. The relay answers `{}` for a tap or vote that changes nothing (an answer that is no longer open is answered with only a toast and an edit that removes the buttons).
 
 ### Notifications
 
