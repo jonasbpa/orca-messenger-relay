@@ -23,6 +23,10 @@ pub async fn run(
     options: RunOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    #[cfg(not(feature = "tls"))]
+    if config.api.tls_cert.is_some() {
+        anyhow::bail!("TLS is configured but this build has no `tls` feature");
+    }
     for setting in &config.ignored {
         warn!("ignored setting {setting}");
     }

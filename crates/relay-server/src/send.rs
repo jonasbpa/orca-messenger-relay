@@ -85,7 +85,14 @@ impl Core {
         }
         if let Some(poll) = &req.poll {
             self.require(&handle, Capability::Polls)?;
-            let max = caps.questions.as_ref().and_then(|q| q.polls.as_ref()).map_or(10, |p| p.max_options);
+            let polls = caps.questions.as_ref().and_then(|q| q.polls.clone()).unwrap_or_default();
+            if poll.multi && !polls.multi {
+                return Err(SendError::Request(format!(
+                    "unsupported: multi-choice polls on {}",
+                    handle.label()
+                )));
+            }
+            let max = if polls.max_options == 0 { 10 } else { polls.max_options };
             if poll.options.len() > max {
                 return Err(SendError::Request(format!(
                     "poll: {} allows at most {max} options",
