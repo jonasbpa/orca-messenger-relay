@@ -14,7 +14,7 @@ The Rust relay keeps the Orca-facing contract: the same webhook body (schema 1),
 | `scripts/start-relay.ps1` with the Node relay | Starts `orca-relay`; `orca-relay service install` is the simpler autostart |
 | The relay had no health endpoint | `GET /healthz` and `GET /v1/status` |
 
-The database is migrated in place on first start (schema version 2), so the previous relay's `data/relay.db` opens directly when the new relay uses the same state folder.
+The database is migrated in place on first start (schema version 2), so the previous relay's `data/relay.db` opens directly when the new relay uses the same state folder. Before migrating, the relay keeps a copy of the old database next to it (`relay.db.v1.bak`), and the tables the previous relay reads for buttons and polls are kept.
 
 ## The same machine, same folder
 
@@ -43,10 +43,16 @@ Cut over with the same port and API token, so the bot's existing scripts keep wo
 
 ## Rolling back
 
-Stop the new relay, write its Telegram offset back into the old database so already forwarded messages are not sent again, and start the old relay:
+Stop the new relay, then pick one:
 
-```sh
-orca-relay export-offset --to <old data folder>/<old database>.db
-```
+- **Start the old relay on the same database.** It ignores the new tables and still answers the buttons and polls it sent itself (questions the new relay sent cannot be answered by the old one). Write the new relay's Telegram offset back first, so already forwarded messages are not sent again:
 
-Keep the old folder untouched until you are satisfied.
+  ```sh
+  orca-relay export-offset --to <data folder>/relay.db
+  ```
+
+- **Go back to the exact state before the upgrade**: replace `relay.db` with `relay.db.v1.bak` (messages received since the upgrade are then only in the new relay's history), and run `export-offset` against it.
+
+After an `import`, the old folder was only read: start the old relay there, after `orca-relay export-offset --to <old data folder>/<old database>.db`.
+
+Keep the old folder and the backup until you are satisfied.

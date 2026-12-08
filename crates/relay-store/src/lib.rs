@@ -4,7 +4,7 @@
 //!
 //! Every call is a short local query, so one connection behind a mutex is enough.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use relay_connector::{Inbound, Media, MessageKind, Quoted, StateStore};
@@ -85,7 +85,9 @@ CREATE TABLE telegram_polls (
 /// `BASELINE_VERSION + i + 1`.
 const MIGRATIONS: &[&str] = &[
     // 2: connector-neutral buffer (every channel, with attempts), questions and polls keyed by
-    // channel with string message ids, and the Telegram offset under the connector's namespace.
+    // channel with string message ids, and the Telegram offset and open polls under the
+    // connector's namespace. The legacy question and poll tables stay, so the previous relay can
+    // still answer what it asked if it is started again on this database (rollback).
     "
 ALTER TABLE relay_buffer ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE questions (
@@ -100,7 +102,6 @@ CREATE TABLE questions (
 );
 INSERT INTO questions
   SELECT 'telegram', chat_id, CAST(message_id AS TEXT), text, spec, answers, created_at FROM telegram_questions;
-DROP TABLE telegram_questions;
 CREATE TABLE polls (
   channel TEXT NOT NULL,
   poll_id TEXT NOT NULL,
@@ -116,9 +117,10 @@ CREATE TABLE polls (
 INSERT INTO polls
   SELECT 'telegram', poll_id, chat_id, CAST(message_id AS TEXT), question, options, multi, answered, created_at
   FROM telegram_polls;
-DROP TABLE telegram_polls;
 INSERT OR IGNORE INTO kv(key, value)
   SELECT 'connector:telegram:offset', value FROM kv WHERE key = 'telegram_offset';
+INSERT OR IGNORE INTO kv(key, value)
+  SELECT 'connector:telegram:poll:' || poll_id, chat_id || ':' || message_id FROM telegram_polls;
 ",
 ];
 
@@ -152,6 +154,7 @@ impl Store {
                 .map_err(|e| StoreError::Open { path: path.display().to_string(), message: e.to_string() })?;
         }
         let conn = Connection::open(path)?;
+        snapshot_before_upgrade(&conn, path)?;
         Self::init(conn)
     }
 
@@ -509,6 +512,21 @@ impl Store {
     }
 }
 
+/// Before an existing database is migrated, a copy of it is kept next to it
+/// (`relay.db.v<version>.bak`), so a rollback to the relay that wrote it can start from it.
+fn snapshot_before_upgrade(conn: &Connection, path: &Path) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 0 || version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let backup = PathBuf::from(format!("{}.v{version}.bak", path.display()));
+    if !backup.exists() {
+        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])?;
+        warn!("upgrading {} from schema {version}; a copy is kept at {}", path.display(), backup.display());
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version == 0 {
@@ -743,6 +761,16 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(s.version().unwrap(), SCHEMA_VERSION);
         assert_eq!(s.connector_state("telegram").get("offset").as_deref(), Some("777"));
+        // Rollback stays possible: a pre-upgrade copy, and the legacy tables are kept.
+        let backup = Connection::open(dir.join("relay.db.v1.bak")).unwrap();
+        let v: i64 = backup.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 1);
+        let legacy: i64 =
+            s.db().query_row("SELECT COUNT(*) FROM telegram_questions", [], |r| r.get(0)).unwrap();
+        assert_eq!(legacy, 1);
+        // Open polls can still be closed by the Telegram connector.
+        assert_eq!(s.connector_state("telegram").get("poll:p1").as_deref(), Some("42:120"));
+        drop(backup);
         let q = s.find_question("telegram", "42", "118").unwrap().unwrap();
         assert_eq!(q.answers, vec![None]);
         let p = s.find_poll("telegram", "p1").unwrap().unwrap();
