@@ -190,7 +190,7 @@ export class Connector {
       }
       case 'send.sticker':
         if (!p.path) throw invalid('a sticker needs a .webp path on WhatsApp (fileId is Telegram only)');
-        return sent({ sticker: await readSendable(p.path) });
+        return sent({ sticker: await readSendable(p.path), ...(context ? { contextInfo: context } : {}) });
       case 'send.location':
         if (typeof p.latitude !== 'number' || typeof p.longitude !== 'number') throw invalid('latitude and longitude are required');
         return sent({
@@ -204,7 +204,7 @@ export class Connector {
         });
       case 'send.contact':
         if (!p.name || !p.phone) throw invalid('name and phone are required');
-        return sent({ contacts: { displayName: p.name, contacts: [{ displayName: p.name, vcard: p.vcard || buildVcard(p.name, p.phone) }] } });
+        return sent({ contacts: { displayName: p.name, contacts: [{ displayName: p.name, vcard: p.vcard || buildVcard(p.name, p.phone) }] } , ...(context ? { contextInfo: context } : {}) });
       case 'edit':
         if (Array.isArray(p.buttons) ? p.buttons.length : p.buttons) throw unsupported('buttons on baileys');
         if (!p.messageId || !String(p.text ?? '').trim()) throw invalid('messageId and text are required');
