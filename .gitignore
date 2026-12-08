@@ -1,0 +1,15 @@
+node_modules/
+dist/
+bin/
+wa-bridge/*.exe
+coverage/
+
+# Runtime state and secrets: SQLite database, inbox, logs, audit log, WhatsApp session keys
+data/
+
+.env
+.env.*
+!.env.example
+
+*.log
+.DS_Store

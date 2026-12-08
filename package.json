@@ -1,0 +1,50 @@
+{
+  "name": "orca-messenger-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted Telegram and WhatsApp relay for Orca bots: forwards allowed messages to a bot webhook and sends its replies, questions and files back.",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "build:bridge": "cd wa-bridge && go build -o ../bin/orca-messenger-relay-bridge.exe .",
+    "dev": "node scripts/dev.mjs",
+    "start": "node --env-file-if-exists=.env dist/main.js",
+    "bridge": "node scripts/bridge.mjs",
+    "send": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/relay-send.ps1",
+    "history": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/relay-history.ps1",
+    "token": "node -e \"console.log(require('node:crypto').randomBytes(32).toString('hex'))\"",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:bridge": "cd wa-bridge && go vet ./... && go test ./...",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "@nestjs/common": "^12.5.1",
+    "@nestjs/config": "^12.1.1",
+    "@nestjs/core": "^12.5.1",
+    "@nestjs/platform-express": "^12.5.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.2",
+    "eslint": "^10.15.0",
+    "prettier": "^3.10.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^5.1.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jonasbpa/orca-messenger-relay.git"
+  }
+}
