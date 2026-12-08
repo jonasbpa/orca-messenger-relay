@@ -18,6 +18,7 @@ use tracing::{error, info, warn};
 
 use crate::core::Core;
 use crate::files::file_id;
+use crate::signing::{self, SigningKey};
 
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
 /// One short webhook attempt per batch while stopping; what fails is replayed on the next start.
@@ -349,6 +350,9 @@ impl Core {
             }
         };
         let attempts = if self.stopping() { 1 } else { RETRY_DELAYS_MS.len() + 1 };
+        // Validated when the configuration loads; one id for every retry of this call.
+        let signing = self.config.webhook.signing_key.as_deref().and_then(|k| SigningKey::parse(k).ok());
+        let id = signing.as_ref().map(|_| signing::new_id());
         for attempt in 0..attempts {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
@@ -363,6 +367,15 @@ impl Core {
                 .body(body.clone());
             if let Some(token) = &self.config.webhook.token {
                 req = req.bearer_auth(token);
+            }
+            if let (Some(key), Some(id)) = (&signing, &id) {
+                // Each attempt is signed with its own time, so a late retry stays inside the
+                // receiver's tolerance window.
+                let ts = now_ms() / 1000;
+                req = req
+                    .header(signing::ID_HEADER, id)
+                    .header(signing::TIMESTAMP_HEADER, ts.to_string())
+                    .header(signing::SIGNATURE_HEADER, key.sign(id, ts, &body));
             }
             match req.send().await {
                 Ok(res) if res.status().is_success() => return true,

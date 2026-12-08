@@ -88,14 +88,29 @@ impl Mock {
     }
 }
 
+/// One request as the fake webhook received it: headers and exact body.
+type Received = (HeaderMap, Vec<u8>);
+
 #[derive(Clone, Default)]
 struct Hook {
     calls: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
+    /// Every request as received (headers and exact body), retries included.
+    raw: Arc<Mutex<Vec<Received>>>,
     status: Arc<Mutex<u16>>,
+    /// Answer 503 to this many requests first.
+    fail_first: Arc<Mutex<u32>>,
 }
 
-async fn hook(State(h): State<Hook>, headers: HeaderMap, body: String) -> StatusCode {
-    h.calls.lock().unwrap().push((headers, serde_json::from_str(&body).unwrap()));
+async fn hook(State(h): State<Hook>, headers: HeaderMap, body: axum::body::Bytes) -> StatusCode {
+    h.raw.lock().unwrap().push((headers.clone(), body.to_vec()));
+    {
+        let mut fail = h.fail_first.lock().unwrap();
+        if *fail > 0 {
+            *fail -= 1;
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+    }
+    h.calls.lock().unwrap().push((headers, serde_json::from_slice(&body).unwrap()));
     StatusCode::from_u16(*h.status.lock().unwrap()).unwrap()
 }
 
@@ -511,6 +526,51 @@ async fn a_replayed_voice_note_is_not_echoed_twice() {
     let calls = relay.wait_hook(2).await;
     assert_eq!(calls.len(), 2);
     assert_eq!(relay.mock.texts().len(), 1, "{:?}", relay.mock.texts());
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_every_attempt_with_one_id_per_call() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let relay = start_relay_with("signed", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
+    *relay.hook.fail_first.lock().unwrap() = 1;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    for _ in 0..100 {
+        if !relay.hook.calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let raw = relay.hook.raw.lock().unwrap().clone();
+    assert_eq!(raw.len(), 2, "one refused attempt and its retry");
+    let key = relay_server::signing::SigningKey::parse(SECRET).unwrap();
+    let header = |h: &HeaderMap, k: &str| h.get(k).unwrap().to_str().unwrap().to_string();
+    for (headers, body) in &raw {
+        let id = header(headers, "webhook-id");
+        let ts: i64 = header(headers, "webhook-timestamp").parse().unwrap();
+        assert!(id.starts_with("msg_"), "{id}");
+        assert!((relay_core::time::now_ms() / 1000 - ts).abs() < 60);
+        assert_eq!(header(headers, "webhook-signature"), key.sign(&id, ts, body));
+        // The bearer token still goes along.
+        assert_eq!(header(headers, "authorization"), "Bearer hook-secret");
+    }
+    assert_eq!(header(&raw[0].0, "webhook-id"), header(&raw[1].0, "webhook-id"), "a retry keeps its id");
+    relay.mock.sink().inbound(inbound("2", "again")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_ne!(
+        header(&calls[0].0, "webhook-id"),
+        header(&calls[1].0, "webhook-id"),
+        "a new call gets a new id"
+    );
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsigned_calls_carry_no_signature_headers() {
+    let relay = start_relay("unsigned").await;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    let calls = relay.wait_hook(1).await;
+    assert!(calls[0].0.get("webhook-signature").is_none() && calls[0].0.get("webhook-id").is_none());
     relay.stop().await;
 }
 

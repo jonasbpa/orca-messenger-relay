@@ -21,6 +21,8 @@ token = "<orca-relay token>"            # or token_file = "/path/to/file"
 [webhook]
 url = "<copy it from the Orca automation card>"
 # token = "<only if the webhook expects a bearer token>"
+# signing_key = "whsec_..."             # Standard Webhooks secret from the card (Checks > Add a signature); signs every call
+# signing_key_file = "webhook-signing-key.txt"
 # bot_label = "bot"                     # quoted.from / history from for the bot
 # relay_label = "relay"                 # history from for the relay's own messages
 

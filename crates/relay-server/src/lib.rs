@@ -11,6 +11,7 @@ pub mod files;
 mod forward;
 pub mod process;
 mod send;
+pub mod signing;
 pub mod stdio;
 #[cfg(feature = "tls")]
 mod tls;

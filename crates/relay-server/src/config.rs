@@ -53,6 +53,8 @@ pub struct ApiConfig {
 pub struct WebhookConfig {
     pub url: Option<String>,
     pub token: Option<String>,
+    /// Standard Webhooks signing secret (`whsec_...`): when set, every call is signed.
+    pub signing_key: Option<String>,
     /// Value written for the bot in `quoted.from` and history `from` (`bot`).
     pub bot_label: String,
     /// Value written for the relay's own messages in history `from` (`relay`).
@@ -153,6 +155,8 @@ struct FileWebhook {
     url: Option<String>,
     token: Option<String>,
     token_file: Option<String>,
+    signing_key: Option<String>,
+    signing_key_file: Option<String>,
     bot_label: Option<String>,
     relay_label: Option<String>,
 }
@@ -366,6 +370,21 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
     }
     let webhook_token = env_secret(env, "RELAY_WEBHOOK_TOKEN", cwd, &mut errors)
         .or_else(|| file_secret(fc.webhook.token, fc.webhook.token_file, "webhook.token_file", &mut errors));
+    let signing_key = env_secret(env, "RELAY_WEBHOOK_SIGNING_KEY", cwd, &mut errors).or_else(|| {
+        file_secret(
+            fc.webhook.signing_key,
+            fc.webhook.signing_key_file,
+            "webhook.signing_key_file",
+            &mut errors,
+        )
+    });
+    if let Some(Err(e)) = signing_key.as_deref().map(crate::signing::SigningKey::parse) {
+        // Name where the bad secret came from.
+        let from_env = ["RELAY_WEBHOOK_SIGNING_KEY", "RELAY_WEBHOOK_SIGNING_KEY_FILE"]
+            .iter()
+            .any(|k| env_str(env, k).is_some());
+        errors.add(if from_env { "RELAY_WEBHOOK_SIGNING_KEY" } else { "webhook.signing_key" }, e);
+    }
     let label = |key: &str, file: Option<String>, default: &str, errors: &mut Errors| {
         let v = env_str(env, key).or(file).unwrap_or_else(|| default.into());
         if v.is_empty() || v.len() > 64 {
@@ -481,7 +500,13 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
             tls_key,
             send_dirs,
         },
-        webhook: WebhookConfig { url: webhook_url, token: webhook_token, bot_label, relay_label },
+        webhook: WebhookConfig {
+            url: webhook_url,
+            token: webhook_token,
+            signing_key,
+            bot_label,
+            relay_label,
+        },
         debounce,
         transcription,
         all_label,
@@ -663,6 +688,7 @@ impl Config {
             "webhook": {
                 "url": self.webhook.url.as_ref().map(|_| "(set)"),
                 "token": mask(&self.webhook.token),
+                "signingKey": mask(&self.webhook.signing_key),
                 "botLabel": self.webhook.bot_label,
                 "relayLabel": self.webhook.relay_label,
             },
@@ -753,6 +779,32 @@ mod tests {
         assert_eq!(c.transcription.language, "auto");
         assert_eq!(c.all_label, "All recommended");
         assert!(c.connectors.is_empty());
+    }
+
+    #[test]
+    fn the_signing_key_is_validated_read_from_a_file_and_masked() {
+        let err = load(None, &env(&[("RELAY_WEBHOOK_SIGNING_KEY", "whsec_not-base64-secret!")]), &cwd())
+            .unwrap_err();
+        assert!(err.contains("RELAY_WEBHOOK_SIGNING_KEY"), "{err}");
+        assert!(!err.contains("not-base64-secret"), "the secret is echoed: {err}");
+
+        let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let dir = std::env::temp_dir().join(format!("relay-config-signing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("signing.txt"), format!("{secret}\n")).unwrap();
+        let file = dir.join("relay.toml");
+        std::fs::write(&file, "[webhook]\nsigning_key_file = \"signing.txt\"\n").unwrap();
+        let c = load(Some(&file), &env(&[]), &dir).unwrap();
+        assert_eq!(c.webhook.signing_key.as_deref(), Some(secret));
+        let shown = c.masked().to_string();
+        assert!(shown.contains(r#""signingKey":"********""#), "{shown}");
+        assert!(!shown.contains("MfKQ9r8"), "{shown}");
+        // A bad secret in the file is named by its file setting.
+        std::fs::write(&file, "[webhook]\nsigning_key = \"whsec_c2hvcnQ=\"\n").unwrap();
+        let err = load(Some(&file), &env(&[]), &dir).unwrap_err();
+        assert!(err.contains("webhook.signing_key"), "{err}");
+        assert!(load(None, &env(&[]), &dir).unwrap().webhook.signing_key.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

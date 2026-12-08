@@ -4,7 +4,7 @@ This is the contract between orca-relay and the Orca bot. The webhook body is **
 
 ## Inbound: the webhook
 
-Allowed messages are POSTed to the webhook URL with `content-type: application/json` (plus `Authorization: Bearer <webhook token>` when one is set). Consecutive messages of a chat are [debounced](#debounce) into one POST; a single message looks like this:
+Allowed messages are POSTed to the webhook URL with `content-type: application/json` (plus `Authorization: Bearer <webhook token>` when one is set, and a [signature](#signed-calls) when a signing key is set). Consecutive messages of a chat are [debounced](#debounce) into one POST; a single message looks like this:
 
 ```jsonc
 {
@@ -50,6 +50,16 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 `from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
 
 Bots must tolerate channels they do not know (a new connector) and fields they do not know.
+
+### Signed calls
+
+With `webhook.signing_key` (`RELAY_WEBHOOK_SIGNING_KEY`) set, every call is signed as [Standard Webhooks](https://www.standardwebhooks.com/) specifies, which is what Orca checks when a webhook's card has a Standard Webhooks signing secret (Orca then refuses calls without a valid signature, so a leaked URL alone cannot start the bot):
+
+- `webhook-id`: `msg_` and a random id, the same on every retry of one batch.
+- `webhook-timestamp`: the attempt's time in Unix seconds (retries are signed again).
+- `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>` over the exact bytes sent, keyed with the base64-decoded secret (the `whsec_` prefix removed).
+
+The bearer token still goes along when one is set. Any other receiver can verify the same headers with a Standard Webhooks library.
 
 ### Debounce
 
@@ -219,6 +229,7 @@ They print the relay's JSON answer and exit 1 on failure. The Windows scripts of
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RELAY_WEBHOOK_URL` / `RELAY_WEBHOOK_TOKEN` | (none) | Where inbound messages are POSTed, and its bearer token. Unset URL: logged and dropped. |
+| `RELAY_WEBHOOK_SIGNING_KEY` | (none) | [Standard Webhooks](#signed-calls) secret (`whsec_…`, from the Orca card) that signs every call. |
 | `RELAY_API_TOKEN` / `RELAY_ADMIN_TOKEN` | (none) | Bearer tokens (32+ chars) for the API and for status/pairing. Unset API token: the API refuses every call. |
 | `RELAY_BOT_NAME` | `The bot` | Name used in the relay's own notices. |
 | `RELAY_HOST` / `RELAY_PORT` | `127.0.0.1` / `7780` | Where the API listens. Loopback unless `RELAY_ALLOW_NON_LOOPBACK=true`. |

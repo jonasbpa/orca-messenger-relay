@@ -105,7 +105,17 @@ Start the relay, then in another terminal run `orca-relay pair whatsapp`. It pri
    # token = "<only if the card shows a key the webhook expects as a bearer token>"
    ```
 
-4. Restart the relay, send yourself a test message, and check the call arrived:
+4. Sign the calls (recommended), so a leaked URL alone cannot start the bot. On the automation's card, under **Checks**, choose **Add a signature…**, pick the sender **Standard Webhooks** and **Orca makes one**, then **Generate secret** and **Copy secret**. Put it in `relay.toml` (or `RELAY_WEBHOOK_SIGNING_KEY`, or a file with `signing_key_file` / `RELAY_WEBHOOK_SIGNING_KEY_FILE`):
+
+   ```toml
+   [webhook]
+   url = "<the copied URL>"
+   signing_key = "<the copied secret, whsec_...>"
+   ```
+
+   From then on Orca accepts only signed calls, so restart the relay right after saving the secret. The secret is checked when the relay starts (a malformed one stops it with the setting's name) and is never logged; `config check` masks it.
+
+5. Restart the relay, send yourself a test message, and check the call arrived (with a signing secret, `orca webhooks show` reports `signatureValid: true` for the last call):
 
    ```sh
    orca webhooks list --bot <Bot>
