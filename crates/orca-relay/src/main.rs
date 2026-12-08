@@ -60,6 +60,8 @@ enum Cmd {
     Pair(pair::PairArgs),
     /// Connectors, webhook and queue status of the running relay.
     Status(client::ApiArgs),
+    /// Exit 0 when the relay answers on its health endpoint (container health checks).
+    Health(client::ApiArgs),
     /// Check configuration, ports, webhook, transcription and connectors.
     Doctor,
     /// Configuration tools.
@@ -268,6 +270,7 @@ fn main() -> ExitCode {
             Cmd::History(a) => client::history(&global, a).await,
             Cmd::Fetch(a) => client::fetch(&global, a).await,
             Cmd::Status(a) => client::status(&global, a).await,
+            Cmd::Health(a) => client::health(&global, a).await,
             Cmd::Pair(a) => pair::pair(&global, a).await,
             Cmd::Doctor => doctor::doctor(&global).await,
             Cmd::Config(ConfigCmd::Check) => setup::check(&global),

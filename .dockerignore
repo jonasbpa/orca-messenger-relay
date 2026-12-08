@@ -1,0 +1,10 @@
+target/
+**/node_modules/
+data/
+.git/
+.github/
+*.log
+.env
+.env.*
+relay.toml
+connectors/whatsmeow/whatsmeow-connector

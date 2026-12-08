@@ -424,6 +424,19 @@ pub async fn fetch(global: &Global, a: FetchArgs) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+pub async fn health(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
+    let api = Api::resolve(global, &a)?;
+    let ok = api
+        .client()
+        .get(format!("{}/healthz", api.base))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success());
+    println!("{}", if ok { "ok" } else { "unreachable" });
+    Ok(ok)
+}
+
 pub async fn status(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
     let mut api = Api::resolve(global, &a)?;
     if a.token.is_none()
