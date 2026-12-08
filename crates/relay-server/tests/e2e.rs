@@ -226,6 +226,13 @@ async fn forwards_a_burst_as_one_post_and_answers_through_the_api() {
 
     let calls = relay.wait_hook(1).await;
     assert_eq!(calls.len(), 1);
+    // The platform delivers message 2 again after it went out: nothing is stored or sent again.
+    sink.inbound(inbound("2", "second")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(relay.hook.calls.lock().unwrap().len(), 1);
+    let store = relay_store::Store::open(&relay.dir.join("relay.db")).unwrap();
+    assert!(store.buffered().unwrap().is_empty(), "a redelivery would be replayed on restart");
+    drop(store);
     let (headers, body) = &calls[0];
     assert_eq!(headers["x-relay-schema"], "1");
     assert_eq!(headers["authorization"], "Bearer hook-secret");

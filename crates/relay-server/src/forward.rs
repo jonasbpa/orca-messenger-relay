@@ -37,6 +37,11 @@ pub struct Item {
     pub cut_short: bool,
 }
 
+/// Identity of an inbound event for the in-memory dedupe.
+pub(crate) fn dedupe_key(channel: &str, message: &Inbound) -> String {
+    format!("{channel}|{}|{}", message.chat, relay_store::buffer_id(message))
+}
+
 pub(crate) fn batch_key(channel: &str, chat: &str) -> String {
     format!("{channel}\u{1f}{chat}")
 }
@@ -50,13 +55,7 @@ impl Core {
         channel: &str,
         message: Inbound,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
-        let fresh = self.first_sight(format!(
-            "{channel}|{}|{}|{}|{}",
-            message.chat,
-            message.id,
-            message.edited as u8 + 2 * message.deleted as u8,
-            message.ts
-        ));
+        let fresh = self.first_sight(dedupe_key(channel, &message));
         let core = self.clone();
         let fallback_core = self.clone();
         let fallback_message = message.clone();

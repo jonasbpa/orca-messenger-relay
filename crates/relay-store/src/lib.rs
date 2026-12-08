@@ -609,11 +609,19 @@ fn buffer_chat(channel: &str, chat: &str) -> String {
 }
 
 /// Edits and deletes reuse the original message id: keep them apart from the message itself.
-fn buffer_id(message: &Inbound) -> String {
+/// A message's identity in the buffer and in the relay's dedupe: edits and deletes reuse the
+/// original id, so they are told apart (an edit by its new text too, as two edits can share a
+/// timestamp second).
+pub fn buffer_id(message: &Inbound) -> String {
     if message.deleted {
         format!("{}#deleted", message.id)
     } else if message.edited {
-        format!("{}#edit:{}", message.id, message.ts)
+        // FNV-1a: stable across runs and platforms.
+        let hash = message
+            .text
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        format!("{}#edit:{}:{hash:016x}", message.id, message.ts)
     } else {
         message.id.clone()
     }
@@ -816,6 +824,10 @@ mod tests {
         let mut edit = m.clone();
         edit.edited = true;
         assert!(s.buffer_add("telegram", &edit).unwrap());
+        // A second edit in the same second is a different event.
+        let mut again = edit.clone();
+        again.text = "edited twice".into();
+        assert_ne!(buffer_id(&edit), buffer_id(&again));
         assert_eq!(s.buffer_attempt("telegram", &m).unwrap(), 1);
         assert_eq!(s.buffer_attempt("telegram", &m).unwrap(), 2);
         let all = s.buffered().unwrap();

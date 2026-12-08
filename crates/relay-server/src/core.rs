@@ -203,6 +203,11 @@ impl Core {
         }
     }
 
+    /// Whether a message key was seen (queued or done) in this run.
+    pub(crate) fn seen(&self, key: &str) -> bool {
+        self.seen.lock().map(|s| s.1.contains(key)).unwrap_or(false)
+    }
+
     /// Remembers a message key; `false` when it was seen before.
     pub(crate) fn first_sight(&self, key: String) -> bool {
         let Ok(mut seen) = self.seen.lock() else { return true };
@@ -366,10 +371,15 @@ impl Core {
         if let Ok(mut s) = handle.state.write() {
             s.last_inbound = Some(relay_core::time::now_ms());
         }
-        let fresh =
-            self.store.buffer_add(&channel, &message).map_err(|e| ConnectorError::failed(e.to_string()))?;
         let mut result = InboundResult::default();
         result.accepted = true;
+        // A platform retry of a message this run already took: nothing to store again (storing
+        // it would leave a row that a later start replays as a new message).
+        if self.seen(&crate::forward::dedupe_key(&channel, &message)) {
+            return Ok(result);
+        }
+        let fresh =
+            self.store.buffer_add(&channel, &message).map_err(|e| ConnectorError::failed(e.to_string()))?;
         if fresh {
             self.start_processing(channel, message);
         }
