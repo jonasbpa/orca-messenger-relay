@@ -88,3 +88,76 @@ async fn sends_through_an_external_connector() {
     done.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A connector that fails its first start is retried until it comes up (the relay used to give
+/// up until restarted). Needs `RELAY_TEST_CONNECTOR` to be a single program path.
+#[tokio::test(flavor = "multi_thread")]
+async fn retries_a_connector_that_failed_to_start() {
+    let Ok(program) = std::env::var("RELAY_TEST_CONNECTOR") else {
+        eprintln!("RELAY_TEST_CONNECTOR is not set; skipped");
+        return;
+    };
+    if program.split_whitespace().count() != 1 {
+        eprintln!("RELAY_TEST_CONNECTOR has arguments; skipped");
+        return;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("relay-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let late = dir.join(format!("late-connector{}", std::env::consts::EXE_SUFFIX));
+    let env: Env = [
+        ("RELAY_PORT", port.to_string()),
+        ("RELAY_STATE_DIR", dir.join("state").to_string_lossy().into_owned()),
+        ("RELAY_API_TOKEN", TOKEN.into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let mut config = relay_server::config::load(None, &env, &dir).unwrap();
+    config.connectors.push(ConnectorConfig {
+        id: "whatsapp".into(),
+        kind: "external".into(),
+        channel: "whatsapp".into(),
+        command: vec![late.to_string_lossy().into_owned()],
+        settings: json!({"allowed": ["15551234567"]}),
+        enabled: true,
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None },
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let status = || async {
+        let s: Value = client
+            .get(format!("{base}/v1/status"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        Some(s)
+    };
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(status().await.unwrap()["connectors"][0]["started"], false);
+    std::fs::copy(&program, &late).unwrap();
+    let mut started = false;
+    for _ in 0..60 {
+        if status().await.is_some_and(|s| s["connectors"][0]["started"] == true) {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(started, "the connector was not retried");
+    let _ = stop.send(());
+    done.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

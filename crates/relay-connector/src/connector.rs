@@ -78,6 +78,8 @@ pub enum Event {
         reply: oneshot::Sender<Result<AnswerResult, ConnectorError>>,
     },
     Status(Status),
+    /// A (re)started connector finished its handshake: identity and current capabilities.
+    Ready(InitializeResult),
     Pairing(Pairing),
     Log(LogLine),
     Audit(AuditEvent),
@@ -136,6 +138,10 @@ impl EventSink {
 
     pub async fn status(&self, status: Status) {
         let _ = self.send(Event::Status(status)).await;
+    }
+
+    pub async fn ready(&self, result: InitializeResult) {
+        let _ = self.send(Event::Ready(result)).await;
     }
 
     pub async fn pairing(&self, pairing: Pairing) {

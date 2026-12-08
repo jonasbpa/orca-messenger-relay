@@ -134,7 +134,12 @@ async fn launch(
     let (requests, mut queue) = mpsc::channel::<(Value, String, Value)>(256);
     let worker_peer = peer.clone();
     let worker_ctx = ctx.clone();
+    // Requests wait until the handshake succeeded; a failed handshake drops the gate.
+    let (open_gate, gate) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
+        if gate.await.is_err() {
+            return;
+        }
         while let Some((rid, method, params)) = queue.recv().await {
             let result = serve(&worker_ctx, &method, params).await;
             let _ = worker_peer.respond(rid, result).await;
@@ -181,17 +186,24 @@ async fn launch(
             .map_err(|e| ConnectorError::failed(format!("connector {id}: invalid initialize result: {e}")))?,
         Err(e) => {
             let _ = child.start_kill();
-            return Err(ConnectorError::failed(format!("connector {id}: handshake failed: {e}")));
+            // A refusal of the protocol is permanent; anything else (a crash) is retried.
+            let kind = if e.kind == relay_connector::ErrorKind::Invalid {
+                relay_connector::ErrorKind::Invalid
+            } else {
+                relay_connector::ErrorKind::Failed
+            };
+            return Err(ConnectorError::new(kind, format!("connector {id}: handshake failed: {e}")));
         }
     };
     if relay_connector::negotiate(&result.protocol).is_none() {
         let _ = child.start_kill();
-        return Err(ConnectorError::failed(format!(
+        return Err(ConnectorError::invalid(format!(
             "connector {id} speaks protocol {} (this relay speaks {})",
             result.protocol,
             relay_connector::PROTOCOL_VERSION
         )));
     }
+    let _ = open_gate.send(());
     let _ = peer.notify("initialized", Value::Object(Default::default())).await;
     Ok((Running { peer, child }, result))
 }
@@ -252,79 +264,31 @@ impl Connector for StdioConnector {
     }
 
     async fn start(&self, ctx: ConnectorContext) -> Result<InitializeResult, ConnectorError> {
-        let (running, result) =
-            launch(&self.id, &self.command, &self.base_dir, &ctx, self.invalid_lines.clone()).await?;
-        *self.peer.lock().map_err(|_| ConnectorError::failed("poisoned"))? = Some(running.peer.clone());
-        *self.current.lock().await = Some(running);
-
-        // Supervisor: restart the connector when it exits.
-        let (id, command, base_dir) = (self.id.clone(), self.command.clone(), self.base_dir.clone());
-        let (current, peer_slot, stopping, invalid) =
-            (self.current.clone(), self.peer.clone(), self.stopping.clone(), self.invalid_lines.clone());
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
-            let mut started = Instant::now();
-            loop {
-                // Wait for the current process to exit (polling keeps the child in `current`
-                // so shutdown can reach it).
-                loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    let mut guard = current.lock().await;
-                    match guard.as_mut() {
-                        None => return,
-                        Some(r) => match r.child.try_wait() {
-                            Ok(Some(status)) => {
-                                guard.take();
-                                if !stopping.load(Ordering::SeqCst) {
-                                    error!("connector {id} exited ({status})");
-                                }
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                guard.take();
-                                break;
-                            }
-                        },
-                    }
-                }
-                if let Ok(mut p) = peer_slot.lock() {
-                    p.take();
-                }
-                if stopping.load(Ordering::SeqCst) {
-                    return;
-                }
-                ctx.events
-                    .status(Status::new(
-                        ConnectorState::Disconnected,
-                        Some("connector process exited".into()),
-                    ))
-                    .await;
-                if started.elapsed() >= STABLE_AFTER {
-                    backoff = Duration::from_secs(1);
-                }
-                loop {
-                    warn!("restarting connector {id} in {}s", backoff.as_secs());
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                    if stopping.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    match launch(&id, &command, &base_dir, &ctx, invalid.clone()).await {
-                        Ok((running, _)) => {
-                            if let Ok(mut p) = peer_slot.lock() {
-                                *p = Some(running.peer.clone());
-                            }
-                            *current.lock().await = Some(running);
-                            started = Instant::now();
-                            break;
-                        }
-                        Err(e) => error!("{e}"),
-                    }
-                }
+        let first = launch(&self.id, &self.command, &self.base_dir, &ctx, self.invalid_lines.clone()).await;
+        let result = match first {
+            Ok((running, result)) => {
+                *self.peer.lock().map_err(|_| ConnectorError::failed("poisoned"))? =
+                    Some(running.peer.clone());
+                *self.current.lock().await = Some(running);
+                Ok(result)
             }
-        });
-        Ok(result)
+            // A connector that refuses the protocol will not change its mind.
+            Err(e) if e.kind == relay_connector::ErrorKind::Invalid => return Err(e),
+            Err(e) => Err(e),
+        };
+        let supervisor = Supervisor {
+            id: self.id.clone(),
+            command: self.command.clone(),
+            base_dir: self.base_dir.clone(),
+            current: self.current.clone(),
+            peer: self.peer.clone(),
+            stopping: self.stopping.clone(),
+            invalid: self.invalid_lines.clone(),
+            ctx,
+        };
+        let running = result.is_ok();
+        tokio::spawn(supervisor.run(running));
+        result
     }
 
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
@@ -350,5 +314,93 @@ impl Connector for StdioConnector {
             let _ = running.child.kill().await;
         }
         Ok(())
+    }
+}
+
+/// Keeps an external connector running: restarts it when it exits (and retries a first start
+/// that failed), and tells the relay each new handshake, whose capabilities may differ.
+struct Supervisor {
+    id: String,
+    command: Vec<String>,
+    base_dir: PathBuf,
+    current: Arc<Mutex<Option<Running>>>,
+    peer: Arc<std::sync::Mutex<Option<RpcPeer>>>,
+    stopping: Arc<AtomicBool>,
+    invalid: Arc<AtomicU64>,
+    ctx: ConnectorContext,
+}
+
+impl Supervisor {
+    async fn run(self, mut running: bool) {
+        let mut backoff = Duration::from_secs(1);
+        let mut started = Instant::now();
+        loop {
+            if running {
+                // Wait for the process to exit (polling keeps the child in `current` so
+                // shutdown can reach it).
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let mut guard = self.current.lock().await;
+                    match guard.as_mut() {
+                        None => return,
+                        Some(r) => match r.child.try_wait() {
+                            Ok(Some(status)) => {
+                                guard.take();
+                                if !self.stopping.load(Ordering::SeqCst) {
+                                    error!("connector {} exited ({status})", self.id);
+                                }
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                guard.take();
+                                break;
+                            }
+                        },
+                    }
+                }
+                if let Ok(mut p) = self.peer.lock() {
+                    p.take();
+                }
+                if self.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                self.ctx
+                    .events
+                    .status(Status::new(
+                        ConnectorState::Disconnected,
+                        Some("connector process exited".into()),
+                    ))
+                    .await;
+                if started.elapsed() >= STABLE_AFTER {
+                    backoff = Duration::from_secs(1);
+                }
+            }
+            loop {
+                warn!("restarting connector {} in {}s", self.id, backoff.as_secs());
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                if self.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                match launch(&self.id, &self.command, &self.base_dir, &self.ctx, self.invalid.clone()).await {
+                    Ok((r, result)) => {
+                        if let Ok(mut p) = self.peer.lock() {
+                            *p = Some(r.peer.clone());
+                        }
+                        *self.current.lock().await = Some(r);
+                        started = Instant::now();
+                        running = true;
+                        self.ctx.events.ready(result).await;
+                        break;
+                    }
+                    Err(e) if e.kind == relay_connector::ErrorKind::Invalid => {
+                        error!("{e}; not retrying");
+                        return;
+                    }
+                    Err(e) => error!("{e}"),
+                }
+            }
+        }
     }
 }

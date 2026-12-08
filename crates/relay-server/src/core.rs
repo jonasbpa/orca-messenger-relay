@@ -329,6 +329,17 @@ impl Core {
                     s.status = status;
                 }
             }
+            Event::Ready(result) => {
+                info!(
+                    "connector {} (re)started: {} {} (protocol {})",
+                    handle.config.id, result.connector.kind, result.connector.version, result.protocol
+                );
+                if let Ok(mut s) = handle.state.write() {
+                    s.info = Some(result.connector);
+                    s.caps = result.capabilities;
+                    s.started = true;
+                }
+            }
             Event::Pairing(pairing) => {
                 info!(
                     "connector {} is waiting to be paired ({}); run `orca-relay pair {}` to see it",

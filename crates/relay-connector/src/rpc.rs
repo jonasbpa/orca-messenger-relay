@@ -78,9 +78,13 @@ impl RpcPeer {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.lock_pending().insert(id, tx);
-        if let Err(e) =
-            self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await
-        {
+        // The write counts against the time limit too: a peer that stops reading cannot hold
+        // the caller forever.
+        let write = self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let written = tokio::time::timeout(timeout, write).await.unwrap_or_else(|_| {
+            Err(ConnectorError::not_connected(format!("{method}: the connector stopped reading")))
+        });
+        if let Err(e) = written {
             self.lock_pending().remove(&id);
             return Err(e);
         }
