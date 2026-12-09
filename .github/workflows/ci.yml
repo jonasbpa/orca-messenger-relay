@@ -152,6 +152,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: connectors/whatsmeow/go.mod
+          cache-dependency-path: connectors/whatsmeow/go.sum
+
       - name: Toolchain
         shell: bash
         run: |
@@ -165,14 +170,18 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-build-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-build-${{ matrix.target }}-
+          key: cargo-archive-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-archive-${{ matrix.target }}-
 
       - name: Test
         run: cargo test --workspace --all-features --target ${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release -p orca-relay --features whatsapp-rust,tls --target ${{ matrix.target }}
+      # The same script as binaries.yml, so a release builds what was tested here.
+      - name: Build the release archive
+        shell: bash
+        run: |
+          archive="$(bash scripts/build-archive.sh ci ${{ matrix.target }})"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
   image:
     name: Container image builds
