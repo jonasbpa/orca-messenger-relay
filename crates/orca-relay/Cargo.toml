@@ -1,0 +1,47 @@
+[package]
+name = "orca-relay"
+description = "WhatsApp/Telegram gateway for an Orca bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "orca-relay"
+path = "src/main.rs"
+
+[features]
+default = ["telegram"]
+# Built-in Telegram connector.
+telegram = ["dep:relay-connector-telegram"]
+# Built-in WhatsApp connector on whatsapp-rust (experimental on Windows and macOS).
+whatsapp-rust = ["dep:relay-connector-whatsapp-rust"]
+# Built-in HTTPS for the API.
+tls = ["relay-server/tls"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+directories.workspace = true
+getrandom.workspace = true
+qrcode.workspace = true
+relay-conformance.workspace = true
+relay-connector.workspace = true
+relay-connector-telegram = { workspace = true, optional = true }
+relay-connector-whatsapp-rust = { workspace = true, optional = true }
+relay-core.workspace = true
+relay-server.workspace = true
+relay-store.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

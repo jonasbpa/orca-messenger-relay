@@ -3,6 +3,8 @@
   Prints a chat's recent history from the relay.
 
 .DESCRIPTION
+  Kept for existing Windows setups; `orca-relay history --text` does the same on every OS.
+
   Calls the relay's loopback API (GET /internal/history) with the bearer token
   RELAY_API_TOKEN, read from the environment or from the repo's .env, and prints one
   compact line per message, oldest first:

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An event for the relay's `audit.jsonl` (never message text).",
+  "properties": {
+    "event": {
+      "type": "string"
+    },
+    "fields": {
+      "additionalProperties": true,
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "event"
+  ],
+  "title": "AuditEvent",
+  "type": "object"
+}

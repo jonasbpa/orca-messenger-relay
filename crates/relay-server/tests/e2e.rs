@@ -1,0 +1,811 @@
+//! The whole relay against a fake Orca webhook and a scripted connector: debounce into one POST,
+//! the schema header and bearer token, sends with buttons, answers through the short batch,
+//! history, auth, capability errors, the "not received" notice and the flush on shutdown.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use relay_connector::{
+    Answer, Capabilities, Command, CommandResult, Connector, ConnectorContext, ConnectorError, ConnectorInfo,
+    Direction, EventSink, FileCaps, Inbound, InitializeResult, MessageKind, PollCaps, QuestionCaps, TextCaps,
+    TypingCaps,
+};
+use relay_server::config::{ConnectorConfig, Env};
+use relay_server::{ConnectorFactory, RunOptions};
+use serde_json::{Value, json};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+#[derive(Default)]
+struct Mock {
+    commands: Mutex<Vec<Command>>,
+    /// A file send whose name ends like this fails with that error.
+    file_error: Mutex<Option<(String, ConnectorError)>>,
+    sink: Mutex<Option<EventSink>>,
+    next: Mutex<u64>,
+}
+
+#[async_trait]
+impl Connector for Mock {
+    fn kind(&self) -> &str {
+        "mock"
+    }
+
+    async fn start(&self, ctx: ConnectorContext) -> Result<InitializeResult, ConnectorError> {
+        *self.sink.lock().unwrap() = Some(ctx.events.clone());
+        let mut caps = Capabilities::default();
+        caps.text = Some(TextCaps::new(20, "whatsapp"));
+        caps.files = Some(FileCaps::new(1 << 20, true, true));
+        caps.reply = Some(true);
+        caps.reactions = Some(true);
+        caps.typing = Some(TypingCaps::new("oneshot"));
+        caps.edit = Some(Direction::new(true, true));
+        let mut q = QuestionCaps::default();
+        q.buttons = Some(true);
+        q.polls = Some(PollCaps::new(10, true));
+        q.force_reply = Some(true);
+        caps.questions = Some(q);
+        Ok(InitializeResult::new(ConnectorInfo::new("mock", "telegram", "0"), caps))
+    }
+
+    async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
+        self.commands.lock().unwrap().push(command.clone());
+        if let (Command::SendFile(f), Some((name, e))) = (&command, self.file_error.lock().unwrap().clone())
+            && f.path.ends_with(&name)
+        {
+            return Err(e);
+        }
+        let mut n = self.next.lock().unwrap();
+        *n += 1;
+        Ok(match command {
+            Command::SendPoll(_) => {
+                CommandResult::Poll(relay_connector::PollSent::new((100 + *n).to_string(), "poll-1"))
+            }
+            Command::SendText(_) | Command::SendFile(_) => CommandResult::sent(Some((100 + *n).to_string())),
+            _ => CommandResult::Empty,
+        })
+    }
+
+    async fn shutdown(&self) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+}
+
+impl Mock {
+    fn sink(&self) -> EventSink {
+        self.sink.lock().unwrap().clone().expect("started")
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                Command::SendText(t) => Some(t.text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// One request as the fake webhook received it: headers and exact body.
+type Received = (HeaderMap, Vec<u8>);
+
+#[derive(Clone, Default)]
+struct Hook {
+    calls: Arc<Mutex<Vec<(HeaderMap, Value)>>>,
+    /// Every request as received (headers and exact body), retries included.
+    raw: Arc<Mutex<Vec<Received>>>,
+    status: Arc<Mutex<u16>>,
+    /// Answer 503 to this many requests first.
+    fail_first: Arc<Mutex<u32>>,
+    /// Answer with a 307 redirect to this URL.
+    redirect: Arc<Mutex<Option<String>>>,
+}
+
+async fn hook(
+    State(h): State<Hook>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    h.raw.lock().unwrap().push((headers.clone(), body.to_vec()));
+    if let Some(to) = h.redirect.lock().unwrap().clone() {
+        return (StatusCode::TEMPORARY_REDIRECT, [("location", to)]).into_response();
+    }
+    hook_status(&h, headers, &body).into_response()
+}
+
+fn hook_status(h: &Hook, headers: HeaderMap, body: &[u8]) -> StatusCode {
+    {
+        let mut fail = h.fail_first.lock().unwrap();
+        if *fail > 0 {
+            *fail -= 1;
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+    }
+    h.calls.lock().unwrap().push((headers, serde_json::from_slice(body).unwrap()));
+    StatusCode::from_u16(*h.status.lock().unwrap()).unwrap()
+}
+
+async fn start_hook() -> (String, Hook) {
+    let h = Hook::default();
+    *h.status.lock().unwrap() = 200;
+    let app = axum::Router::new().route("/hook", post(hook)).with_state(h.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/hook"), h)
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+struct Relay {
+    base: String,
+    mock: Arc<Mock>,
+    hook: Hook,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    done: tokio::task::JoinHandle<anyhow::Result<()>>,
+    dir: std::path::PathBuf,
+}
+
+async fn start_relay(name: &str) -> Relay {
+    start_relay_with(name, &[]).await
+}
+
+async fn start_relay_with(name: &str, extra: &[(&str, &str)]) -> Relay {
+    start_relay_in(name, extra, true).await
+}
+
+/// `fresh: false` keeps the state folder of an earlier relay of the same name (a restart).
+async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Relay {
+    let (url, hook) = start_hook().await;
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-{name}-{}", std::process::id()));
+    if fresh {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let env: Env = [
+        ("RELAY_PORT", port.to_string()),
+        ("RELAY_STATE_DIR", dir.to_string_lossy().into_owned()),
+        ("RELAY_API_TOKEN", TOKEN.into()),
+        ("RELAY_WEBHOOK_URL", url),
+        ("RELAY_WEBHOOK_TOKEN", "hook-secret".into()),
+        ("RELAY_DEBOUNCE_MS", "300".into()),
+        ("RELAY_DEBOUNCE_MAX_WAIT_MS", "3000".into()),
+        ("RELAY_ANSWER_DEBOUNCE_MS", "100".into()),
+        ("RELAY_ANSWER_DEBOUNCE_MAX_WAIT_MS", "1000".into()),
+        ("RELAY_TRANSCRIPT_ECHO", "false".into()),
+    ]
+    .into_iter()
+    .chain(extra.iter().map(|(k, v)| (*k, v.to_string())))
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let mut config = relay_server::config::load(None, &env, &dir).unwrap();
+    config.connectors.push(ConnectorConfig {
+        id: "telegram".into(),
+        kind: "telegram".into(),
+        channel: "telegram".into(),
+        command: vec![],
+        settings: json!({"allowed": ["42"]}),
+        enabled: true,
+    });
+    let mock = Arc::new(Mock::default());
+    let m = mock.clone();
+    let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let done =
+        tokio::spawn(relay_server::run(config, RunOptions { factory, legacy_telegram: None }, async move {
+            let _ = stopped.await;
+        }));
+    let base = format!("http://127.0.0.1:{port}");
+    for _ in 0..100 {
+        if reqwest::get(format!("{base}/healthz")).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Relay { base, mock, hook, stop: Some(stop), done, dir }
+}
+
+impl Relay {
+    async fn api(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let client = reqwest::Client::new();
+        let req = if method == "GET" {
+            client.get(format!("{}{path}", self.base))
+        } else {
+            client.post(format!("{}{path}", self.base))
+        };
+        let req = req.bearer_auth(TOKEN);
+        let req = if let Some(b) = body { req.json(&b) } else { req };
+        let res = req.send().await.unwrap();
+        (res.status().as_u16(), res.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn wait_hook(&self, n: usize) -> Vec<(HeaderMap, Value)> {
+        for _ in 0..100 {
+            if self.hook.calls.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.hook.calls.lock().unwrap().clone()
+    }
+
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        self.done.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    /// Stops and keeps the state folder for a restart.
+    async fn halt(mut self) -> std::path::PathBuf {
+        let _ = self.stop.take().unwrap().send(());
+        self.done.await.unwrap().unwrap();
+        self.dir.clone()
+    }
+}
+
+fn inbound(id: &str, text: &str) -> Inbound {
+    let mut m = Inbound::new(id, "42", "42", 1_700_000_000);
+    m.text = text.into();
+    m.kind = MessageKind::Text;
+    m.sender_name = Some("Ana".into());
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwards_a_burst_as_one_post_and_answers_through_the_api() {
+    let relay = start_relay("burst").await;
+    let sink = relay.mock.sink();
+    sink.inbound(inbound("1", "first")).await.unwrap();
+    sink.inbound(inbound("2", "second")).await.unwrap();
+    // A sender outside the allowlist is refused by the relay itself.
+    let mut stranger = inbound("3", "let me in");
+    stranger.sender = "7".into();
+    assert!(sink.inbound(stranger).await.is_err());
+
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls.len(), 1);
+    // The platform delivers message 2 again after it went out: nothing is stored or sent again.
+    sink.inbound(inbound("2", "second")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(relay.hook.calls.lock().unwrap().len(), 1);
+    // The batch's own row is removed once its POST returned (later on a loaded machine); a
+    // re-buffered redelivery would stay for good.
+    let store = relay_store::Store::open(&relay.dir.join("relay.db")).unwrap();
+    for _ in 0..100 {
+        if store.buffered().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(store.buffered().unwrap().is_empty(), "a redelivery would be replayed on restart");
+    drop(store);
+    let (headers, body) = &calls[0];
+    assert_eq!(headers["x-relay-schema"], "1");
+    assert_eq!(headers["authorization"], "Bearer hook-secret");
+    assert_eq!(body["text"], "first\nsecond");
+    assert_eq!(body["messageId"], "2");
+    assert_eq!(body["fromName"], "Ana");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+
+    // Send a question with buttons; the text is chunked at the connector's 20 characters.
+    let (status, sent) = relay
+        .api("POST", "/v1/send", Some(json!({"channel": "telegram", "chatId": "42", "text": "Two questions for you now", "replyTo": "2", "buttons": {"questions": "Merge?:Yes*|No;Deploy?:Now*|Later", "allRecommended": true}})))
+        .await;
+    assert_eq!(status, 200, "{sent}");
+    assert_eq!(sent["ok"], true);
+    let ids = sent["messageIds"].as_array().unwrap().clone();
+    assert!(ids.len() >= 2);
+    let question_id = ids.last().unwrap().as_str().unwrap().to_string();
+    {
+        let commands = relay.mock.commands.lock().unwrap();
+        let texts: Vec<&relay_connector::SendText> = commands
+            .iter()
+            .filter_map(|c| if let Command::SendText(t) = c { Some(t) } else { None })
+            .collect();
+        assert_eq!(texts[0].reply_to.as_deref(), Some("2"));
+        assert!(texts[1..].iter().all(|t| t.reply_to.is_none()));
+        assert!(texts.last().unwrap().buttons.as_ref().unwrap().last().unwrap()[0].data == "a:all");
+    }
+
+    // The owner taps "all recommended": toast, edited question, and one webhook POST.
+    let mut tap = Answer::default();
+    tap.chat = Some("42".into());
+    tap.sender = "42".into();
+    tap.message_id = Some(question_id.clone());
+    tap.data = Some("a:all".into());
+    let result = sink.answer(tap.clone()).await.unwrap();
+    assert_eq!(result.toast.as_deref(), Some("✅"));
+    assert!(result.edit.unwrap().buttons.is_empty());
+    assert_eq!(sink.answer(tap).await.unwrap().toast.as_deref(), Some("Already answered."));
+    let calls = relay.wait_hook(2).await;
+    let answer = &calls[1].1;
+    assert_eq!(answer["messageId"], question_id.as_str());
+    assert_eq!(answer["answers"].as_array().unwrap().len(), 2);
+    assert_eq!(answer["quoted"]["from"], "bot");
+
+    // History, the /internal alias and auth.
+    let (status, history) =
+        relay.api("GET", "/internal/history?channel=telegram&chatId=42&limit=50", None).await;
+    assert_eq!(status, 200);
+    let messages = history["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|m| m["from"] == "bot" && m["direction"] == "out"));
+    assert!(messages.iter().any(|m| m["from"] == "owner" && m["text"] == "first"));
+    let res =
+        reqwest::Client::new().post(format!("{}/v1/send", relay.base)).json(&json!({})).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+
+    // Capabilities: no stickers on this connector; unknown channels; validation messages.
+    let (status, err) = relay
+        .api("POST", "/v1/send", Some(json!({"channel": "telegram", "chatId": "42", "sticker": "CAAC"})))
+        .await;
+    assert_eq!((status, err["error"].as_str().unwrap()), (400, "unsupported: stickers on telegram (mock)"));
+    let (status, err) = relay
+        .api("POST", "/v1/send", Some(json!({"channel": "whatsapp", "chatId": "x", "text": "hi"})))
+        .await;
+    assert_eq!(status, 400);
+    assert!(err["error"].as_str().unwrap().starts_with("whatsapp is disabled"));
+    let (status, err) =
+        relay.api("POST", "/v1/send", Some(json!({"channel": "telegram", "chatId": "42"}))).await;
+    assert_eq!((status, err["error"].as_str().unwrap()), (400, "text or files is required"));
+    let (status, _) = relay
+        .api(
+            "POST",
+            "/v1/react",
+            Some(json!({"channel": "telegram", "chatId": "42", "messageId": "1", "emoji": "👍"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = relay
+        .api(
+            "POST",
+            "/v1/edit",
+            Some(json!({"channel": "telegram", "chatId": "42", "messageId": "101", "text": "fixed"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, err) = relay
+        .api("POST", "/v1/delete", Some(json!({"channel": "telegram", "chatId": "42", "messageId": "101"})))
+        .await;
+    assert_eq!((status, err["error"].as_str().unwrap()), (400, "unsupported: delete on telegram (mock)"));
+    let (status, status_body) = relay.api("GET", "/v1/status", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_body["connectors"][0]["started"], true);
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tells_the_owner_when_the_webhook_refuses_and_flushes_on_shutdown() {
+    let relay = start_relay("refused").await;
+    *relay.hook.status.lock().unwrap() = 400;
+    relay.mock.sink().inbound(inbound("1", "hello?")).await.unwrap();
+    relay.wait_hook(1).await;
+    for _ in 0..50 {
+        if relay.mock.texts().iter().any(|t| t.contains("did not receive this message")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        relay.mock.texts().iter().any(|t| t.contains("⚠️ The bot did not receive this message")),
+        "{:?}",
+        relay.mock.texts()
+    );
+
+    // A message still waiting in its batch goes out when the relay stops.
+    *relay.hook.status.lock().unwrap() = 200;
+    relay.mock.sink().inbound(inbound("2", "last words")).await.unwrap();
+    let hook = relay.hook.clone();
+    relay.stop().await;
+    let calls = hook.calls.lock().unwrap().clone();
+    assert_eq!(calls.last().unwrap().1["text"], "last words");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_behind_a_local_proxy_restricts_files_too() {
+    // Loopback, but bots come through a reverse proxy or SSH tunnel: public_url says so.
+    for (name, extra) in [
+        ("proxy", ("RELAY_PUBLIC_URL", "https://relay.example.test")),
+        ("restricted", ("RELAY_RESTRICT_FILES", "true")),
+    ] {
+        let relay = start_relay_with(name, &[extra]).await;
+        let outside = relay.dir.join("outside.txt");
+        std::fs::write(&outside, b"not for remote bots").unwrap();
+        let send = |path: String| {
+            relay.api(
+                "POST",
+                "/v1/send",
+                Some(json!({"channel": "telegram", "chatId": "42", "files": [path]})),
+            )
+        };
+        let (status, err) = send(outside.to_string_lossy().into_owned()).await;
+        assert_eq!(status, 400, "{name}: {err}");
+        assert!(err["error"].as_str().unwrap().starts_with("not allowed:"), "{name}: {err}");
+        // A path that does not resolve is refused as well (fail closed).
+        let (status, _) =
+            send(relay.dir.join("inbox").join("missing.txt").to_string_lossy().into_owned()).await;
+        assert_eq!(status, 400, "{name}");
+        // A received file is fine, and the connector gets its resolved path.
+        let inbox = relay.dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("photo.jpg"), b"jpeg").unwrap();
+        let spelled = inbox.join(".").join("photo.jpg");
+        let (status, body) = send(spelled.to_string_lossy().into_owned()).await;
+        assert_eq!(status, 200, "{name}: {body}");
+        let sent = relay.mock.commands.lock().unwrap().iter().rev().find_map(|c| match c {
+            Command::SendFile(f) => Some(f.path.clone()),
+            _ => None,
+        });
+        let expected = std::fs::canonicalize(inbox.join("photo.jpg")).unwrap();
+        assert_eq!(sent.as_deref(), Some(expected.to_string_lossy().as_ref()), "{name}");
+        relay.stop().await;
+    }
+    // A local relay without public_url keeps accepting any path for local bots.
+    let relay = start_relay("local-paths").await;
+    let outside = relay.dir.join("outside.txt");
+    std::fs::write(&outside, b"local bot file").unwrap();
+    let (status, body) = relay
+        .api(
+            "POST",
+            "/v1/send",
+            Some(json!({"channel": "telegram", "chatId": "42", "files": [outside.to_string_lossy()]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
+    // Listening on all interfaces: the relay is for bots on other machines.
+    let relay =
+        start_relay_with("remote", &[("RELAY_HOST", "0.0.0.0"), ("RELAY_ALLOW_NON_LOOPBACK", "true")]).await;
+    let outside = relay.dir.join("outside.txt");
+    std::fs::write(&outside, b"not for remote bots").unwrap();
+    let (status, err) = relay
+        .api(
+            "POST",
+            "/v1/send",
+            Some(json!({"channel": "telegram", "chatId": "42", "files": [outside.to_string_lossy()]})),
+        )
+        .await;
+    assert_eq!(status, 400, "{err}");
+    assert!(err["error"].as_str().unwrap().starts_with("not allowed:"), "{err}");
+
+    // Two uploads of the same name at the same time each get their own file.
+    let upload = |content: &'static [u8]| {
+        let form = reqwest::multipart::Form::new()
+            .text("request", json!({"channel": "telegram", "chatId": "42"}).to_string())
+            .part("file", reqwest::multipart::Part::bytes(content).file_name("same.pdf"));
+        reqwest::Client::new()
+            .post(format!("{}/v1/send", relay.base))
+            .bearer_auth(TOKEN)
+            .multipart(form)
+            .send()
+    };
+    let (a, b) = tokio::join!(upload(b"first"), upload(b"second"));
+    assert_eq!((a.unwrap().status().as_u16(), b.unwrap().status().as_u16()), (200, 200));
+    let sent: Vec<String> = relay
+        .mock
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| if let Command::SendFile(f) = c { Some(f.path.clone()) } else { None })
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0], sent[1]);
+
+    // A field named `sticker` becomes the sticker (this connector has none: refused as such).
+    let form = reqwest::multipart::Form::new()
+        .text("request", json!({"channel": "telegram", "chatId": "42"}).to_string())
+        .part("sticker", reqwest::multipart::Part::bytes(&b"RIFF"[..]).file_name("s.webp"));
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/send", relay.base))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let err: Value = res.json().await.unwrap();
+    assert_eq!(err["error"], "unsupported: stickers on telegram (mock)", "{err}");
+
+    // A malformed upload leaves nothing behind, nor does a refused one; the files that were sent
+    // stay, because the history points at them.
+    let form = reqwest::multipart::Form::new()
+        .part("file", reqwest::multipart::Part::bytes(&b"x"[..]).file_name("x.bin"));
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/send", relay.base))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 400);
+    let uploads = relay.dir.join("uploads");
+    let left = std::fs::read_dir(&uploads).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 2, "the two sent uploads are kept, the refused ones are not");
+    let (_, history) = relay.api("GET", "/v1/history?channel=telegram&chatId=42&limit=50", None).await;
+    let files: Vec<String> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["attachments"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a.as_str().map(String::from))
+        .collect();
+    assert_eq!(files.len(), 2, "{history}");
+    for f in &files {
+        assert!(std::path::Path::new(f).is_file(), "history points at a removed upload: {f}");
+    }
+    relay.stop().await;
+}
+
+/// Uploads the files as one multipart send; the answer's status and the upload files left.
+async fn upload_files(relay: &Relay, files: &[(&'static str, &'static [u8])]) -> (u16, Vec<String>) {
+    let mut form = reqwest::multipart::Form::new()
+        .text("request", json!({"channel": "telegram", "chatId": "42"}).to_string());
+    for (name, bytes) in files {
+        form = form.part("file", reqwest::multipart::Part::bytes(*bytes).file_name(*name));
+    }
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/send", relay.base))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let mut left = Vec::new();
+    for dir in std::fs::read_dir(relay.dir.join("uploads")).into_iter().flatten().flatten() {
+        for sub in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                left.push(f.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    (res.status().as_u16(), left)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_keep_exactly_the_files_that_were_sent() {
+    let relay = start_relay("upload-outcome").await;
+    // The platform takes the first file and refuses the second (a client error: 400).
+    *relay.mock.file_error.lock().unwrap() = Some(("b.pdf".into(), ConnectorError::too_large("too big")));
+    let (status, left) = upload_files(&relay, &[("a.pdf", b"first"), ("b.pdf", b"second")]).await;
+    assert_eq!(status, 400);
+    assert_eq!(left, vec!["a.pdf"], "the sent file must stay, the refused one go");
+    // Nothing goes out at all (a channel failure: 502): nothing stays.
+    let _ = std::fs::remove_dir_all(relay.dir.join("uploads"));
+    *relay.mock.file_error.lock().unwrap() = Some(("c.pdf".into(), ConnectorError::failed("down")));
+    let (status, left) = upload_files(&relay, &[("c.pdf", b"third")]).await;
+    assert_eq!(status, 502);
+    assert!(left.is_empty(), "{left:?}");
+    let folders = std::fs::read_dir(relay.dir.join("uploads")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(folders, 0, "an upload folder with nothing sent stayed");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_use_the_configured_bot_label() {
+    let relay = start_relay_with("labels", &[("RELAY_WEBHOOK_BOT_LABEL", "nova")]).await;
+    let (status, sent) = relay
+        .api(
+            "POST",
+            "/v1/send",
+            Some(json!({"channel": "telegram", "chatId": "42", "text": "Deploy?", "buttons": "Yes*|No"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{sent}");
+    let mut tap = Answer::default();
+    tap.chat = Some("42".into());
+    tap.sender = "42".into();
+    tap.message_id = Some(sent["messageId"].as_str().unwrap().into());
+    tap.data = Some("a:0:0".into());
+    relay.mock.sink().answer(tap).await.unwrap();
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls[0].1["quoted"]["from"], "nova");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_attachments_get_download_urls_for_remote_bots() {
+    let relay = start_relay_with("urls", &[("RELAY_PUBLIC_URL", "http://relay.test:7780")]).await;
+    let inbox = relay.dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("photo.jpg"), b"jpeg").unwrap();
+    let mut photo = inbound("1", "");
+    photo.kind = MessageKind::Image;
+    let mut media = relay_connector::Media::new("image/jpeg");
+    media.path = Some(inbox.join("photo.jpg").to_string_lossy().into_owned());
+    photo.media = Some(media);
+    relay.mock.sink().inbound(photo).await.unwrap();
+    relay.wait_hook(1).await;
+    // The owner quotes the bare photo: its file comes from the history, with a URL.
+    let mut reply = inbound("2", "this one");
+    reply.quoted = Some(relay_connector::Quoted::new("1"));
+    relay.mock.sink().inbound(reply).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    let quoted = &calls[1].1["quoted"]["attachments"][0];
+    assert!(quoted["url"].as_str().unwrap().starts_with("http://relay.test:7780/v1/files/"), "{quoted}");
+    assert!(calls[0].1["attachments"][0]["url"].is_string());
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_voice_note_is_not_echoed_twice() {
+    let relay = start_relay_with(
+        "echo",
+        &[("RELAY_TRANSCRIPT_ECHO", "true"), ("RELAY_WHISPER_BIN", "/nonexistent/whisper-cli")],
+    )
+    .await;
+    let inbox = relay.dir.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let voice = |id: &str| {
+        let path = inbox.join(format!("{id}.oga"));
+        std::fs::write(&path, b"ogg").unwrap();
+        let mut m = inbound(id, "");
+        m.kind = MessageKind::Audio;
+        let mut media = relay_connector::Media::new("audio/ogg");
+        media.path = Some(path.to_string_lossy().into_owned());
+        m.media = Some(media);
+        m
+    };
+    // Voice note 5 was echoed before a crash; its replay must not echo it again.
+    let store = relay_store::Store::open(&relay.dir.join("relay.db")).unwrap();
+    store.record(&relay_core::history::HistoryRecord {
+        channel: "telegram".into(),
+        chat_id: "42".into(),
+        message_id: Some("99".into()),
+        direction: relay_core::history::Direction::Out,
+        from: "relay".into(),
+        text: "⚠️ Voice note not transcribed: x".into(),
+        reply_to: Some("5".into()),
+        ..Default::default()
+    });
+    relay.mock.sink().inbound(voice("5")).await.unwrap();
+    relay.wait_hook(1).await;
+    assert!(relay.mock.texts().is_empty(), "echoed again: {:?}", relay.mock.texts());
+    // A new voice note still gets its echo.
+    relay.mock.sink().inbound(voice("6")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(relay.mock.texts().len(), 1, "{:?}", relay.mock.texts());
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_every_attempt_with_one_id_per_call() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let relay = start_relay_with("signed", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
+    *relay.hook.fail_first.lock().unwrap() = 1;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    for _ in 0..100 {
+        if !relay.hook.calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let raw = relay.hook.raw.lock().unwrap().clone();
+    assert_eq!(raw.len(), 2, "one refused attempt and its retry");
+    let key = relay_server::signing::SigningKey::parse(SECRET).unwrap();
+    let header = |h: &HeaderMap, k: &str| h.get(k).unwrap().to_str().unwrap().to_string();
+    for (headers, body) in &raw {
+        let id = header(headers, "webhook-id");
+        let ts: i64 = header(headers, "webhook-timestamp").parse().unwrap();
+        assert!(id.starts_with("msg_"), "{id}");
+        assert!((relay_core::time::now_ms() / 1000 - ts).abs() < 60);
+        assert_eq!(header(headers, "webhook-signature"), key.sign(&id, ts, body));
+        // The bearer token still goes along.
+        assert_eq!(header(headers, "authorization"), "Bearer hook-secret");
+    }
+    assert_eq!(header(&raw[0].0, "webhook-id"), header(&raw[1].0, "webhook-id"), "a retry keeps its id");
+    relay.mock.sink().inbound(inbound("2", "again")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_ne!(
+        header(&calls[0].0, "webhook-id"),
+        header(&calls[1].0, "webhook-id"),
+        "a new call gets a new id"
+    );
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_replayed_after_a_crash_keeps_its_webhook_id() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", SECRET)];
+    let relay = start_relay_in("replay-id", &signed, true).await;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    let first = relay.wait_hook(1).await;
+    let id = first[0].0["webhook-id"].to_str().unwrap().to_string();
+    let dir = relay.halt().await;
+    // The relay died after the POST was accepted and before its buffer row was removed.
+    relay_store::Store::open(&dir.join("relay.db"))
+        .unwrap()
+        .buffer_add("telegram", &inbound("1", "hello"))
+        .unwrap();
+    let relay = start_relay_in("replay-id", &signed, false).await;
+    let again = relay.wait_hook(1).await;
+    assert_eq!(again.len(), 1, "the row was not replayed");
+    assert_eq!(again[0].0["webhook-id"].to_str().unwrap(), id, "the replay got a new webhook-id");
+    // A different message is a different call.
+    relay.mock.sink().inbound(inbound("2", "other")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_ne!(calls[1].0["webhook-id"].to_str().unwrap(), id);
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_installations_never_share_a_webhook_id() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", SECRET)];
+    let mut ids = Vec::new();
+    for name in ["install-a", "install-b"] {
+        let relay = start_relay_with(name, &signed).await;
+        relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+        let calls = relay.wait_hook(1).await;
+        ids.push(calls[0].0["webhook-id"].to_str().unwrap().to_string());
+        relay.stop().await;
+    }
+    assert_ne!(ids[0], ids[1], "the same message ids in two relays gave the same webhook-id");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirected_webhook_call_is_not_followed() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let relay = start_relay_with("redirect", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
+    let (elsewhere, other) = start_hook().await;
+    *relay.hook.redirect.lock().unwrap() = Some(elsewhere);
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    for _ in 0..60 {
+        if !relay.hook.raw.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!relay.hook.raw.lock().unwrap().is_empty());
+    assert!(other.raw.lock().unwrap().is_empty(), "the signed call followed the redirect");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn health_answers_local_clients_but_not_through_a_proxy() {
+    let relay = start_relay("health").await;
+    let get = |header: Option<(&'static str, &'static str)>| {
+        let mut req = reqwest::Client::new().get(format!("{}/healthz", relay.base));
+        if let Some((k, v)) = header {
+            req = req.header(k, v);
+        }
+        req.send()
+    };
+    assert_eq!(get(None).await.unwrap().status().as_u16(), 200);
+    // A reverse proxy on the same machine connects over loopback but says whom it forwards.
+    for h in
+        [("x-forwarded-for", "203.0.113.7"), ("forwarded", "for=203.0.113.7"), ("x-real-ip", "203.0.113.7")]
+    {
+        assert_eq!(get(Some(h)).await.unwrap().status().as_u16(), 404, "{}", h.0);
+    }
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsigned_calls_carry_no_signature_headers() {
+    let relay = start_relay("unsigned").await;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    let calls = relay.wait_hook(1).await;
+    assert!(calls[0].0.get("webhook-signature").is_none() && calls[0].0.get("webhook-id").is_none());
+    relay.stop().await;
+}
+
+#[allow(dead_code)]
+fn unused(_: HashMap<String, String>, _: SocketAddr) {}

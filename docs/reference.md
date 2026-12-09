@@ -1,0 +1,250 @@
+# Reference: webhook and API
+
+This is the contract between orca-relay and the Orca bot. The webhook body is **schema 1**: the same fields, types and meaning as the first release of the relay; newer data only ever appears as optional fields. Every POST carries `X-Relay-Schema: 1`. The API lives under `/v1/*`; `/internal/*` stays a permanent alias.
+
+## Inbound: the webhook
+
+Allowed messages are POSTed to the webhook URL with `content-type: application/json` (plus `Authorization: Bearer <webhook token>` when one is set, and a [signature](#signed-calls) when a signing key is set). Consecutive messages of a chat are [debounced](#debounce) into one POST; a single message looks like this:
+
+```jsonc
+{
+  "channel": "whatsapp", // the connector's channel: "whatsapp", "telegram", or another one a connector adds
+  "chatId": "15551234567@s.whatsapp.net", // WhatsApp JID, or the Telegram chat id ("42")
+  "from": "15551234567", // phone number, or Telegram user id
+  "fromName": "Alex", // optional: push name / Telegram name
+  "messageId": "3EB0C0FFEE", // use it for replyTo and reactions
+  "text": "look at this", // text or caption ("" for a bare voice note)
+  "replyTo": "3EB0BEEF", // optional: id of the message this one quotes
+  "quoted": {
+    // optional: what the quoted message was (see below)
+    "messageId": "3EB0BEEF", // same as replyTo
+    "from": "bot", // "owner", "bot", a display name, or "unknown"
+    "text": "Done.", // text or caption ("" when unknown, e.g. a bare file)
+    "attachments": [] // optional: its files, when the relay's history has them
+  },
+  "attachments": [
+    // files saved on the relay's machine (absolute paths)
+    {
+      "path": "/home/user/.local/share/orca-relay/inbox/3EB0C0FFEE.jpg",
+      "mime": "image/jpeg",
+      "name": "3EB0C0FFEE.jpg",
+      "url": "http://100.64.0.10:7780/v1/files/…" // optional: only with public_url (relay on another machine)
+    }
+  ],
+  "mediaError": "file is too large", // optional: media that could not be stored, or "not transcribed: <why>"
+  "answers": [], // optional: the owner answered a question by button or poll, see below
+  "ts": "2026-11-23T21:00:00.000Z",
+  "transcript": "…", // optional: voice note / audio transcription
+  "edited": true, // optional (new): the owner edited message `messageId`; `text` is the new text
+  "deleted": true, // optional (new): the owner deleted message `messageId`
+  "sticker": { "emoji": "👍", "animated": false, "fileId": "…" }, // optional (new): a sticker (the image is in attachments when stored)
+  "location": { "latitude": 52.52, "longitude": 13.405, "name": "Cafe", "address": "Main St 1" }, // optional (new)
+  "contacts": [{ "name": "Sam", "phones": ["+15550001111"], "vcard": "BEGIN:VCARD…" }], // optional (new)
+  "messages": [
+    // every message of the POST, oldest first, each with the fields above (no "messages")
+    { "messageId": "3EB0C0FFEE", "text": "look at this", "…": "…" }
+  ]
+}
+```
+
+`from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
+
+Bots must tolerate channels they do not know (a new connector) and fields they do not know.
+
+### Signed calls
+
+With `webhook.signing_key` (`RELAY_WEBHOOK_SIGNING_KEY`) set, every call is signed as [Standard Webhooks](https://www.standardwebhooks.com/) specifies, which is what Orca checks when a webhook's card has a Standard Webhooks signing secret (Orca then refuses calls without a valid signature, so a leaked URL alone cannot start the bot):
+
+- `webhook-id`: `msg_` and a hash of this relay's installation id (random, kept in its database) and the messages the call carries. It is the same on every retry, and when the relay sends the same batch again after a restart (it stopped after the POST and before noting it), so a receiver can drop the repeat; two relays with their own databases never share an id (a copied state folder is the same installation until its database is created anew). It is best effort, not an exactly-once guarantee: a replayed batch whose messages differ (part of it was already noted as done, or newer messages joined it) gets another id, and the receiver sees those messages again. To drop repeats message by message, use `channel`, `chatId` and `messageId` of each entry of `messages` for an original message; an edit needs its `ts` and `text` too (one message can be edited several times), and a delete its `deleted` flag.
+- `webhook-timestamp`: the attempt's time in Unix seconds (retries are signed again).
+- `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>` over the exact bytes sent, keyed with the base64-decoded secret (the `whsec_` prefix removed).
+
+The bearer token still goes along when one is set. Redirects are not followed (a signed call never reaches another address): the webhook URL must be the final one. Any other receiver can verify the same headers with a Standard Webhooks library.
+
+### Debounce
+
+People often send a thought as several messages (or a voice note plus a line of text). The relay buffers them per chat and POSTs them together:
+
+- Each message restarts a quiet timer of `RELAY_DEBOUNCE_MS` (default 8000). The batch goes out once the chat stayed quiet that long **and** no message of it is still downloading or being transcribed, so a voice note never leaves without its transcript or alone.
+- `RELAY_DEBOUNCE_MAX_WAIT_MS` (default 30000) after its first message the batch closes even if the owner keeps typing; later messages start the next batch, which is sent after it. A message still pending then gets up to 7 minutes in all; past that it goes without its media and with `mediaError: "not transcribed: timed out"` (`"media not processed: …"` for other files).
+- `RELAY_DEBOUNCE_MS=0` sends each message as soon as its media is ready.
+- Answers to questions (button taps, poll votes) join the same batch with a shorter timing: `RELAY_ANSWER_DEBOUNCE_MS` (default 3000) quiet and `RELAY_ANSWER_DEBOUNCE_MAX_WAIT_MS` (default 10000) cap. An answer's quiet time replaces the batch's after it and its cap can only bring the batch's deadline closer, so typed messages waiting when the owner taps go out in the same POST.
+
+The top level reads like one message and `messages` lists each one. With several messages, `messageId`, `from`, `fromName` and `ts` are the **last** message's (react to or quote that one); `text` and `transcript` join the non-empty ones with `\n`; `attachments`, `answers` and `contacts` are concatenated in order; `mediaError` joins the distinct ones with `; `; `replyTo` and `quoted` are those of the **first** message that quotes something; `sticker` and `location` are the last message's that has one; `edited` and `deleted` appear only on the entries of `messages` they belong to. A single message is the same body with `messages: [itself]`.
+
+**Stop and restart.** On a stop signal (Ctrl+C, closing the terminal, SIGTERM, a service stop) the relay sends every open batch at once with one short webhook attempt before it exits; a batch whose media is still downloading or transcribing 3 s later is not sent bare but kept for the next start. Nothing waiting is lost when the send fails or the process is killed outright: every accepted message stays in the database until its batch is done with and is replayed on the next start. A message that fails 3 times (it crashed the relay each time) is dropped and the owner is asked to send it again. Delivery is at least once: a kill right after a POST can send that batch again.
+
+`quoted` comes from the platform first and from the relay's [history](#history) for what the platform leaves out: the text of a bare file, a transcript, attachments. It is omitted when neither knows anything about the quoted message; `replyTo` is always there.
+
+### Answers to questions
+
+When the owner taps an inline button or votes in a poll the bot sent, the relay acknowledges and edits the message at once and POSTs the answer after a short batch window. Orca folds webhook calls that arrive while a run is starting into one run that only sees the first body, so answers close together are sent as **one** POST: `messages` holds one entry per tap or vote, the top-level `answers` concatenates them in order, and typed messages still waiting go along in the same POST. A single answer looks like an owner message quoting the question, plus `answers`:
+
+```jsonc
+{
+  "channel": "telegram",
+  "chatId": "42",
+  "from": "42",
+  "fromName": "Alex",
+  "messageId": "120", // the question message (a tap has no message of its own)
+  "text": "Yes, merge", // the label; several questions: "1. Merge?: Yes\n2. Deploy?: Later"; poll: "home, beach"
+  "replyTo": "120",
+  "quoted": { "messageId": "120", "from": "bot", "text": "Merge PR #12?" },
+  "attachments": [],
+  "answers": [
+    {
+      "type": "button", // or "poll"
+      "question": "Merge PR #12?",
+      "questionIndex": 0,
+      "options": ["Yes, merge"],
+      "optionIndexes": [0],
+      "recommended": true, // buttons: the chosen option was the recommended one
+      "all": true // buttons, optional: answered with the answer-all button
+    }
+  ],
+  "ts": "2026-11-30T21:00:00.000Z",
+  "messages": [{ "…": "…" }]
+}
+```
+
+- **Buttons.** A tap is acknowledged, stored, and the message is edited to show the choice (`✅ Yes, merge`, or `✅ 2 · Later` per question). Answered questions lose their buttons; a second tap only shows "Already answered." The answer-all button answers every open question with its recommended option. Buttons sent by the previous relay keep working (same button data and stored questions).
+- **Polls.** Sent non-anonymous so the vote reaches the bot. The first vote is forwarded and the poll is closed; a retracted vote is ignored.
+- **Force reply.** The owner's typed answer is an ordinary message whose `replyTo` / `quoted` is the question.
+
+Taps and votes are not replayed after a crash: the answer is stored before it is sent, so a relay killed in between loses that answer.
+
+### Voice notes
+
+Voice notes are transcribed with ffmpeg + whisper.cpp. A configured path that no longer exists falls back to `ffmpeg` / `whisper-cli` on PATH with a WARN. When transcription is unavailable or fails, the message is still forwarded with the audio attachment and `mediaError: "not transcribed: <why>"`. Unless `RELAY_TRANSCRIPT_ECHO=false`, the relay replies to the voice note with `🎙️ <transcript>` (or `⚠️ Voice note not transcribed: <why>`), kept in the history with `from: "relay"`. A voice note replayed after a restart is not echoed again.
+
+Delivery is retried with backoff (1 s up to 1 min, about 2 min in total) on network errors, 5xx, 408, 425 and 429. If it still fails, the sender gets a short "<bot name> did not receive this message" notice. A message id seen twice is forwarded once.
+
+## Outbound: the API
+
+The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer <api token>` (no token configured, no access; compared in constant time). Answers are JSON; errors are `{ "ok": false, "error": "…" }` with 400 (bad request, or something the channel's connector does not support) or 502 (the channel failed). `/internal/<name>` is the same as `/v1/<name>`.
+
+| Endpoint | Body or query | Answer |
+| --- | --- | --- |
+| `POST /v1/send` | `{ channel, chatId, text?, files?, replyTo?, buttons?, poll?, forceReply?, sticker?, location?, contact? }` | `{ ok, messageId, messageIds }` |
+| `POST /v1/react` | `{ channel, chatId, messageId, emoji }` (`""` removes it) | `{ ok }` |
+| `POST /v1/typing` | `{ channel, chatId, on }` | `{ ok }` |
+| `POST /v1/edit` | `{ channel, chatId, messageId, text }` (a message the bot sent) | `{ ok }` |
+| `POST /v1/delete` | `{ channel, chatId, messageId }` (a message the bot sent) | `{ ok }` |
+| `GET /v1/history` | `channel, chatId, limit?, before?` | `{ ok, messages }` |
+| `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
+| `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
+| `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
+| `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
+
+**Send.** Long text is split into several messages (at the connector's limit); the first one quotes `replyTo`. `files` are absolute paths on the relay's machine (up to 10), sent after the text, images as photos and everything else as documents. `POST /v1/send` also takes `multipart/form-data`: the JSON body in a `request` field, the files as file fields, and a sticker as a field named `sticker` (`orca-relay send` does this by itself when the relay is not local). Each upload gets its own folder under `<state dir>/uploads`. When the send is done, whatever its answer, the files that went out stay like received files in the inbox (the history points at them; nothing is pruned, so clean up `uploads` yourself if needed) and the others are removed. A `400` or `502` can come after part of the request went out: the history lists what did. When bots may be on another machine (the API listens off loopback, or `api.public_url` is set for a reverse proxy or tunnel, or `api.restrict_files = true`), `files` and sticker paths must be uploads, received files (the inbox) or lie in `api.send_dirs` (`RELAY_SEND_DIRS`); a path is resolved (links included) before the check, the connector gets the resolved path, and one that does not resolve is refused. Otherwise (a local relay for a local bot) any path on the relay's machine works, as before; `restrict_files = false` keeps that explicitly. `messageId` is the first message sent. Polls, stickers, locations and contacts are sent alone:
+
+- `sticker`: an absolute `.webp` path, a platform sticker id (Telegram `file_id`, for example one the owner sent), or `{ path }` / `{ fileId }`.
+- `location`: `{ latitude, longitude, name?, address? }` (with both name and address Telegram sends a venue).
+- `contact`: `{ name, phone, vcard? }`.
+
+What each channel supports depends on its connector (`GET /v1/status` lists the capabilities). A request for something the connector does not advertise fails with `400 unsupported: <capability> on <channel> (<connector>)`, never silently.
+
+| Feature | Telegram | WhatsApp (whatsmeow, whatsapp-rust, Baileys) |
+| --- | --- | --- |
+| Text, files, replies, reactions, typing | yes | yes |
+| Voice notes in (transcribed) | yes | yes |
+| Buttons, force reply | yes | no |
+| Polls | yes | no |
+| Edit / delete own messages | yes / yes | yes / yes |
+| Owner's edits / deletes reach the bot | edits | edits and deletes |
+| Stickers, locations, contacts (both ways) | yes | yes |
+
+Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until something is sent to that chat, or for at most 2 minutes. On WhatsApp it is a single "composing" presence.
+
+### Asking questions
+
+- **`buttons`**: inline buttons on the (last chunk of the) text, one block of rows per question.
+  - Short form: `"Merge?:Yes, merge*|No;Deploy?:Now|Later*"`. `;` separates questions, `|` options, `*` marks the recommended one (shown with ⭐). The question ends at the last `:` before the first `|`. A single question may be just `"Yes*|No"`, asked by `text`. Use JSON when a label contains `;`, `|` or `:`.
+  - JSON (as a string or as the value): `[{ "text": "Merge?", "options": ["Yes*", "No"] }]`, options also as `{ "label": "Yes", "recommended": true }`.
+  - Object: `{ "questions": <short form or array>, "allRecommended": true, "allLabel": "All recommended" }`. `allRecommended` adds a button answering every open question with its recommended option (each question needs one); it shows while two or more are open. Without `allLabel` it is labelled `RELAY_TELEGRAM_ALL_LABEL`.
+  - Up to 8 questions of up to 10 options (labels up to 60 characters).
+- **`poll`**: `{ question, options: [2-10 labels], multi? }`, sent alone.
+- **`forceReply`**: `true` or `{ placeholder }` with `text`.
+
+## History
+
+The relay stores every inbound message as forwarded and every message it sends (one row per text chunk or file). Nothing is pruned.
+
+`GET /v1/history?channel=telegram&chatId=42&limit=20&before=<messageId|time>` returns the `limit` (default 20, max 500) latest messages of the chat, oldest first. `before` is a message id, an ISO 8601 time or epoch milliseconds (12+ digits); only older messages are listed, and an unknown message id gives an empty list.
+
+```jsonc
+{
+  "ok": true,
+  "messages": [
+    {
+      "channel": "telegram",
+      "chatId": "42",
+      "messageId": "10", // absent when the channel did not return one
+      "direction": "in", // "in" from the owner, "out" sent by the bot or the relay
+      "from": "owner", // "bot" or "relay" (transcript echo)
+      "fromName": "Alex", // optional
+      "text": "look at this",
+      "transcript": "…", // optional
+      "attachments": ["/home/user/.local/share/orca-relay/inbox/tg-10.jpg"],
+      "replyTo": "9", // optional
+      "ts": "2026-11-23T21:00:00.000Z"
+    }
+  ]
+}
+```
+
+## The command line
+
+`orca-relay` is the relay and its client. Every command takes `--config <relay.toml>` and `--env-file <file>` (or `--no-env-file` to read none, not even `./.env`); client commands take `--api-url` and `--token` (default: `RELAY_API_URL` / `RELAY_API_TOKEN`, or the local relay's own settings).
+
+```sh
+orca-relay run                                   # the relay (the default command)
+orca-relay send --channel telegram --chat 42 --text "Done." --reply-to 10
+orca-relay send --channel telegram --chat 42 --text-file reply.md --file shot.png
+orca-relay send --channel telegram --chat 42 --text "Merge PR #12?" --buttons "Yes, merge*|No"
+orca-relay send --channel telegram --chat 42 --text "Before the deploy:" --buttons "Merge?:Yes*|No;Deploy now?:Yes|Later*" --all-recommended
+orca-relay send --channel telegram --chat 42 --poll "Where?" --option home --option beach --multi
+orca-relay send --channel telegram --chat 42 --text "Branch name?" --force-reply --placeholder "feat/..."
+orca-relay send --channel whatsapp --chat 15551234567@s.whatsapp.net --latitude 52.52 --longitude 13.405 --location-name Cafe
+orca-relay send --channel whatsapp --chat 15551234567@s.whatsapp.net --contact-name Sam --contact-phone +15550001111
+orca-relay send --channel telegram --chat 42 --sticker sticker.webp
+orca-relay react --channel telegram --chat 42 --message-id 10 --emoji "👍"
+orca-relay typing --channel whatsapp --chat 15551234567@s.whatsapp.net on
+orca-relay edit --channel telegram --chat 42 --message-id 11 --text "Done, fixed."
+orca-relay delete --channel telegram --chat 42 --message-id 11
+orca-relay history --channel telegram --chat 42 --limit 50 --before 120 --text
+orca-relay fetch <attachment url> --out downloads
+orca-relay status | doctor | config check | pair <connector> | health
+orca-relay init | token | service install|uninstall|status
+orca-relay import --from-dir <old data dir> --env <old .env> --to <new state dir>
+orca-relay conformance --builtin telegram | -- <connector command>
+```
+
+They print the relay's JSON answer and exit 1 on failure. The Windows scripts of the previous relay (`scripts\relay-send.ps1`, `scripts\relay-history.ps1`) keep working against the same API.
+
+## Configuration
+
+`relay.toml` (see [relay.example.toml](../relay.example.toml)) and `RELAY_*` variables (see [.env.example](../.env.example)); a variable overrides the file. Secrets can also come from files (`token_file`, `RELAY_*_FILE`). The relay refuses to start on an invalid value and names it; `orca-relay config check` prints the effective settings with secrets masked.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RELAY_WEBHOOK_URL` / `RELAY_WEBHOOK_TOKEN` | (none) | Where inbound messages are POSTed, and its bearer token. Unset URL: logged and dropped. |
+| `RELAY_WEBHOOK_SIGNING_KEY` | (none) | [Standard Webhooks](#signed-calls) secret (`whsec_…`, from the Orca card) that signs every call. |
+| `RELAY_API_TOKEN` / `RELAY_ADMIN_TOKEN` | (none) | Bearer tokens (32+ chars) for the API and for status/pairing. Unset API token: the API refuses every call. |
+| `RELAY_BOT_NAME` | `The bot` | Name used in the relay's own notices. |
+| `RELAY_HOST` / `RELAY_PORT` | `127.0.0.1` / `7780` | Where the API listens. Loopback unless `RELAY_ALLOW_NON_LOOPBACK=true`. |
+| `RELAY_STATE_DIR` / `RELAY_INBOX_DIR` / `RELAY_DATABASE` | `data` / `<state>/inbox` / `relay.db` | Database, received files, logs, connector sessions. |
+| `RELAY_DEBOUNCE_MS` / `..._MAX_WAIT_MS` | `8000` / `30000` | Debounce quiet time and cap. |
+| `RELAY_ANSWER_DEBOUNCE_MS` / `..._MAX_WAIT_MS` | `3000` / `10000` | The same for answers. |
+| `RELAY_TELEGRAM_BOT_TOKEN` / `RELAY_TELEGRAM_ALLOWED_USERS` | (none) | The Telegram connector and its allowed user ids. |
+| `RELAY_TELEGRAM_ALL_LABEL` / `RELAY_TELEGRAM_API_URL` | `All recommended` / `https://api.telegram.org` | Answer-all label; a self-hosted Bot API server. |
+| `RELAY_ALLOWED_NUMBERS` / `RELAY_WHATSAPP_ENABLED` | (none) / on | WhatsApp numbers allowed to talk (setting them enables WhatsApp); `false` turns it off. |
+| `RELAY_WHATSAPP_CONNECTOR` / `RELAY_WA_DB` | `whatsmeow` | `whatsmeow`, `whatsapp-rust` or a command; the whatsmeow session file. |
+| `RELAY_FFMPEG_BIN` / `RELAY_WHISPER_BIN` / `RELAY_WHISPER_MODEL` / `RELAY_WHISPER_LANG` | `ffmpeg` / (none) / (none) / `auto` | Transcription. |
+| `RELAY_TRANSCRIPT_ECHO` | `true` | Reply to each voice note with its transcript. |
+| `RELAY_PUBLIC_URL` / `RELAY_TLS_CERT` / `RELAY_TLS_KEY` | (none) | Relay on another machine: attachment URLs and built-in HTTPS. |
+| `RELAY_RESTRICT_FILES` / `RELAY_SEND_DIRS` | off loopback or with `RELAY_PUBLIC_URL`: `true` / (none) | Bots send only uploads, received files and these folders. |
+| `RELAY_WEBHOOK_BOT_LABEL` / `RELAY_WEBHOOK_RELAY_LABEL` | `bot` / `relay` | Sender labels written to the bot. |
+| `RELAY_LOG` | `info` | Log filter. |
+
+Variables of the first relay that no longer do anything (`RELAY_BRIDGE_URL`, `RELAY_BRIDGE_TOKEN`, `RELAY_BRIDGE_ADDR`, `RELAY_BRIDGE_INBOUND_URL`) are logged and ignored: WhatsApp connectors now run as children of the relay.

@@ -4,6 +4,8 @@
   indicator through the relay. Run with -Help for a short usage.
 
 .DESCRIPTION
+  Kept for existing Windows setups; `orca-relay send` does the same on every OS.
+
   Calls the relay's loopback API (POST /internal/send, /internal/react, /internal/typing)
   with the bearer token RELAY_API_TOKEN, read from the environment or from the repo's .env.
   Prints the relay's JSON answer ({ ok, messageId, messageIds }) and exits 1 on failure.

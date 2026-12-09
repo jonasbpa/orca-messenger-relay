@@ -1,0 +1,22 @@
+{
+  "name": "orca-relay-connector-baileys",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Example external WhatsApp connector for orca-relay, built on Baileys",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "orca-relay-connector-baileys": "src/main.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@12.16.1",
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "baileys": "7.1.1"
+  }
+}

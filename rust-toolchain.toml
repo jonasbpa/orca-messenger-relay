@@ -1,0 +1,5 @@
+[toolchain]
+# At least whatsapp-rust's pinned toolchain; bump together with it.
+channel = "1.100"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

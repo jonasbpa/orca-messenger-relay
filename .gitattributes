@@ -1,0 +1,11 @@
+# Normalize line endings: the code is edited on Windows and runs everywhere.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.ogg binary

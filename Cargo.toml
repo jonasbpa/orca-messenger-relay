@@ -1,0 +1,70 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/relay-connector",
+  "crates/relay-core",
+  "crates/relay-store",
+  "crates/relay-server",
+  "crates/relay-conformance",
+  "crates/orca-relay",
+  "connectors/telegram",
+  "connectors/whatsapp-rust",
+]
+default-members = ["crates/orca-relay"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/jonasbpa/orca-messenger-relay"
+authors = ["orca-messenger-relay contributors"]
+
+[workspace.dependencies]
+relay-connector = { path = "crates/relay-connector" }
+relay-core = { path = "crates/relay-core" }
+relay-store = { path = "crates/relay-store" }
+relay-server = { path = "crates/relay-server" }
+relay-conformance = { path = "crates/relay-conformance" }
+relay-connector-telegram = { path = "connectors/telegram" }
+relay-connector-whatsapp-rust = { path = "connectors/whatsapp-rust" }
+
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "multipart"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+frankenstein = { version = "0.54", default-features = false, features = ["client-reqwest"] }
+getrandom = "0.3"
+hmac = "0.13"
+jsonschema = { version = "0.65", default-features = false }
+qrcode = { version = "0.14", default-features = false }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "query", "rustls", "stream"] }
+# Pinned so its libsqlite3-sys (links = "sqlite3") matches whatsapp-rust's; upgrade them together.
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+subtle = "2"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
+toml = "1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+whatsapp-rust = { version = "0.8", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

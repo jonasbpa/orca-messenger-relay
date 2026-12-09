@@ -1,0 +1,171 @@
+name: Binaries
+
+# Builds the release archives and attaches them to the GitHub Release of a tag:
+#   orca-relay-<version>-<target>.(tar.gz|zip): orca-relay (Telegram, whatsapp-rust, TLS built
+#     in), the whatsmeow connector, README, LICENSE and the example settings;
+#   orca-relay-connector-baileys-<version>.tar.gz: the example Node connector (source).
+#
+# A release published with the Release Please app token, or by hand, runs this through the release
+# event. Without the app, release.yml calls it directly. A manual run rebuilds an existing tag.
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, for example v0.2.0
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, for example v0.2.0
+        required: true
+        type: string
+
+concurrency:
+  group: binaries-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Self-hosted (temporary): with the repository variable CI_SELF_HOSTED=true on a private repository
+# the jobs run on the owner's self-hosted runners (see ci.yml); delete the variable and remove the
+# runners before this repository is made public.
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 60
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # Self-hosted: Linux x64 and arm64 (cross-compiled) in a rust container on the WSL runner,
+        # Windows x64 on the Windows runner; no macOS or Windows arm64 archives.
+        include: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && '[
+          {"runner":["self-hosted","linux","x64","docker"],"container":"rust:1.100-bookworm","target":"x86_64-unknown-linux-gnu","goos":"linux","goarch":"amd64"},
+          {"runner":["self-hosted","linux","x64","docker"],"container":"rust:1.100-bookworm","target":"aarch64-unknown-linux-gnu","goos":"linux","goarch":"arm64","cross":true},
+          {"runner":["self-hosted","windows","x64"],"container":"","target":"x86_64-pc-windows-msvc","goos":"windows","goarch":"amd64"}
+          ]' || '[
+          {"runner":"ubuntu-24.04","container":"","target":"x86_64-unknown-linux-gnu","goos":"linux","goarch":"amd64"},
+          {"runner":"ubuntu-24.04-arm","container":"","target":"aarch64-unknown-linux-gnu","goos":"linux","goarch":"arm64"},
+          {"runner":"windows-2025","container":"","target":"x86_64-pc-windows-msvc","goos":"windows","goarch":"amd64"},
+          {"runner":"windows-11-arm","container":"","target":"aarch64-pc-windows-msvc","goos":"windows","goarch":"arm64"},
+          {"runner":"macos-15-intel","container":"","target":"x86_64-apple-darwin","goos":"darwin","goarch":"amd64"},
+          {"runner":"macos-15","container":"","target":"aarch64-apple-darwin","goos":"darwin","goarch":"arm64"}
+          ]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: connectors/whatsmeow/go.mod
+          cache-dependency-path: connectors/whatsmeow/go.sum
+
+      # The rust container has no gh (used for the upload) and, for arm64, no cross compiler.
+      - name: Container packages (self-hosted)
+        if: job.container.id
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends gh ${{ matrix.cross && 'gcc-aarch64-linux-gnu libc6-dev-arm64-cross' || '' }}
+          if [ "${{ matrix.cross }}" = true ]; then
+            {
+              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+              echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+              echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
+              echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          version="${TAG#v}"
+          cargo build --release --locked -p orca-relay --features whatsapp-rust,tls --target ${{ matrix.target }}
+          ext=""; [ "${{ matrix.goos }}" = windows ] && ext=".exe"
+          (cd connectors/whatsmeow && go build -trimpath -ldflags "-s -w -X main.version=$version" -o "../../whatsmeow-connector$ext" .)
+          name="orca-relay-$version-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/orca-relay$ext" "whatsmeow-connector$ext" README.md LICENSE CHANGELOG.md relay.example.toml .env.example "dist/$name/"
+          cd dist
+          if [ "${{ matrix.goos }}" = windows ]; then
+            if command -v 7z > /dev/null; then
+              7z a -tzip "$name.zip" "$name" > /dev/null
+            else
+              powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip'"
+            fi
+            echo "ARCHIVE=dist/$name.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            echo "ARCHIVE=dist/$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      # Artifact attestations need a public repository (or GitHub Enterprise Cloud for private ones).
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+
+      - name: Upload to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ARCHIVE" --clobber --repo "$GITHUB_REPOSITORY"
+
+      # The container runs as root; give the files back to the runner's user.
+      - name: Restore file ownership (self-hosted container)
+        if: always() && job.container.id
+        run: chown -R "$(stat -c %u:%g /__w)" /__w
+
+  baileys:
+    name: Baileys connector (source)
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Package and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="orca-relay-connector-baileys-${TAG#v}"
+          tar -czf "$name.tar.gz" --transform "s,^connectors/baileys,$name," \
+            --exclude node_modules connectors/baileys
+          # curl rather than gh, which the self-hosted runner does not have.
+          release_id=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+          asset_id=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            | python3 -c 'import json, sys; print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"] == sys.argv[1]), ""))' "$name.tar.gz")
+          if [ -n "$asset_id" ]; then
+            curl -fsS -X DELETE -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+          fi
+          curl -fsS -o /dev/null -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
+            --data-binary "@$name.tar.gz" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$name.tar.gz"

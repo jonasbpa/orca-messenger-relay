@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "connected": {
+      "type": "boolean"
+    },
+    "detail": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "loggedIn": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "connected",
+    "loggedIn"
+  ],
+  "title": "Health",
+  "type": "object"
+}

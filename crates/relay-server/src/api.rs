@@ -1,0 +1,409 @@
+//! The bot-facing HTTP API. `/v1/*` is the current path; `/internal/*` stays as a permanent
+//! alias, so scripts written for the TypeScript relay keep working.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequest, Multipart, Path as UrlPath, Query, Request, State,
+};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use relay_core::history::{HistoryEntry, parse_before};
+use relay_core::request::{parse_delete, parse_edit, parse_history, parse_react, parse_send, parse_typing};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tracing::warn;
+
+use crate::core::{Core, VERSION};
+use crate::files::{resolve, safe_name};
+use crate::send::SendError;
+
+/// Uploads through `/v1/send` (multipart) may be this big in total.
+const UPLOAD_LIMIT: usize = 100 << 20;
+
+type AppState = Arc<Core>;
+
+/// The address of the client of a request (plain or TLS listener).
+#[derive(Clone, Copy, Debug)]
+pub struct Peer(pub std::net::SocketAddr);
+
+impl<'a> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'a, tokio::net::TcpListener>>
+    for Peer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'a, tokio::net::TcpListener>) -> Self {
+        Peer(*stream.remote_addr())
+    }
+}
+
+/// An error answer: `{ok: false, error}`.
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"ok": false, "error": self.1}))).into_response()
+    }
+}
+
+fn bad(message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into())
+}
+
+impl From<SendError> for ApiError {
+    fn from(e: SendError) -> Self {
+        match e {
+            SendError::Request(m) => bad(m),
+            SendError::Channel(m) => {
+                warn!("send failed: {m}");
+                ApiError(StatusCode::BAD_GATEWAY, "send failed".into())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Send,
+    Admin,
+}
+
+/// Constant-time check of `Authorization: Bearer <token>`. No token configured, no access.
+fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
+    let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
+    let matches = |token: &Option<String>| {
+        token.as_ref().is_some_and(|t| {
+            let expected = format!("Bearer {t}");
+            got.len() == expected.len() && bool::from(got.ct_eq(expected.as_bytes()))
+        })
+    };
+    let api = &core.config.api;
+    match scope {
+        Scope::Send => matches(&api.token),
+        Scope::Admin => matches(&api.admin_token) || (api.admin_token.is_none() && matches(&api.token)),
+    }
+}
+
+fn guard(core: &Core, headers: &HeaderMap, scope: Scope) -> Result<(), ApiError> {
+    if authorized(core, headers, scope) {
+        Ok(())
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, "Forbidden resource".into()))
+    }
+}
+
+pub fn router(core: Arc<Core>) -> Router {
+    let mut app = Router::new().route("/healthz", get(healthz));
+    for prefix in ["/v1", "/internal"] {
+        app = app
+            .route(&format!("{prefix}/send"), post(send).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)))
+            .route(&format!("{prefix}/react"), post(react))
+            .route(&format!("{prefix}/typing"), post(typing))
+            .route(&format!("{prefix}/edit"), post(edit))
+            .route(&format!("{prefix}/delete"), post(delete))
+            .route(&format!("{prefix}/history"), get(history));
+    }
+    app.route("/v1/status", get(status))
+        .route("/v1/connectors/{id}/pairing", get(pairing))
+        .route("/v1/files/{id}", get(file))
+        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
+        .with_state(core)
+}
+
+/// Unauthenticated, so it only answers on the relay's own machine (also inside a container,
+/// where the health check connects over loopback). A reverse proxy on the same machine connects
+/// over loopback too, but names the client it forwards: such requests are not local.
+async fn healthz(
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let forwarded = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"]
+        .iter()
+        .any(|h| headers.contains_key(*h));
+    if !peer.ip().to_canonical().is_loopback() || forwarded {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+fn parse_json(bytes: &Bytes) -> Result<Value, ApiError> {
+    serde_json::from_slice(bytes).map_err(|_| bad("expected a JSON body"))
+}
+
+/// The folder of one multipart send: created exclusively, removed when the send is done (or
+/// failed), so uploads never pile up and two requests never share a file.
+pub struct UploadDir(Option<std::path::PathBuf>);
+
+impl UploadDir {
+    /// Keeps the uploaded files that were sent (the history points at them) and removes the
+    /// others; with none sent, the whole folder goes when the guard drops.
+    fn keep_only(&mut self, delivered: &[String]) {
+        let Some(dir) = &self.0 else { return };
+        let delivered: Vec<std::path::PathBuf> =
+            delivered.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+        let mut kept = false;
+        // Each file has its own subfolder: <dir>/<n>/<name>.
+        for sub in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let sent = std::fs::read_dir(sub.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|f| std::fs::canonicalize(f.path()).is_ok_and(|p| delivered.contains(&p)));
+            if sent {
+                kept = true;
+            } else {
+                let _ = std::fs::remove_dir_all(sub.path());
+            }
+        }
+        if kept {
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for UploadDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+static UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn new_upload_dir(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(root)?;
+    loop {
+        let n = UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = root.join(format!("{}-{}-{n}", relay_core::time::now_ms(), std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The JSON body of a send, from `application/json` or from the `request` field of a
+/// `multipart/form-data` upload. File fields are saved and added to `files`; a field named
+/// `sticker` becomes the sticker.
+async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiError> {
+    let multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("multipart/form-data"));
+    if !multipart {
+        let bytes = Bytes::from_request(req, &()).await.map_err(|_| bad("could not read the body"))?;
+        return Ok((parse_json(&bytes)?, UploadDir(None)));
+    }
+    let mut form = Multipart::from_request(req, &()).await.map_err(|_| bad("invalid multipart body"))?;
+    let store_error = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the upload".into());
+    let dir = new_upload_dir(&core.uploads_dir).map_err(|_| store_error())?;
+    let guard = UploadDir(Some(dir.clone()));
+    let mut body: Option<Value> = None;
+    let mut uploaded: Vec<String> = Vec::new();
+    let mut sticker: Option<String> = None;
+    while let Some(field) =
+        form.next_field().await.map_err(|e| bad(format!("invalid multipart body: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "request" {
+            let bytes = field.bytes().await.map_err(|_| bad("could not read the request field"))?;
+            body = Some(parse_json(&bytes)?);
+            continue;
+        }
+        let file_name = safe_name(field.file_name().unwrap_or("upload.bin"));
+        let file_dir = dir.join(format!("{}", uploaded.len() + usize::from(sticker.is_some())));
+        tokio::fs::create_dir(&file_dir).await.map_err(|_| store_error())?;
+        let path = file_dir.join(&file_name);
+        // Written as it arrives, never held whole in memory (the body limit bounds the total).
+        let mut field = field;
+        let mut file = tokio::fs::File::create(&path).await.map_err(|_| store_error())?;
+        while let Some(chunk) = field.chunk().await.map_err(|_| bad("could not read an uploaded file"))? {
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|_| store_error())?;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|_| store_error())?;
+        drop(file);
+        let path = path.to_string_lossy().into_owned();
+        if name == "sticker" {
+            sticker = Some(path);
+        } else {
+            uploaded.push(path);
+        }
+    }
+    let mut body = body.ok_or_else(|| bad("multipart sends need a `request` field with the JSON body"))?;
+    let obj = body.as_object_mut().ok_or_else(|| bad("expected a JSON object"))?;
+    if !uploaded.is_empty() {
+        let files = obj.entry("files").or_insert_with(|| json!([]));
+        let list = files.as_array_mut().ok_or_else(|| bad("files: expected an array of absolute paths"))?;
+        list.extend(uploaded.into_iter().map(Value::String));
+    }
+    if let Some(path) = sticker {
+        obj.insert("sticker".into(), json!({ "path": path }));
+    }
+    Ok((body, guard))
+}
+
+async fn send(State(core): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
+    guard(&core, req.headers(), Scope::Send)?;
+    // The upload folder lives until the send is done. Then the files that went out stay (the
+    // history points at them) and the others go, whatever the answer.
+    let (body, mut uploads) = send_body(&core, req).await?;
+    let parsed = parse_send(&body, &core.config.all_label).map_err(bad)?;
+    let channel = parsed.target.channel.clone();
+    let files = parsed.files.len();
+    let mut delivered = Vec::new();
+    let result = core.send_tracked(parsed, &mut delivered).await;
+    uploads.keep_only(&delivered);
+    let ids = result?;
+    core.audit.write("relay-send", json!({"channel": channel, "files": files}));
+    let mut out = json!({"ok": true});
+    if let Some(first) = ids.first() {
+        out["messageId"] = json!(first);
+    }
+    out["messageIds"] = json!(ids);
+    Ok(Json(out))
+}
+
+async fn react(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Send)?;
+    let req = parse_react(&parse_json(&body)?).map_err(bad)?;
+    core.react(req).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn typing(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Send)?;
+    let req = parse_typing(&parse_json(&body)?).map_err(bad)?;
+    core.typing(req).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn edit(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Send)?;
+    let req = parse_edit(&parse_json(&body)?).map_err(bad)?;
+    core.edit(req).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn delete(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Send)?;
+    let req = parse_delete(&parse_json(&body)?).map_err(bad)?;
+    core.delete(req).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+/// The latest messages of a chat (oldest first), inbound and sent.
+async fn history(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Send)?;
+    let q = parse_history(&query).map_err(bad)?;
+    let before = q.before.as_deref().map(parse_before);
+    let records = core
+        .store
+        .list(&q.target.channel, &q.target.chat_id, q.limit, before.as_ref())
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let messages: Vec<HistoryEntry> = records
+        .into_iter()
+        .map(|mut r| {
+            r.from = core.config.label(&r.from);
+            HistoryEntry::from(r)
+        })
+        .collect();
+    Ok(Json(json!({"ok": true, "messages": messages})))
+}
+
+async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Admin)?;
+    let connectors: Vec<Value> = core
+        .handles
+        .iter()
+        .map(|h| {
+            let s = h.snapshot();
+            json!({
+                "id": h.config.id,
+                "channel": h.config.channel,
+                "kind": h.config.kind,
+                "connector": s.info,
+                "started": s.started,
+                "state": s.status.state,
+                "detail": s.status.detail,
+                "pairing": s.pairing.is_some(),
+                "lastInbound": s.last_inbound.map(relay_core::time::iso_ms),
+                "capabilities": s.caps,
+            })
+        })
+        .collect();
+    let (buffered, history) = core.store.counts().unwrap_or((0, 0));
+    let last = core.last_webhook.lock().ok().and_then(|l| *l);
+    Ok(Json(json!({
+        "ok": true,
+        "version": VERSION,
+        "connectors": connectors,
+        "webhook": {
+            "configured": core.config.webhook.url.is_some(),
+            "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
+            "lastDelivered": last.map(|(_, ok)| ok),
+        },
+        "pending": {"buffered": buffered},
+        "history": {"messages": history},
+        "transcription": {"ready": core.transcriber.unavailable().is_none(), "problem": core.transcriber.unavailable()},
+    })))
+}
+
+async fn pairing(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Admin)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let s = handle.snapshot();
+    Ok(Json(json!({"ok": true, "state": s.status.state, "pairing": s.pairing})))
+}
+
+/// A received file, for bots on another machine (inbox only).
+async fn file(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Response, ApiError> {
+    guard(&core, &headers, Scope::Send)?;
+    let path = resolve(&core.config.inbox_dir, &id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;
+    let data =
+        tokio::fs::read(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mime = relay_core::mime::mime_for(&name);
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", safe_name(&name))),
+        ],
+        data,
+    )
+        .into_response())
+}

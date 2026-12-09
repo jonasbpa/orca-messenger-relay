@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "messageId": {
+      "type": "string"
+    },
+    "pollId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "messageId",
+    "pollId"
+  ],
+  "title": "PollSent",
+  "type": "object"
+}

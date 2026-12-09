@@ -1,0 +1,62 @@
+{
+  "$defs": {
+    "RelayInfo": {
+      "properties": {
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`initialize` params (relay → connector).",
+  "properties": {
+    "botName": {
+      "default": "",
+      "description": "Name of the bot, for the few notices a connector sends itself.",
+      "type": "string"
+    },
+    "conformance": {
+      "default": false,
+      "description": "Conformance mode: never touch the network (see the protocol docs).",
+      "type": "boolean"
+    },
+    "inboxDir": {
+      "description": "Where received media must be written.",
+      "type": "string"
+    },
+    "instance": {
+      "default": "",
+      "description": "Connector id from the relay config.",
+      "type": "string"
+    },
+    "protocol": {
+      "type": "string"
+    },
+    "relay": {
+      "$ref": "#/$defs/RelayInfo",
+      "default": {
+        "version": ""
+      }
+    },
+    "settings": {
+      "default": null,
+      "description": "The `[connector.settings]` table, verbatim (secrets included)."
+    },
+    "stateDir": {
+      "description": "The connector's own files (session keys).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "protocol",
+    "stateDir",
+    "inboxDir"
+  ],
+  "title": "InitializeParams",
+  "type": "object"
+}

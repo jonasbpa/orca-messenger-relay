@@ -1,0 +1,138 @@
+name: Release
+
+# Release Please reads the conventional commits on main and keeps a release pull request open with
+# the next version and its CHANGELOG.md entry. Merging that pull request tags vX.Y.Z and creates the
+# GitHub Release, which starts binaries.yml (archives for every OS) and images.yml (the container
+# image on GHCR).
+#
+# Release Please acts with a GitHub App token (see docs/releasing.md). Events made with
+# GITHUB_TOKEN do not start other workflows, so with it the release pull request would never get
+# its CI run and the published release would never start the binary and image builds.
+on:
+  push:
+    branches: [main]
+
+# One release run at a time; never cancel one halfway through tagging or publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Self-hosted (temporary): with the repository variable CI_SELF_HOSTED=true on a private repository
+# the jobs run on the owner's self-hosted runners (see ci.yml); delete the variable and remove the
+# runners before this repository is made public.
+jobs:
+  release-please:
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    # Only used by the GITHUB_TOKEN fallback; the app token carries its own permissions.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      pr: ${{ steps.release.outputs.pr }}
+      app_token: ${{ steps.app.outputs.configured }}
+    steps:
+      - id: app
+        env:
+          APP_ID: ${{ vars.RELEASE_APP_ID }}
+          HAS_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [ -n "$APP_ID" ] && [ "$HAS_KEY" = true ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=Release app not configured::RELEASE_APP_ID or RELEASE_APP_PRIVATE_KEY is missing, so Release Please falls back to GITHUB_TOKEN. CI will not run on the release pull request, and binaries and images are built through a direct call instead of the release event. See docs/releasing.md."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: token
+        if: steps.app.outputs.configured == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # Accepts the app's numeric ID or its client ID.
+          client-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.token.outputs.token || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # Release Please bumps the version in Cargo.toml but not in Cargo.lock, and locked builds (the
+  # archives, the image) would then refuse to build the tag. Sync the lock on the release branch.
+  lockfile:
+    needs: release-please
+    if: needs.release-please.outputs.pr != ''
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    container: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && 'rust:1.100-bookworm' || '' }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - id: token
+        if: needs.release-please.outputs.app_token == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
+          token: ${{ steps.token.outputs.token || github.token }}
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Sync Cargo.lock and push
+        run: |
+          bash scripts/sync-lockfile.sh
+          if git diff --quiet -- Cargo.lock; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: sync Cargo.lock with the release version" -- Cargo.lock
+          git push
+
+      # The container runs as root; give the files back to the runner's user.
+      - name: Restore file ownership (self-hosted container)
+        if: always() && job.container.id
+        run: chown -R "$(stat -c %u:%g /__w)" /__w
+
+  # With the app token, the published release starts binaries.yml and images.yml through its
+  # release event. A release created with GITHUB_TOKEN starts nothing, so the fallback calls them
+  # directly. Never both, or everything would be built twice.
+  binaries:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.app_token != 'true'
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/binaries.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+
+  images:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.app_token != 'true'
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/images.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}

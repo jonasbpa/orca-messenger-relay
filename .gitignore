@@ -1,11 +1,17 @@
+# Rust build output
+target/
+
+# Connector builds and dependencies
 node_modules/
-dist/
-bin/
-wa-bridge/*.exe
+connectors/whatsmeow/whatsmeow-connector
+connectors/whatsmeow/*.exe
+/bin/
+/dist/
 coverage/
 
-# Runtime state and secrets: SQLite database, inbox, logs, audit log, WhatsApp session keys
+# Runtime state and secrets: SQLite database, inbox, logs, audit log, connector session keys
 data/
+relay.toml
 
 .env
 .env.*

@@ -1,0 +1,32 @@
+{
+  "$defs": {
+    "ConnectorState": {
+      "enum": [
+        "starting",
+        "pairing",
+        "connected",
+        "disconnected",
+        "loggedOut",
+        "error"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "detail": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "$ref": "#/$defs/ConnectorState"
+    }
+  },
+  "required": [
+    "state"
+  ],
+  "title": "Status",
+  "type": "object"
+}

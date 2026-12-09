@@ -1,0 +1,410 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+// version is set at build time (-ldflags "-X main.version=...").
+var version = "0.1.0" // x-release-please-version
+
+// platform is what the connector needs from WhatsApp. The real one wraps a whatsmeow client
+// (whatsapp.go); the conformance one fakes it (fake.go).
+type platform interface {
+	start(ctx context.Context, c *connector) error
+	stop()
+	connected() bool
+	loggedIn() bool
+	send(ctx context.Context, chat types.JID, msg *waE2E.Message) (string, error)
+	upload(ctx context.Context, data []byte, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
+	download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	markRead(ctx context.Context, id string, chat, sender types.JID)
+	presence(ctx context.Context, chat types.JID, on bool) error
+	// phoneOf resolves a sender to a phone number (following LID addressing).
+	phoneOf(ctx context.Context, info types.MessageInfo) string
+	ownJIDs() []types.JID
+}
+
+type connector struct {
+	relay    *peer
+	init     initializeParams
+	allowed  map[string]struct{}
+	platform platform
+	queue    chan *events.Message
+	wg       sync.WaitGroup
+}
+
+func capabilities() map[string]any {
+	return map[string]any{
+		"text":         map[string]any{"maxChunk": 3500, "formatting": "whatsapp"},
+		"files":        map[string]any{"maxBytes": maxFileBytes, "photo": true, "document": true},
+		"voiceIn":      true,
+		"reply":        true,
+		"reactions":    true,
+		"typing":       map[string]any{"mode": "oneshot"},
+		"edit":         map[string]any{"out": true, "in": true},
+		"delete":       map[string]any{"out": true, "in": true},
+		"stickers":     map[string]any{"out": true, "in": true},
+		"location":     map[string]any{"out": true, "in": true},
+		"contacts":     map[string]any{"out": true, "in": true},
+		"pairing":      []string{"qr", "code"},
+		"readReceipts": true,
+	}
+}
+
+// allowedFrom reads settings.allowed: a list or a comma-separated string of phone numbers.
+func allowedFrom(settings map[string]any) map[string]struct{} {
+	allowed := map[string]struct{}{}
+	add := func(s string) {
+		if n := digitsOnly(s); n != "" {
+			allowed[n] = struct{}{}
+		}
+	}
+	switch v := settings["allowed"].(type) {
+	case string:
+		for _, s := range strings.Split(v, ",") {
+			add(s)
+		}
+	case []any:
+		for _, s := range v {
+			add(fmt.Sprint(s))
+		}
+	}
+	return allowed
+}
+
+func settingString(settings map[string]any, key string) string {
+	if v, ok := settings[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// handle serves the relay's requests.
+func (c *connector) handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	switch method {
+	case "initialize":
+		return c.initialize(raw)
+	case "initialized":
+		go c.startPlatform(ctx)
+		return nil, nil
+	case "health":
+		if c.platform == nil {
+			return map[string]any{"connected": false, "loggedIn": false}, nil
+		}
+		return map[string]any{"connected": c.platform.connected(), "loggedIn": c.platform.loggedIn()}, nil
+	case "shutdown":
+		// Before a successful initialize there is nothing to stop.
+		if c.platform != nil {
+			c.platform.stop()
+		}
+		return struct{}{}, nil
+	}
+	if c.platform == nil {
+		return nil, errInvalid("initialize first")
+	}
+	var p sendParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, errInvalid("invalid params: " + err.Error())
+		}
+	}
+	if method == "test.simulateInbound" {
+		return c.simulate(ctx, p.Fixture)
+	}
+	switch method {
+	case "send.text", "send.file", "send.sticker", "send.location", "send.contact", "edit", "delete", "react", "typing":
+	case "send.poll":
+		return nil, errUnsupported("polls on whatsmeow")
+	case "media.download":
+		return nil, errUnsupported("media.download (media arrives with its path)")
+	default:
+		return nil, &rpcError{Code: codeNoMethod, Message: "method not found: " + method}
+	}
+	chat, err := types.ParseJID(p.Chat)
+	if err != nil || chat.User == "" {
+		return nil, errInvalid("invalid chat")
+	}
+	if !c.platform.connected() {
+		return nil, errNotConnected()
+	}
+	return c.command(ctx, method, chat, p)
+}
+
+func (c *connector) command(ctx context.Context, method string, chat types.JID, p sendParams) (any, error) {
+	sent := func(id string, err error) (any, error) {
+		if err != nil {
+			return nil, err
+		}
+		return sentResult{MessageID: id}, nil
+	}
+	switch method {
+	case "send.text":
+		if p.Buttons != nil {
+			return nil, errUnsupported("buttons on whatsmeow")
+		}
+		if p.ForceReply != nil {
+			return nil, errUnsupported("forceReply on whatsmeow")
+		}
+		if strings.TrimSpace(p.Text) == "" {
+			return nil, errInvalid("text is required")
+		}
+		return sent(c.platform.send(ctx, chat, textMessage(chat, p.Text, p.ReplyTo)))
+	case "send.file":
+		data, mimeType, err := readFile(p.Path, p.Mime)
+		if err != nil {
+			return nil, err
+		}
+		kind, mediaType := "document", whatsmeow.MediaDocument
+		if p.AsPhoto {
+			kind, mediaType = "photo", whatsmeow.MediaImage
+		}
+		up, err := c.platform.upload(ctx, data, mediaType)
+		if err != nil {
+			return nil, fmt.Errorf("upload: %w", err)
+		}
+		name := p.Name
+		if name == "" {
+			name = filepath.Base(p.Path)
+		}
+		return sent(c.platform.send(ctx, chat, mediaMessage(chat, up, kind, mimeType, name, p.Caption, p.ReplyTo)))
+	case "send.sticker":
+		if p.Path == "" {
+			return nil, errInvalid("a sticker needs a .webp path on WhatsApp (fileId is Telegram only)")
+		}
+		data, _, err := readFile(p.Path, "image/webp")
+		if err != nil {
+			return nil, err
+		}
+		up, err := c.platform.upload(ctx, data, whatsmeow.MediaImage)
+		if err != nil {
+			return nil, fmt.Errorf("upload: %w", err)
+		}
+		return sent(c.platform.send(ctx, chat, mediaMessage(chat, up, "sticker", "image/webp", "", "", p.ReplyTo)))
+	case "send.location":
+		if p.Latitude == nil || p.Longitude == nil {
+			return nil, errInvalid("latitude and longitude are required")
+		}
+		return sent(c.platform.send(ctx, chat, locationMessage(chat, *p.Latitude, *p.Longitude, p.Name, p.Address, p.ReplyTo)))
+	case "send.contact":
+		if p.Name == "" || p.Phone == "" {
+			return nil, errInvalid("name and phone are required")
+		}
+		vcard := p.Vcard
+		if vcard == "" {
+			vcard = buildVcard(p.Name, p.Phone)
+		}
+		return sent(c.platform.send(ctx, chat, contactMessage(chat, p.Name, vcard, p.ReplyTo)))
+	case "edit":
+		if p.Buttons != nil {
+			if b, ok := p.Buttons.([]any); !ok || len(b) > 0 {
+				return nil, errUnsupported("buttons on whatsmeow")
+			}
+		}
+		if p.MessageID == "" || strings.TrimSpace(p.Text) == "" {
+			return nil, errInvalid("messageId and text are required")
+		}
+		_, err := c.platform.send(ctx, chat, editMessage(chat, p.MessageID, p.Text))
+		return struct{}{}, err
+	case "delete":
+		if p.MessageID == "" {
+			return nil, errInvalid("messageId is required")
+		}
+		_, err := c.platform.send(ctx, chat, revokeMessage(chat, p.MessageID))
+		return struct{}{}, err
+	case "react":
+		if p.MessageID == "" || p.Emoji == nil {
+			return nil, errInvalid("messageId and emoji are required")
+		}
+		_, err := c.platform.send(ctx, chat, reactionMessage(chat, p.MessageID, *p.Emoji))
+		return struct{}{}, err
+	case "typing":
+		_ = c.platform.presence(ctx, chat, p.On)
+		return struct{}{}, nil
+	}
+	return nil, &rpcError{Code: codeNoMethod, Message: "method not found: " + method}
+}
+
+func (c *connector) initialize(raw json.RawMessage) (any, error) {
+	if err := json.Unmarshal(raw, &c.init); err != nil {
+		return nil, errInvalid("invalid initialize params")
+	}
+	major, _, _ := strings.Cut(c.init.Protocol, ".")
+	if major != "1" {
+		return nil, newError(codeInvalidReq, "invalid", "unsupported protocol "+c.init.Protocol+" (this connector speaks 1.x)")
+	}
+	if c.init.InboxDir == "" || c.init.StateDir == "" {
+		return nil, errInvalid("stateDir and inboxDir are required")
+	}
+	if c.init.BotName == "" {
+		c.init.BotName = "The bot"
+	}
+	c.allowed = allowedFrom(c.init.Settings)
+	if c.init.Conformance || os.Getenv("RELAY_CONFORMANCE") == "1" {
+		c.init.Conformance = true
+		c.platform = newFakePlatform()
+	} else {
+		db := settingString(c.init.Settings, "db")
+		if db == "" {
+			db = filepath.Join(c.init.StateDir, "whatsapp.db")
+		}
+		c.platform = newWhatsApp(db, settingString(c.init.Settings, "pairPhone"))
+	}
+	return initializeResult{
+		Protocol:     protocolVersion,
+		Connector:    connectorInfo{Kind: "whatsmeow", Platform: "whatsapp", Version: version},
+		Capabilities: capabilities(),
+	}, nil
+}
+
+func (c *connector) startPlatform(ctx context.Context) {
+	if c.platform == nil {
+		return
+	}
+	if len(c.allowed) == 0 {
+		logf("warn", "settings.allowed is empty: every message is dropped")
+	}
+	c.status("starting", "")
+	c.queue = make(chan *events.Message, 256)
+	c.wg.Add(1)
+	go c.worker(ctx)
+	if err := c.platform.start(ctx, c); err != nil {
+		c.status("error", err.Error())
+		logf("error", "start: %v", err)
+	}
+}
+
+func (c *connector) status(state, detail string) {
+	params := map[string]any{"state": state}
+	if detail != "" {
+		params["detail"] = detail
+	}
+	c.relay.notify("status", params)
+}
+
+// enqueue keeps messages in arrival order: one worker downloads and forwards them in turn.
+func (c *connector) enqueue(evt *events.Message) {
+	if c.queue != nil {
+		c.queue <- evt
+	}
+}
+
+func (c *connector) worker(ctx context.Context) {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evt := <-c.queue:
+			_, _ = c.forward(ctx, evt)
+		}
+	}
+}
+
+// forward maps, downloads and delivers one message. It returns whether a message was sent to
+// the relay, and its answer.
+func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	phone := c.platform.phoneOf(ctx, evt.Info)
+	m, drop := mapMessage(evt, phone, c.allowed, c.platform.ownJIDs())
+	switch drop {
+	case dropNone:
+	case dropNotAllowed:
+		logf("warn", "ignored a message from a number that is not allowed")
+		c.relay.notify("audit", map[string]any{"event": "whatsapp-not-allowed"})
+		return false, nil
+	default:
+		return false, nil
+	}
+	if m.download != nil {
+		c.store(ctx, &m)
+	}
+	var res acceptResult
+	err := c.relay.call(ctx, "inbound", m.msg, &res)
+	if err == nil && res.Accepted {
+		c.platform.markRead(ctx, evt.Info.ID, evt.Info.Chat, evt.Info.Sender)
+		return true, nil
+	}
+	if err == nil {
+		err = errors.New("relay did not accept the message")
+	}
+	logf("error", "deliver to the relay failed: %v", err)
+	_, _ = c.platform.send(ctx, evt.Info.Chat, textMessage(evt.Info.Chat, "⚠️ "+c.init.BotName+" is offline right now. Try again in a moment.", ""))
+	return true, err
+}
+
+// store downloads a message's media into the inbox (mode 0600).
+func (c *connector) store(ctx context.Context, m *mapped) {
+	media := m.msg.Media
+	data, err := c.platform.download(ctx, m.download)
+	if err != nil {
+		logf("error", "media download failed: %v", err)
+		media.Error = "download failed"
+		return
+	}
+	if len(data) > maxInboundBytes {
+		media.Error = "file is too large"
+		return
+	}
+	if err := os.MkdirAll(c.init.InboxDir, 0o700); err != nil {
+		media.Error = "could not store the file"
+		return
+	}
+	path, err := filepath.Abs(filepath.Join(c.init.InboxDir, safeName(m.msg.ID)+extensionFor(media.Mime, media.FileName)))
+	if err == nil {
+		err = os.WriteFile(path, data, 0o600)
+	}
+	if err != nil {
+		media.Error = "could not store the file"
+		return
+	}
+	media.Path = path
+	if media.Size == 0 {
+		media.Size = uint64(len(data))
+	}
+}
+
+// readFile loads a file to send; mimeType is the relay's guess, refined by the extension.
+func readFile(path, mimeType string) ([]byte, string, error) {
+	if !filepath.IsAbs(path) {
+		return nil, "", errInvalid("path must be absolute")
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, "", errNotFound("file not found: " + path)
+	}
+	if info.Size() > maxFileBytes {
+		return nil, "", errTooLarge("file must be up to 64 MB")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", errNotFound("file not readable: " + path)
+	}
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(path))); t != "" {
+			mimeType = strings.TrimSpace(strings.SplitN(t, ";", 2)[0])
+		} else {
+			mimeType = strings.SplitN(http.DetectContentType(data), ";", 2)[0]
+		}
+	}
+	return data, mimeType, nil
+}
+
+func logf(level, format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "%s %s\n", strings.ToUpper(level), fmt.Sprintf(format, args...))
+}

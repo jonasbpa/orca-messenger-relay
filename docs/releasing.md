@@ -1,0 +1,45 @@
+# Releasing
+
+Releases are cut by [Release Please](https://github.com/googleapis/release-please) in `.github/workflows/release.yml`. On every push to `main` it updates a release pull request with the next version and its `CHANGELOG.md` entry. There is one version for everything: the Rust workspace (`Cargo.toml`), the whatsmeow connector and the Baileys connector are bumped together. Merging that pull request tags `vX.Y.Z` and publishes the GitHub Release, which starts:
+
+- `.github/workflows/binaries.yml`: archives for Windows, Linux and macOS (x64 and ARM64), each with `orca-relay` (Telegram, whatsapp-rust and TLS built in), `whatsmeow-connector`, the README, the license and the example settings, plus the Baileys connector's source; with build provenance attestations on public repositories.
+- `.github/workflows/images.yml`: the optional container image `ghcr.io/<owner>/orca-relay` for linux/amd64 and linux/arm64.
+
+Versions follow [Conventional Commits](https://www.conventionalcommits.org/): `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. `Cargo.lock` records the workspace crates' versions too: the release workflow's lockfile job commits the matching `Cargo.lock` to the release PR (`scripts/sync-lockfile.sh`), and CI's first step fails any PR whose `Cargo.lock` does not match its manifests, so a release PR is merged only once that sync landed and CI is green.
+
+## GitHub App
+
+Release Please acts through a GitHub App, not `GITHUB_TOKEN`. GitHub does not start workflows for events made with `GITHUB_TOKEN`, so with it the release pull request never gets its CI run and the published release never builds the binaries and the image.
+
+1. Create a GitHub App (Settings → Developer settings → GitHub Apps → New GitHub App) owned by the account or organization that owns the repository. It needs no webhook (uncheck "Active") and no callback URL.
+2. Repository permissions:
+
+   | Permission    | Access         |
+   | ------------- | -------------- |
+   | Contents      | Read and write |
+   | Pull requests | Read and write |
+   | Issues        | Read and write |
+   | Metadata      | Read-only      |
+
+   Issues covers the labels Release Please puts on its pull request. Grant nothing else.
+
+3. Generate a private key for the app and install the app on this repository only ("Only select repositories").
+4. In the repository settings (Secrets and variables → Actions) add:
+
+   | Kind     | Name                      | Value                                       |
+   | -------- | ------------------------- | ------------------------------------------- |
+   | Variable | `RELEASE_APP_ID`          | The app's App ID (its Client ID also works) |
+   | Secret   | `RELEASE_APP_PRIVATE_KEY` | The full contents of the `.pem` private key |
+
+The workflow mints a short-lived installation token scoped to this repository with only those permissions, and revokes it when the job ends.
+
+## Without the app
+
+Forks and repositories without the variable or the secret fall back to `GITHUB_TOKEN`, and the run logs a "Release app not configured" warning. Releases still work, with two differences:
+
+- CI does not run on the release pull request. Close and reopen it, or push an empty commit to its branch, to start the checks.
+- `release.yml` calls `binaries.yml` and `images.yml` directly after a release, since the release event does not start them.
+
+## Rebuilding
+
+Run the Binaries or Images workflow by hand (Actions → Run workflow) with an existing tag to rebuild its archives or image.

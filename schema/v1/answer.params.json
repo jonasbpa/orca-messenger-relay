@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`answer` params: the owner tapped a button or voted in a poll the bot sent.",
+  "properties": {
+    "chat": {
+      "description": "Chat of the question (may be missing for a poll vote; the relay finds it by `pollId`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "data": {
+      "description": "Data of the tapped button.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "messageId": {
+      "description": "The question message (buttons).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "optionIds": {
+      "description": "Chosen options of a poll vote; empty when the vote was retracted.",
+      "items": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "pollId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sender": {
+      "type": "string"
+    },
+    "senderName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "sender"
+  ],
+  "title": "Answer",
+  "type": "object"
+}
