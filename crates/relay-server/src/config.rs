@@ -504,10 +504,11 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
             errors.add("connector", format!("two enabled connectors serve the channel {}", c.channel));
         }
     }
-    // Ids name each connector's storage and route its events: they must differ too.
+    // Ids name each connector's storage and route its events: they must differ too, ignoring
+    // case (they name folders, and Windows and macOS file systems ignore case).
     let mut ids = std::collections::HashSet::new();
     for c in &connectors {
-        if !ids.insert(c.id.clone()) {
+        if !ids.insert(c.id.to_lowercase()) {
             errors.add("connector", format!("two connectors have the id {}", c.id));
         }
     }
@@ -1014,6 +1015,10 @@ command = [\"x\"]
 ";
         std::fs::write(&file, twice).unwrap();
         assert!(load(Some(&file), &env(&[]), &dir).unwrap_err().contains("two connectors have the id wa"));
+        // Ids that differ only in case name one state folder on Windows and macOS.
+        std::fs::write(&file, twice.replacen("id = \"wa\"", "id = \"WA\"", 1)).unwrap();
+        let err = load(Some(&file), &env(&[]), &dir).unwrap_err();
+        assert!(err.contains("two connectors have the id"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
