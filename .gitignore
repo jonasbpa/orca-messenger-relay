@@ -16,6 +16,19 @@ relay.toml
 .env
 .env.*
 !.env.example
+# TLS certificates and keys (the test fixtures are made up)
+*.pem
+*.key
+!crates/relay-server/tests/fixtures/*.pem
 
 *.log
+
+# OS
 .DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.idea/
+.vscode/
+*.swp

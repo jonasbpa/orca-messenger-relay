@@ -32,7 +32,7 @@ reviews:
         The webhook body is the Orca-facing contract (schema 1) and must stay byte-compatible:
         never remove, rename, retype or change the meaning of a field (messageId is what the Orca
         automation folds on), keep the key order, and add new data only as optional fields.
-        Document every change in README.md.
+        Document every change in docs/reference.md.
     - path: 'crates/relay-core/**'
       instructions: >-
         Pure logic only (no I/O), with unit tests beside it. Error messages of request validation

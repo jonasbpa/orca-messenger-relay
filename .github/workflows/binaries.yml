@@ -30,9 +30,6 @@ concurrency:
 permissions:
   contents: read
 
-# Self-hosted (temporary): with the repository variable CI_SELF_HOSTED=true on a private repository
-# the jobs run on the owner's self-hosted runners (see ci.yml); delete the variable and remove the
-# runners before this repository is made public.
 env:
   TAG: ${{ inputs.tag || github.event.release.tag_name }}
   CARGO_TERM_COLOR: always
@@ -41,7 +38,6 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
     timeout-minutes: 60
     permissions:
       attestations: write
@@ -50,20 +46,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Self-hosted: Linux x64 and arm64 (cross-compiled) in a rust container on the WSL runner,
-        # Windows x64 on the Windows runner; no macOS or Windows arm64 archives.
-        include: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && '[
-          {"runner":["self-hosted","linux","x64","docker"],"container":"rust:1.100-bookworm","target":"x86_64-unknown-linux-gnu","goos":"linux","goarch":"amd64"},
-          {"runner":["self-hosted","linux","x64","docker"],"container":"rust:1.100-bookworm","target":"aarch64-unknown-linux-gnu","goos":"linux","goarch":"arm64","cross":true},
-          {"runner":["self-hosted","windows","x64"],"container":"","target":"x86_64-pc-windows-msvc","goos":"windows","goarch":"amd64"}
-          ]' || '[
-          {"runner":"ubuntu-24.04","container":"","target":"x86_64-unknown-linux-gnu","goos":"linux","goarch":"amd64"},
-          {"runner":"ubuntu-24.04-arm","container":"","target":"aarch64-unknown-linux-gnu","goos":"linux","goarch":"arm64"},
-          {"runner":"windows-2025","container":"","target":"x86_64-pc-windows-msvc","goos":"windows","goarch":"amd64"},
-          {"runner":"windows-11-arm","container":"","target":"aarch64-pc-windows-msvc","goos":"windows","goarch":"arm64"},
-          {"runner":"macos-15-intel","container":"","target":"x86_64-apple-darwin","goos":"darwin","goarch":"amd64"},
-          {"runner":"macos-15","container":"","target":"aarch64-apple-darwin","goos":"darwin","goarch":"arm64"}
-          ]') }}
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            goos: linux
+            goarch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            goos: linux
+            goarch: arm64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            goos: windows
+            goarch: amd64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            goos: windows
+            goarch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            goos: darwin
+            goarch: amd64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            goos: darwin
+            goarch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -74,21 +81,6 @@ jobs:
         with:
           go-version-file: connectors/whatsmeow/go.mod
           cache-dependency-path: connectors/whatsmeow/go.sum
-
-      # The rust container has no gh (used for the upload) and, for arm64, no cross compiler.
-      - name: Container packages (self-hosted)
-        if: job.container.id
-        run: |
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends gh ${{ matrix.cross && 'gcc-aarch64-linux-gnu libc6-dev-arm64-cross' || '' }}
-          if [ "${{ matrix.cross }}" = true ]; then
-            {
-              echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
-              echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
-              echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
-              echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
-            } >> "$GITHUB_ENV"
-          fi
 
       - name: Toolchain
         shell: bash
@@ -135,14 +127,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$ARCHIVE" --clobber --repo "$GITHUB_REPOSITORY"
 
-      # The container runs as root; give the files back to the runner's user.
-      - name: Restore file ownership (self-hosted container)
-        if: always() && job.container.id
-        run: chown -R "$(stat -c %u:%g /__w)" /__w
-
   baileys:
     name: Baileys connector (source)
-    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -159,13 +146,4 @@ jobs:
           name="orca-relay-connector-baileys-${TAG#v}"
           tar -czf "$name.tar.gz" --transform "s,^connectors/baileys,$name," \
             --exclude node_modules connectors/baileys
-          # curl rather than gh, which the self-hosted runner does not have.
-          release_id=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-            | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
-          asset_id=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
-            | python3 -c 'import json, sys; print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"] == sys.argv[1]), ""))' "$name.tar.gz")
-          if [ -n "$asset_id" ]; then
-            curl -fsS -X DELETE -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
-          fi
-          curl -fsS -o /dev/null -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/gzip" \
-            --data-binary "@$name.tar.gz" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$release_id/assets?name=$name.tar.gz"
+          gh release upload "$TAG" "$name.tar.gz" --clobber --repo "$GITHUB_REPOSITORY"

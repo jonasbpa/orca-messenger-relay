@@ -1,0 +1,73 @@
+name: Bug report
+description: Report a reproducible problem
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For support or ideas, use Discussions. Report vulnerabilities through GitHub Security Advisories.
+        Use made-up data in steps, logs and screenshots. Remove tokens, webhook URLs, phone numbers, user ids and chat contents.
+  - type: input
+    id: version
+    attributes:
+      label: orca-relay version
+      description: The output of `orca-relay --version`, or the commit you built
+      placeholder: orca-relay 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      placeholder: Windows 11 x64, Ubuntu 24.04 arm64, macOS 15 Apple silicon
+    validations:
+      required: true
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installation method
+      options:
+        - Release archive
+        - Container image
+        - Built from source
+        - Other or unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: connector
+    attributes:
+      label: Connector
+      multiple: true
+      options:
+        - Telegram
+        - WhatsApp (whatsmeow)
+        - WhatsApp (whatsapp-rust)
+        - WhatsApp (Baileys)
+        - Another connector
+        - Not related to a connector
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Use a made-up example
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: The output of `orca-relay doctor` and the relevant log lines help. Read them first and remove anything private.

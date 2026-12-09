@@ -1,8 +1,8 @@
 # Changelog
 
-All notable changes to this project are documented here. From the next release on, entries are written by [Release Please](https://github.com/googleapis/release-please) from the [Conventional Commits](https://www.conventionalcommits.org/) on `main`.
+All notable changes to this project are documented here. From 0.2.0 on, entries are written by [Release Please](https://github.com/googleapis/release-please) from the [Conventional Commits](https://www.conventionalcommits.org/) on `main`.
 
-## [0.2.0](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.1.0...v0.2.0) (2026-12-09)
+## [0.2.0](https://github.com/jonasbpa/orca-messenger-relay/releases/tag/v0.2.0) (2026-12-09)
 
 
 ### ⚠ BREAKING CHANGES
