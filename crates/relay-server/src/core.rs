@@ -115,6 +115,8 @@ pub struct Core {
     events: Mutex<Option<mpsc::Sender<SourcedEvent>>>,
     /// Events received while starting, handled once `listen` runs (after the replay).
     pending_events: Mutex<Option<mpsc::Receiver<SourcedEvent>>>,
+    /// A stop asked for through the API (`POST /v1/shutdown`).
+    stop_request: tokio::sync::Notify,
 }
 
 impl Core {
@@ -192,8 +194,19 @@ impl Core {
                 legacy_telegram,
                 events: Mutex::default(),
                 pending_events: Mutex::default(),
+                stop_request: tokio::sync::Notify::new(),
             }
         }))
+    }
+
+    /// Asks the running relay to stop as on Ctrl+C (open batches flushed, connectors stopped).
+    pub fn request_stop(&self) {
+        self.stop_request.notify_one();
+    }
+
+    /// Resolves once `request_stop` was called (also when it was called before).
+    pub async fn stop_requested(&self) {
+        self.stop_request.notified().await;
     }
 
     pub fn stopping(&self) -> bool {

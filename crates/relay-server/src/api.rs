@@ -106,6 +106,7 @@ pub fn router(core: Arc<Core>) -> Router {
             .route(&format!("{prefix}/history"), get(history));
     }
     app.route("/v1/status", get(status))
+        .route("/v1/shutdown", post(shutdown))
         .route("/v1/connectors/{id}/pairing", get(pairing))
         .route("/v1/files/{id}", get(file))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
@@ -333,6 +334,14 @@ async fn history(
         })
         .collect();
     Ok(Json(json!({"ok": true, "messages": messages})))
+}
+
+/// Stops the relay as Ctrl+C does (`orca-relay service stop` uses it where the service manager
+/// cannot signal the process). The answer goes out before the relay stops.
+async fn shutdown(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Admin)?;
+    core.request_stop();
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
