@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. From 0.2.0 on, entries are written by [Release Please](https://github.com/googleapis/release-please) from the [Conventional Commits](https://www.conventionalcommits.org/) on `main`.
 
+## [0.2.1](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.2.0...v0.2.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **release:** make the Linux archives start on Ubuntu 22.04 and Debian 12 ([#12](https://github.com/jonasbpa/orca-messenger-relay/issues/12)) ([e4ca101](https://github.com/jonasbpa/orca-messenger-relay/commit/e4ca1019582652cec0e5a11e9f8cc553866ce4e6))
+
+
+### Documentation
+
+* align the README, community files and repo config with the Rust release ([#10](https://github.com/jonasbpa/orca-messenger-relay/issues/10)) ([82631f2](https://github.com/jonasbpa/orca-messenger-relay/commit/82631f27b2539a7a7eed0d9481be6a536a298aad))
+
 ## [0.2.0](https://github.com/jonasbpa/orca-messenger-relay/releases/tag/v0.2.0) (2026-12-09)
 
 

@@ -41,7 +41,7 @@ gh attestation verify "<downloaded archive>" -R jonasbpa/orca-messenger-relay
 <!-- x-release-please-start-version -->
 
 ```sh
-cargo install --locked --git https://github.com/jonasbpa/orca-messenger-relay --tag v0.2.0 orca-relay
+cargo install --locked --git https://github.com/jonasbpa/orca-messenger-relay --tag v0.2.1 orca-relay
 ```
 
 <!-- x-release-please-end -->
