@@ -183,6 +183,10 @@ jobs:
           archive="$(bash scripts/build-archive.sh ci ${{ matrix.target }})"
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
+      - name: Check the archive on the supported Linux systems
+        if: runner.os == 'Linux'
+        run: bash scripts/check-linux-archive.sh "$ARCHIVE"
+
   image:
     name: Container image builds
     runs-on: ubuntu-24.04

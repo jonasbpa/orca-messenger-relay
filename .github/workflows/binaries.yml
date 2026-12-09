@@ -84,6 +84,10 @@ jobs:
           archive="$(bash scripts/build-archive.sh "${TAG#v}" ${{ matrix.target }})"
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
+      - name: Check the archive on the supported Linux systems
+        if: runner.os == 'Linux'
+        run: bash scripts/check-linux-archive.sh "$ARCHIVE"
+
       # Artifact attestations need a public repository (or GitHub Enterprise Cloud for private ones).
       - if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
