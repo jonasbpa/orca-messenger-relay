@@ -43,7 +43,9 @@ async fn a_stalled_handshake_does_not_block_other_clients() {
     // A client that connects and never says anything.
     let _stalled = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let started = Instant::now();
-    let res = client.get(&url).timeout(Duration::from_secs(5)).send().await.unwrap();
+    // A new client, so the request needs a new connection and its own handshake.
+    let fresh = reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+    let res = fresh.get(&url).timeout(Duration::from_secs(5)).send().await.unwrap();
     assert_eq!(res.status().as_u16(), 200);
     assert!(started.elapsed() < Duration::from_secs(3), "waited {:?}", started.elapsed());
     let _ = stop.send(());

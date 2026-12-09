@@ -700,6 +700,26 @@ async fn a_redirected_webhook_call_is_not_followed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn health_answers_local_clients_but_not_through_a_proxy() {
+    let relay = start_relay("health").await;
+    let get = |header: Option<(&'static str, &'static str)>| {
+        let mut req = reqwest::Client::new().get(format!("{}/healthz", relay.base));
+        if let Some((k, v)) = header {
+            req = req.header(k, v);
+        }
+        req.send()
+    };
+    assert_eq!(get(None).await.unwrap().status().as_u16(), 200);
+    // A reverse proxy on the same machine connects over loopback but says whom it forwards.
+    for h in
+        [("x-forwarded-for", "203.0.113.7"), ("forwarded", "for=203.0.113.7"), ("x-real-ip", "203.0.113.7")]
+    {
+        assert_eq!(get(Some(h)).await.unwrap().status().as_u16(), 404, "{}", h.0);
+    }
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn unsigned_calls_carry_no_signature_headers() {
     let relay = start_relay("unsigned").await;
     relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();

@@ -19,24 +19,42 @@ use tokio_rustls::server::TlsStream;
 use tracing::debug;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshakes in progress at once; more connections wait in the listen backlog.
+const MAX_HANDSHAKES: usize = 64;
 
-/// Hands out connections whose TLS handshake finished. Handshakes run concurrently, each
-/// bounded by its own timeout, so a stalled client never holds up the others.
+/// Hands out connections whose TLS handshake finished. Handshakes run concurrently (at most
+/// `limit` at a time), each bounded by its own timeout, so a stalled client never holds up the
+/// others and a burst of them cannot pile up tasks and sockets. The accept loop ends with the
+/// server.
 struct TlsListener {
     ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     local: SocketAddr,
 }
 
 impl TlsListener {
-    fn new(mut inner: TcpListener, acceptor: TlsAcceptor) -> io::Result<Self> {
+    fn new(mut inner: TcpListener, acceptor: TlsAcceptor, limit: usize) -> io::Result<Self> {
         let local = inner.local_addr()?;
-        let (tx, ready) = tokio::sync::mpsc::channel(64);
+        let (tx, ready) = tokio::sync::mpsc::channel(limit.max(1));
+        let slots = Arc::new(tokio::sync::Semaphore::new(limit.max(1)));
         tokio::spawn(async move {
             loop {
-                let (stream, addr) = Listener::accept(&mut inner).await;
+                // A free handshake slot first, then a connection; stop once the server is gone.
+                let slot = tokio::select! {
+                    _ = tx.closed() => return,
+                    slot = slots.clone().acquire_owned() => match slot {
+                        Ok(slot) => slot,
+                        Err(_) => return,
+                    },
+                };
+                let (stream, addr) = tokio::select! {
+                    _ = tx.closed() => return,
+                    conn = Listener::accept(&mut inner) => conn,
+                };
                 let (acceptor, ready_tx) = (acceptor.clone(), tx.clone());
                 tokio::spawn(async move {
-                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                    drop(slot);
+                    match handshake {
                         Ok(Ok(tls)) => {
                             let _ = ready_tx.send((tls, addr)).await;
                         }
@@ -44,9 +62,6 @@ impl TlsListener {
                         Err(_) => debug!("TLS handshake with {addr} timed out"),
                     }
                 });
-                if tx.is_closed() {
-                    return;
-                }
             }
         });
         Ok(Self { ready, local })
@@ -101,10 +116,63 @@ pub async fn serve(
     key: &Path,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    serve_with_limit(listener, app, cert, key, shutdown, MAX_HANDSHAKES).await
+}
+
+async fn serve_with_limit(
+    listener: TcpListener,
+    app: Router,
+    cert: &Path,
+    key: &Path,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    limit: usize,
+) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(Arc::new(server_config(cert, key)?));
-    let listener = TlsListener::new(listener, acceptor)?;
+    let listener = TlsListener::new(listener, acceptor, limit)?;
     axum::serve(listener, app.into_make_service_with_connect_info::<crate::api::Peer>())
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handshakes_in_progress_are_bounded() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (cert, key) = (fixtures.join("test-cert.pem"), fixtures.join("test-key.pem"));
+        let server = tokio::spawn(async move {
+            let shutdown = async move {
+                let _ = stopped.await;
+            };
+            serve_with_limit(listener, app, &cert, &key, shutdown, 2).await
+        });
+        let url = format!("https://127.0.0.1:{port}/");
+        let client = || reqwest::Client::builder().danger_accept_invalid_certs(true).build().unwrap();
+        for _ in 0..100 {
+            if client().get(&url).send().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Two clients that never handshake take both places: a third waits.
+        let stalled = [
+            TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
+            TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
+        ];
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(client().get(&url).timeout(Duration::from_millis(1500)).send().await.is_err());
+        // Once they go away, it is served.
+        drop(stalled);
+        let res = client().get(&url).timeout(Duration::from_secs(5)).send().await.unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap().unwrap();
+    }
 }

@@ -113,9 +113,16 @@ pub fn router(core: Arc<Core>) -> Router {
 }
 
 /// Unauthenticated, so it only answers on the relay's own machine (also inside a container,
-/// where the health check connects over loopback).
-async fn healthz(ConnectInfo(Peer(peer)): ConnectInfo<Peer>) -> Result<Json<Value>, ApiError> {
-    if !peer.ip().to_canonical().is_loopback() {
+/// where the health check connects over loopback). A reverse proxy on the same machine connects
+/// over loopback too, but names the client it forwards: such requests are not local.
+async fn healthz(
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let forwarded = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"]
+        .iter()
+        .any(|h| headers.contains_key(*h));
+    if !peer.ip().to_canonical().is_loopback() || forwarded {
         return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
     }
     Ok(Json(json!({"ok": true})))
