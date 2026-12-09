@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -54,6 +54,8 @@ pub struct RpcPeer {
     pending: Arc<std::sync::Mutex<Pending>>,
     next_id: Arc<AtomicU64>,
     write_timeout: Duration,
+    /// Set by [`RpcPeer::close`]: no write starts any more, without waiting for one in progress.
+    closed: Arc<AtomicBool>,
 }
 
 impl RpcPeer {
@@ -71,6 +73,7 @@ impl RpcPeer {
             pending: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
             write_timeout,
+            closed: Arc::default(),
         }
     }
 
@@ -80,13 +83,26 @@ impl RpcPeer {
     async fn write(&self, message: Value) -> Result<(), ConnectorError> {
         let mut line = serde_json::to_vec(&message).map_err(|e| ConnectorError::failed(e.to_string()))?;
         line.push(b'\n');
-        let mut guard = self.writer.lock().await;
+        let closed = || ConnectorError::not_connected("connector pipe is closed");
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(closed());
+        }
+        // One deadline for waiting on the writer and writing: a connector that reads slowly
+        // cannot make the writes queued behind each other wait without end.
+        let deadline = tokio::time::Instant::now() + self.write_timeout;
+        let Ok(mut guard) = tokio::time::timeout_at(deadline, self.writer.lock()).await else {
+            return Err(ConnectorError::not_connected("the connector stopped reading its input"));
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            Self::shut(&mut guard).await;
+            return Err(closed());
+        }
         if guard.as_ref().is_some_and(|p| p.dirty) {
             Self::shut(&mut guard).await;
         }
-        let pipe = guard.as_mut().ok_or_else(|| ConnectorError::not_connected("connector pipe is closed"))?;
+        let pipe = guard.as_mut().ok_or_else(closed)?;
         pipe.dirty = true;
-        let result = tokio::time::timeout(self.write_timeout, async {
+        let result = tokio::time::timeout_at(deadline, async {
             pipe.writer.write_all(&line).await?;
             pipe.writer.flush().await
         })
@@ -196,8 +212,12 @@ impl RpcPeer {
 
     /// The other side is gone: fails every waiting request and refuses further writes.
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.lock_pending().clear();
-        Self::shut(&mut *self.writer.lock().await).await;
+        // A write in progress ends within its deadline; it then finds the peer closed.
+        if let Ok(mut guard) = tokio::time::timeout(self.write_timeout, self.writer.lock()).await {
+            Self::shut(&mut guard).await;
+        }
     }
 
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, Pending> {

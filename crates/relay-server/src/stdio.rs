@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -92,12 +92,18 @@ pub fn resolve_program(program: &str, base_dir: &Path) -> PathBuf {
     find_on_path(program).unwrap_or_else(|| path.to_path_buf())
 }
 
+/// Refusals waiting to be written before the connector counts as not keeping up.
+const MAX_REFUSALS: usize = 32;
+
 /// Queues a request from the connector for the worker. The reader never waits on a full queue
 /// (it must keep reading the answers to the relay's own requests): a request that does not fit
-/// is answered `rateLimited` at once, and the connector sends it again later.
+/// is answered `rateLimited` at once, and the connector sends it again later. When even those
+/// answers pile up (the connector does not read its input), its input is closed: it exits and
+/// the supervisor starts it again.
 fn dispatch(
     requests: &mpsc::Sender<(Value, String, Value)>,
     peer: &RpcPeer,
+    refusing: &Arc<AtomicUsize>,
     rid: Value,
     method: String,
     params: Value,
@@ -105,14 +111,22 @@ fn dispatch(
     match requests.try_send((rid, method, params)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full((rid, method, _))) => {
+            if refusing.load(Ordering::SeqCst) >= MAX_REFUSALS {
+                warn!("the connector does not read its input; closing it");
+                let peer = peer.clone();
+                tokio::spawn(async move { peer.close().await });
+                return;
+            }
             warn!("connector request {method} refused: the relay is busy");
-            let peer = peer.clone();
+            refusing.fetch_add(1, Ordering::SeqCst);
+            let (peer, refusing) = (peer.clone(), refusing.clone());
             tokio::spawn(async move {
                 let busy = ConnectorError::new(
                     relay_connector::ErrorKind::RateLimited { retry_after_ms: Some(1000) },
                     "the relay is busy; send it again",
                 );
                 let _ = peer.respond(rid, Err(busy)).await;
+                refusing.fetch_sub(1, Ordering::SeqCst);
             });
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -179,6 +193,7 @@ async fn launch(
         }
     });
     let reader_peer = peer.clone();
+    let refusing = Arc::new(AtomicUsize::new(0));
     let reader_ctx = ctx.clone();
     let tag = id.to_string();
     tokio::spawn(async move {
@@ -199,7 +214,7 @@ async fn launch(
             }
             match reader_peer.handle_line(&line) {
                 Incoming::Request { id: rid, method, params } => {
-                    dispatch(&requests, &reader_peer, rid, method, params)
+                    dispatch(&requests, &reader_peer, &refusing, rid, method, params)
                 }
                 Incoming::Notification { method, params } => notify(&reader_ctx, &method, params).await,
                 Incoming::Response => {}
@@ -474,15 +489,41 @@ mod tests {
         let (ours, theirs) = tokio::io::duplex(4096);
         let peer = RpcPeer::new(ours);
         let (requests, _queue) = mpsc::channel(1);
-        dispatch(&requests, &peer, serde_json::json!(1), "inbound".into(), Value::Null);
+        let refusing = Arc::new(AtomicUsize::new(0));
+        dispatch(&requests, &peer, &refusing, serde_json::json!(1), "inbound".into(), Value::Null);
         // The queue is full now: the next request is refused as rate limited, not waited on.
-        dispatch(&requests, &peer, serde_json::json!(2), "inbound".into(), Value::Null);
+        dispatch(&requests, &peer, &refusing, serde_json::json!(2), "inbound".into(), Value::Null);
         let mut lines = BufReader::new(theirs).lines();
         let line =
             tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap();
         let answer: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(answer["id"], 2);
         assert_eq!(answer["error"]["data"]["kind"], "rateLimited", "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_connector_that_cannot_take_its_refusals_is_closed() {
+        // The connector never reads its input, so refusals pile up.
+        let (ours, _never_read) = tokio::io::duplex(64);
+        let peer = RpcPeer::new(ours);
+        let (requests, _queue) = mpsc::channel(1);
+        let refusing = Arc::new(AtomicUsize::new(0));
+        dispatch(&requests, &peer, &refusing, serde_json::json!(0), "inbound".into(), Value::Null);
+        for id in 1..=(MAX_REFUSALS as u64 + 1) {
+            dispatch(&requests, &peer, &refusing, serde_json::json!(id), "inbound".into(), Value::Null);
+        }
+        // No more than the bound wait to be written, and the connection is closed.
+        assert!(refusing.load(Ordering::SeqCst) <= MAX_REFUSALS);
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if peer.notify("status", Value::Null).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(closed.is_ok(), "a connector that cannot keep up was not closed");
     }
 
     #[tokio::test]
