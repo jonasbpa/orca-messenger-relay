@@ -514,7 +514,8 @@ async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
     let err: Value = res.json().await.unwrap();
     assert_eq!(err["error"], "unsupported: stickers on telegram (mock)", "{err}");
 
-    // A malformed upload leaves nothing behind, and finished ones are removed.
+    // A malformed upload leaves nothing behind, nor does a refused one; the files that were sent
+    // stay, because the history points at them.
     let form = reqwest::multipart::Form::new()
         .part("file", reqwest::multipart::Part::bytes(&b"x"[..]).file_name("x.bin"));
     let res = reqwest::Client::new()
@@ -527,7 +528,19 @@ async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
     assert_eq!(res.status().as_u16(), 400);
     let uploads = relay.dir.join("uploads");
     let left = std::fs::read_dir(&uploads).map(|d| d.count()).unwrap_or(0);
-    assert_eq!(left, 0, "upload folders left behind");
+    assert_eq!(left, 2, "the two sent uploads are kept, the refused ones are not");
+    let (_, history) = relay.api("GET", "/v1/history?channel=telegram&chatId=42&limit=50", None).await;
+    let files: Vec<String> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["attachments"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a.as_str().map(String::from))
+        .collect();
+    assert_eq!(files.len(), 2, "{history}");
+    for f in &files {
+        assert!(std::path::Path::new(f).is_file(), "history points at a removed upload: {f}");
+    }
     relay.stop().await;
 }
 

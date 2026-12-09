@@ -136,6 +136,13 @@ fn parse_json(bytes: &Bytes) -> Result<Value, ApiError> {
 /// failed), so uploads never pile up and two requests never share a file.
 pub struct UploadDir(Option<std::path::PathBuf>);
 
+impl UploadDir {
+    /// Keeps the folder: its files were sent, and the history points at them.
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
 impl Drop for UploadDir {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
@@ -189,11 +196,17 @@ async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiE
             continue;
         }
         let file_name = safe_name(field.file_name().unwrap_or("upload.bin"));
-        let bytes = field.bytes().await.map_err(|_| bad("could not read an uploaded file"))?;
         let file_dir = dir.join(format!("{}", uploaded.len() + usize::from(sticker.is_some())));
         tokio::fs::create_dir(&file_dir).await.map_err(|_| store_error())?;
         let path = file_dir.join(&file_name);
-        tokio::fs::write(&path, &bytes).await.map_err(|_| store_error())?;
+        // Written as it arrives, never held whole in memory (the body limit bounds the total).
+        let mut field = field;
+        let mut file = tokio::fs::File::create(&path).await.map_err(|_| store_error())?;
+        while let Some(chunk) = field.chunk().await.map_err(|_| bad("could not read an uploaded file"))? {
+            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|_| store_error())?;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|_| store_error())?;
+        drop(file);
         let path = path.to_string_lossy().into_owned();
         if name == "sticker" {
             sticker = Some(path);
@@ -216,12 +229,18 @@ async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiE
 
 async fn send(State(core): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
     guard(&core, req.headers(), Scope::Send)?;
-    // The upload folder lives until the send is done.
-    let (body, _uploads) = send_body(&core, req).await?;
+    // The upload folder lives until the send is done. Once its files may have gone out (sent,
+    // or a channel failure partway), it stays: the history points at them. A refused request
+    // sent nothing, and its folder goes.
+    let (body, mut uploads) = send_body(&core, req).await?;
     let parsed = parse_send(&body, &core.config.all_label).map_err(bad)?;
     let channel = parsed.target.channel.clone();
     let files = parsed.files.len();
-    let ids = core.send(parsed).await?;
+    let result = core.send(parsed).await;
+    if matches!(result, Ok(_) | Err(crate::send::SendError::Channel(_))) {
+        uploads.keep();
+    }
+    let ids = result?;
     core.audit.write("relay-send", json!({"channel": channel, "files": files}));
     let mut out = json!({"ok": true});
     if let Some(first) = ids.first() {
