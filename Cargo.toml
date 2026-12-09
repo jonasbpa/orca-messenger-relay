@@ -32,7 +32,7 @@ relay-connector-whatsapp-rust = { path = "connectors/whatsapp-rust" }
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 frankenstein = { version = "0.54", default-features = false, features = ["client-reqwest"] }
