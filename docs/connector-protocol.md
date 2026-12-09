@@ -168,7 +168,7 @@ With `"conformance": true` in `initialize` (and `RELAY_CONFORMANCE=1` in the env
 
 Fixtures every connector implements: `text`, `quote`, `voice`, `photo`, `document`, `unsupported` (a video), `notAllowed` (sender not in `settings.allowed`), `group`, and, for each advertised capability, `sticker`, `location`, `contact`, `edit`, `delete`, `buttonTap`, `pollVote`. A connector answers `unsupported` for a fixture its platform cannot produce. Fixture media is a few placeholder bytes written into `inboxDir`.
 
-`orca-relay conformance --command <cmd...>` (or `--builtin <kind>`) runs the suite: handshake and version negotiation, capability honesty (every advertised command succeeds, every other one answers `unsupported`), schema validation of every message, the fixtures above, file rules (inbox paths, `notFound`), idempotent `inbound`, `inbound` acknowledged only after the relay's answer, `shutdown` within 5 s, exit on EOF, and no non-JSON line on stdout.
+`orca-relay conformance --allowed <sender id> -- <command> [args...]` (or `--builtin <kind>` instead of the command) runs the suite: handshake and version negotiation, capability honesty (every advertised command succeeds, every other one answers `unsupported`), schema validation of every message, the fixtures above, file rules (inbox paths, `notFound`), idempotent `inbound`, `inbound` acknowledged only after the relay's answer, `shutdown` within 5 s, exit on EOF, and no non-JSON line on stdout.
 
 ## Versioning
 
