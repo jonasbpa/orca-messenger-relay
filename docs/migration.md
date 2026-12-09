@@ -36,6 +36,7 @@ orca-relay --config <new state folder>/relay.toml run
 
 - The database file is found by itself (`relay.db`, or the only other `*.db` there; `--db` names it).
 - A `.env` whose variables use another prefix than `RELAY_` (for example `<PREFIX>_API_TOKEN`) is detected; `--env-prefix` names it.
+- Older names are read too: `<PREFIX>_ORCA_WEBHOOK_URL`, `<PREFIX>_ORCA_WEBHOOK_TOKEN` and `<PREFIX>_RELAY_TOKEN` become the webhook URL, webhook token and API token (the current names win when both are set).
 - History rows whose sender labels differ from `bot` / `relay` are mapped to them; `--keep-labels` keeps writing the old labels to the bot (`webhook.bot_label`, `relay_label`) until its instructions are updated.
 - Copied: history, questions and polls, the Telegram offset, and messages still waiting.
 
