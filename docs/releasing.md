@@ -44,9 +44,26 @@ Forks and repositories without the variable or the secret fall back to `GITHUB_T
 
 The install commands in `README.md` and `docs/orca-setup.md` name a version. They sit between `<!-- x-release-please-start-version -->` and `<!-- x-release-please-end -->`, and both files are listed in `release-please-config.json`, so the release pull request bumps them. Every `x.y.z` between the markers is replaced: keep other version numbers and IP addresses out of those blocks, and keep the version in a variable rather than in a file name, where `0.2.0-x86_64` would be read as a prerelease and replaced whole.
 
+## Linux archives
+
+The Linux archives support Ubuntu 22.04 (glibc 2.35), Debian 12 (2.36) and newer. A program needs at least the glibc symbols it was linked against, so `scripts/build-archive.sh` compiles and links `orca-relay` in an `ubuntu:22.04` container, on the x64 and ARM64 Ubuntu 24.04 runners. The container is used instead of GitHub's `ubuntu-22.04` runners because those [are retired on April 17, 2027](https://github.com/actions/runner-images/issues/14254). `whatsmeow-connector` is a static Go program and needs no glibc; SQLite and the TLS library are compiled into `orca-relay`, so the archives hold no separate libraries.
+
+`scripts/check-linux-archive.sh` then fails the build, before anything is attested or uploaded, when:
+
+- any program or library in the archive needs a glibc newer than 2.35;
+- the programs do not start, or the relay cannot send through `whatsmeow-connector` (in its conformance mode, without network), on Ubuntu 22.04, 24.04 and 26.04 and Debian 12 and 13.
+
+CI runs both scripts on every pull request, for x64 and ARM64. To change the oldest supported system, change the image in the first script, the limit and the systems in the second, and the requirements in `README.md` and `docs/orca-setup.md`.
+
 ## Rebuilding
 
-Run the Binaries or Images workflow by hand (Actions → Run workflow) with an existing tag to rebuild its archives or image.
+Run the Binaries or Images workflow by hand with an existing tag to rebuild its archives or image. Start Binaries from the same tag (Actions → Run workflow → Use workflow from → Tags), because it runs scripts of the tag it builds:
+
+```sh
+gh workflow run binaries.yml --repo jonasbpa/orca-messenger-relay --ref <tag> -f tag=<tag>
+```
+
+Started from `main`, the system archives of 0.2.0 fail to build and the published ones stay, since that tag has no build script. Its Linux archives need glibc 2.39 however they are rebuilt.
 
 ## Container image in the release notes
 

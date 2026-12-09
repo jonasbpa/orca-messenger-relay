@@ -6,7 +6,8 @@ name: Binaries
 #   orca-relay-connector-baileys-<version>.tar.gz: the example Node connector (source).
 #
 # A release published with the Release Please app token, or by hand, runs this through the release
-# event. Without the app, release.yml calls it directly. A manual run rebuilds an existing tag.
+# event. Without the app, release.yml calls it directly. A manual run rebuilds an existing tag; start
+# it from that tag, so the workflow and the scripts it runs match (docs/releasing.md).
 on:
   release:
     types: [published]
@@ -49,28 +50,16 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            goos: linux
-            goarch: amd64
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            goos: linux
-            goarch: arm64
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
-            goos: windows
-            goarch: amd64
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
-            goos: windows
-            goarch: arm64
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-            goos: darwin
-            goarch: amd64
           - runner: macos-15
             target: aarch64-apple-darwin
-            goos: darwin
-            goarch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -88,32 +77,16 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.target }}
 
+      # The Linux programs are built in a container of the oldest supported system (see the script).
       - name: Build
         shell: bash
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          CGO_ENABLED: '0'
         run: |
-          version="${TAG#v}"
-          cargo build --release --locked -p orca-relay --features whatsapp-rust,tls --target ${{ matrix.target }}
-          ext=""; [ "${{ matrix.goos }}" = windows ] && ext=".exe"
-          (cd connectors/whatsmeow && go build -trimpath -ldflags "-s -w -X main.version=$version" -o "../../whatsmeow-connector$ext" .)
-          name="orca-relay-$version-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/orca-relay$ext" "whatsmeow-connector$ext" README.md LICENSE CHANGELOG.md relay.example.toml .env.example "dist/$name/"
-          cd dist
-          if [ "${{ matrix.goos }}" = windows ]; then
-            if command -v 7z > /dev/null; then
-              7z a -tzip "$name.zip" "$name" > /dev/null
-            else
-              powershell -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip'"
-            fi
-            echo "ARCHIVE=dist/$name.zip" >> "$GITHUB_ENV"
-          else
-            tar -czf "$name.tar.gz" "$name"
-            echo "ARCHIVE=dist/$name.tar.gz" >> "$GITHUB_ENV"
-          fi
+          archive="$(bash scripts/build-archive.sh "${TAG#v}" ${{ matrix.target }})"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Check the archive on the supported Linux systems
+        if: runner.os == 'Linux'
+        run: bash scripts/check-linux-archive.sh "$ARCHIVE"
 
       # Artifact attestations need a public repository (or GitHub Enterprise Cloud for private ones).
       - if: ${{ !github.event.repository.private }}

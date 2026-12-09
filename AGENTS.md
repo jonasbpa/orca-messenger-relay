@@ -20,6 +20,8 @@ cargo test -p relay-core debounce                      # one module's tests
 cargo run -q -p orca-relay -- schema --out schema/v1   # regenerate the protocol schema (CI checks it)
 ./target/debug/orca-relay conformance --builtin telegram --allowed 100001
 ./target/debug/orca-relay conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
+scripts/build-archive.sh dev x86_64-unknown-linux-gnu  # a release archive in dist/ (Linux: needs Docker)
+scripts/check-linux-archive.sh dist/orca-relay-dev-x86_64-unknown-linux-gnu.tar.gz  # glibc limit, starts on each supported system
 (cd connectors/whatsmeow && go vet ./... && go test ./... && go build -o whatsmeow-connector .)
 (cd connectors/baileys && corepack pnpm install && corepack pnpm test)
 ```

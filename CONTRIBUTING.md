@@ -20,7 +20,7 @@ See the [architecture and repository layout](docs/architecture.md) for where thi
 
 ## Checks
 
-Run these from the repository root before opening a pull request. CI runs them on Linux, runs the Rust tests on Windows and macOS too, and builds the container image:
+Run these from the repository root before opening a pull request. CI runs them on Linux, runs the Rust tests on Windows and macOS too, and builds the release archives (the Linux ones are [started on every supported system](docs/releasing.md#linux-archives)) and the container image:
 
 ```sh
 cargo fmt --all --check
