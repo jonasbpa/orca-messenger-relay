@@ -1,17 +1,26 @@
 # Contributing to orca-messenger-relay
 
-Everyone taking part in the project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+Everyone taking part in the project follows the [Code of Conduct](CODE_OF_CONDUCT.md). Use [GitHub Discussions Q&A](https://github.com/jonasbpa/orca-messenger-relay/discussions/categories/q-a) for help and [Ideas](https://github.com/jonasbpa/orca-messenger-relay/discussions/categories/ideas) to propose changes. Use [Issues](https://github.com/jonasbpa/orca-messenger-relay/issues) for bugs and accepted work.
 
-## Setup
+## Local setup
 
 - Rust through [rustup](https://rustup.rs): the toolchain pinned in `rust-toolchain.toml` (with rustfmt and clippy) installs itself on the first `cargo` command.
 - Go (the version in `connectors/whatsmeow/go.mod`) for the whatsmeow connector.
 - Node 24 with Corepack (pnpm) for the Baileys connector.
 - On Windows, the MSVC build tools (Visual Studio Build Tools with "Desktop development with C++").
 
+```sh
+git clone https://github.com/jonasbpa/orca-messenger-relay.git
+cd orca-messenger-relay
+cargo build -p orca-relay        # Telegram built in; add --features whatsapp-rust,tls for everything
+./target/debug/orca-relay --help
+```
+
+See the [architecture and repository layout](docs/architecture.md) for where things live.
+
 ## Checks
 
-Run these from the repository root before opening a pull request; CI runs the same on Linux, Windows and macOS:
+Run these from the repository root before opening a pull request. CI runs them on Linux, runs the Rust tests on Windows and macOS too, and builds the container image:
 
 ```sh
 cargo fmt --all --check
@@ -33,14 +42,14 @@ cargo build -p orca-relay --features whatsapp-rust
 
 Try a change against a running relay with explicit settings and another port, never with the real Telegram token of a relay that is running: two pollers steal each other's updates. Tests use fakes (a fake Orca webhook, a fake Bot API, connectors in conformance mode); keep it that way.
 
-## Rules
+## Pull requests
 
 - Keep commits atomic and use [Conventional Commits](https://www.conventionalcommits.org/). Releases are versioned from them: `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. See [Releasing](docs/releasing.md).
 - The webhook body (schema 1) and the `/v1` + `/internal` API are a contract with every bot using the relay: only add optional fields, and document changes in [docs/reference.md](docs/reference.md).
 - Pure logic goes in `relay-core` (or a connector's mapping module) with unit tests beside it; I/O lives in `relay-server` and the connectors, covered by the end-to-end and conformance tests.
 - Database changes are new entries in `MIGRATIONS` (`crates/relay-store`); never edit the baseline or an existing migration.
 - English everywhere. Use synthetic data in fixtures, tests and issues; keep tokens, phone numbers and real chats out of the repository.
-- Describe what changed and how you tested it in the pull request.
+- Describe what changed and how you tested it. The pull request template has both sections.
 
 ## Adding a connector
 
