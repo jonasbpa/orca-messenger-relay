@@ -368,12 +368,8 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                         Err(e) => format!("answered {}", error_kind(&e)),
                     },
                 );
-                let stop = d.shutdown().await;
-                report.check(
-                    "stops cleanly after refusing the protocol",
-                    stop.is_ok(),
-                    stop.err().unwrap_or_default(),
-                );
+                let (clean, detail) = stop_verdict(&d.shutdown().await);
+                report.check("stops cleanly after refusing the protocol", clean, detail);
             }
             Err(e) => report.check("connector starts", false, e),
         }
@@ -677,10 +673,8 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
         driver.invalid_lines() == 0,
         format!("{} other line(s)", driver.invalid_lines()),
     );
-    match driver.shutdown().await {
-        Ok(stopped) => report.check("shuts down within 5 s", stopped, ""),
-        Err(e) => report.check("shuts down within 5 s", false, e),
-    }
+    let (clean, detail) = stop_verdict(&driver.shutdown().await);
+    report.check("shuts down within 5 s", clean, detail);
     if let Target::Command(cmd) = &target
         && let Ok(mut d) = StdioDriver::spawn(cmd, Relay::default()).await
     {
@@ -695,6 +689,16 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     }
     let _ = std::fs::remove_dir_all(&dir);
     report
+}
+
+/// Whether a driver's `shutdown` was a clean stop: answered and exited by itself in time. A
+/// connector that had to be killed (`Ok(false)`) did not stop cleanly.
+fn stop_verdict(stop: &Result<bool, String>) -> (bool, String) {
+    match stop {
+        Ok(true) => (true, String::new()),
+        Ok(false) => (false, "did not exit within 5 s; killed".into()),
+        Err(e) => (false, e.clone()),
+    }
 }
 
 type InboundCheck = fn(&Value, &Path) -> Result<(), String>;
@@ -831,4 +835,18 @@ fn fixtures_for(caps: &Capabilities) -> Vec<(&'static str, Expect)> {
         ("buttonTap", pick(q.buttons == Some(true), Expect::Answer)),
         ("pollVote", pick(q.polls.is_some(), Expect::Answer)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_killed_connector_did_not_stop_cleanly() {
+        assert_eq!(stop_verdict(&Ok(true)), (true, String::new()));
+        let (clean, detail) = stop_verdict(&Ok(false));
+        assert!(!clean, "a forced kill counted as a clean stop");
+        assert!(detail.contains("killed"), "{detail}");
+        assert_eq!(stop_verdict(&Err("exited with 2".into())), (false, "exited with 2".into()));
+    }
 }
