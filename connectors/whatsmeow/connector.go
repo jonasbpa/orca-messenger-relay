@@ -20,7 +20,7 @@ import (
 )
 
 // version is set at build time (-ldflags "-X main.version=...").
-var version = "0.1.0" // x-release-please-version
+var version = "0.2.0" // x-release-please-version
 
 // platform is what the connector needs from WhatsApp. The real one wraps a whatsmeow client
 // (whatsapp.go); the conformance one fakes it (fake.go).
