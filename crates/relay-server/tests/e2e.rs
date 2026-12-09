@@ -245,7 +245,15 @@ async fn forwards_a_burst_as_one_post_and_answers_through_the_api() {
     sink.inbound(inbound("2", "second")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(relay.hook.calls.lock().unwrap().len(), 1);
+    // The batch's own row is removed once its POST returned (later on a loaded machine); a
+    // re-buffered redelivery would stay for good.
     let store = relay_store::Store::open(&relay.dir.join("relay.db")).unwrap();
+    for _ in 0..100 {
+        if store.buffered().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(store.buffered().unwrap().is_empty(), "a redelivery would be replayed on restart");
     drop(store);
     let (headers, body) = &calls[0];
