@@ -36,7 +36,7 @@ base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 frankenstein = { version = "0.54", default-features = false, features = ["client-reqwest"] }
-getrandom = "0.3"
+getrandom = "0.4"
 hmac = "0.13"
 jsonschema = { version = "0.65", default-features = false }
 qrcode = { version = "0.15", default-features = false }
