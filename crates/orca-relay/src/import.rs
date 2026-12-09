@@ -470,6 +470,13 @@ pub struct Imported {
     pub labels: bool,
 }
 
+/// The state folder as written to relay.toml: absolute, but not canonicalized, since on
+/// Windows that gives a verbatim `\\?\C:\...` path that would then show up in every inbox
+/// path the bot receives.
+fn config_state_dir(to: &Path) -> PathBuf {
+    std::path::absolute(to).unwrap_or_else(|_| to.to_path_buf())
+}
+
 /// A path's identity: canonical when it exists, else its canonical folder plus its name.
 fn identity(path: &Path) -> PathBuf {
     if let Ok(p) = std::fs::canonicalize(path) {
@@ -567,7 +574,7 @@ pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
             copy_database(&old, &store, &bot, &relay)?
         };
         let labels = plan.keep_labels && (bot != "bot" || relay != "relay");
-        let state_dir = std::fs::canonicalize(&plan.to).unwrap_or_else(|_| plan.to.clone());
+        let state_dir = config_state_dir(&plan.to);
         let text = render_config(env, &state_dir, labels.then_some((bot.as_str(), relay.as_str())));
         write_private(&staged_config, &text)?;
         Ok(Imported { counts, bot, relay, labels })
@@ -800,6 +807,13 @@ mod tests {
         drop(store);
         drop(old);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_folder_in_the_config_is_absolute_and_not_verbatim() {
+        let dir = config_state_dir(Path::new("."));
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(!dir.display().to_string().starts_with(r"\\?\"), "{}", dir.display());
     }
 
     #[test]
