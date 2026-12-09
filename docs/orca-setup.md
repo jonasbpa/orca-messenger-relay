@@ -21,7 +21,14 @@ Commands below were checked against the Orca CLI 1.4. `<Bot>` is your bot's name
 
 Add that folder to `PATH` so the bot can run `orca-relay` from anywhere. On macOS, a binary downloaded with a browser is quarantined: run `xattr -d com.apple.quarantine orca-relay whatsmeow-connector` once.
 
-The [README](../README.md#quick-start) has the download commands for each system. The Linux archives need glibc 2.39 or newer (Ubuntu 24.04, Debian 13); on an older system build from source or use the [container image](#container-image).
+The [README](../README.md#quick-start) has the download commands for each system. The Linux archives need the system's CA certificates (the `ca-certificates` package) and this glibc (`ldd --version` shows yours):
+
+| Release | glibc | For example |
+| --- | --- | --- |
+| After 0.2.0 | 2.35 or newer | Ubuntu 22.04, Debian 12 |
+| 0.2.0 | 2.39 or newer | Ubuntu 24.04, Debian 13 |
+
+On an older system build from source or use the [container image](#container-image).
 
 Each of these archives has a build provenance attestation. To check that this repository's workflow built the file you downloaded, with the [GitHub CLI](https://cli.github.com):
 

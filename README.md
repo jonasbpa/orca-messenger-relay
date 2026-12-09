@@ -19,7 +19,7 @@ The bot is the brain (persona, memory, tools, tasks); the relay only moves messa
 
 You need an Orca bot and a Telegram account. WhatsApp can be added later.
 
-**1. Install.** On Linux (glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
+**1. Install.** On Linux (Ubuntu 22.04, Debian 12 or newer; release 0.2.0 needs Ubuntu 24.04 or Debian 13) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
 
 <!-- x-release-please-start-version -->
 
