@@ -70,21 +70,12 @@ impl Launch {
     }
 }
 
-/// `path` made absolute against `cwd` with `.` and `..` removed lexically (links are not
-/// resolved, unlike canonicalize).
+/// `path` made absolute against `cwd`, otherwise as spelled: links are not resolved (unlike
+/// canonicalize) and `..` stays, since after a linked folder it names the link target's parent,
+/// as it does for the foreground. Only `.` is dropped.
 fn spelled(path: &Path, cwd: &Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in cwd.join(path).components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+    cwd.join(path).components().filter(|c| !matches!(c, Component::CurDir)).collect()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -403,7 +394,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
         std::fs::create_dir_all(cwd.join("real")).unwrap();
         std::fs::write(cwd.join("real").join("relay.toml"), "").unwrap();
-        assert_eq!(spelled(Path::new("./sub/../relay.toml"), &cwd), cwd.join("relay.toml"));
+        // `.` goes; `..` stays, because after a linked folder it means the link target's parent.
+        assert_eq!(
+            spelled(Path::new("./sub/../relay.toml"), &cwd),
+            cwd.join("sub").join("..").join("relay.toml")
+        );
+        #[cfg(unix)]
+        {
+            // link -> real/inner: link/../relay.toml is real/relay.toml, as the foreground reads it.
+            std::fs::create_dir_all(cwd.join("real").join("inner")).unwrap();
+            std::os::unix::fs::symlink(cwd.join("real").join("inner"), cwd.join("link")).unwrap();
+            let p = spelled(Path::new("link/../relay.toml"), &cwd);
+            assert_eq!(
+                std::fs::canonicalize(p).unwrap(),
+                std::fs::canonicalize(cwd.join("real").join("relay.toml")).unwrap()
+            );
+        }
         #[cfg(unix)]
         {
             // A config reached through a link keeps the link's folder as its base.
