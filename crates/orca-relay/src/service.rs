@@ -1,13 +1,15 @@
-//! `orca-relay service install|uninstall|status`: start the relay at logon, per user (received
-//! files must be readable by the user's Orca, and no admin rights are needed).
+//! `orca-relay service install|uninstall|start|stop|restart|status`: start the relay at logon,
+//! per user (received files must be readable by the user's Orca, and no admin rights are needed).
 //!
 //! - Windows: a Task Scheduler task at logon (1 minute delay, restart on failure), run hidden.
 //! - Linux: a `systemd --user` unit (`Restart=on-failure`); `loginctl enable-linger` starts it at
 //!   boot without a login.
 //! - macOS: a LaunchAgent with `RunAtLoad` and `KeepAlive`.
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use clap::Subcommand;
 
@@ -32,6 +34,12 @@ pub enum ServiceCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Start the installed service now.
+    Start,
+    /// Stop the running relay of the installed service (open batches are sent first).
+    Stop,
+    /// Stop it, then start it again (after changing relay.toml, for example).
+    Restart,
     /// Show whether it is registered and running.
     Status,
 }
@@ -233,11 +241,153 @@ fn launch(global: &Global) -> anyhow::Result<Launch> {
     })
 }
 
-pub fn service(global: &Global, cmd: ServiceCmd) -> anyhow::Result<bool> {
+pub async fn service(global: &Global, cmd: ServiceCmd) -> anyhow::Result<bool> {
     match cmd {
         ServiceCmd::Install { dry_run } => install(global, dry_run),
         ServiceCmd::Uninstall { dry_run } => uninstall(dry_run),
+        ServiceCmd::Start => start(global).await,
+        ServiceCmd::Stop => stop(global).await,
+        ServiceCmd::Restart => Ok(stop(global).await? && start(global).await?),
         ServiceCmd::Status => status(),
+    }
+}
+
+/// How long a stopping relay may take to flush its batches and let go of its port.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+/// How long a starting relay may take before its API answers.
+const START_WAIT: Duration = Duration::from_secs(30);
+
+fn gui_domain() -> String {
+    let uid = without_secrets_std(&mut Command::new("id"))
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    format!("gui/{uid}")
+}
+
+async fn start(global: &Global) -> anyhow::Result<bool> {
+    let ok = if cfg!(windows) {
+        run(Command::new("schtasks").args(["/Run", "/TN", TASK_NAME]), false)?
+    } else if cfg!(target_os = "macos") {
+        let path = home()?.join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"));
+        // Still loaded: kickstart it. Unloaded by `service stop` (bootout): bootstrap it again.
+        let domain = gui_domain();
+        let loaded = without_secrets_std(&mut Command::new("launchctl"))
+            .args(["print", &format!("{domain}/{AGENT_LABEL}")])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if loaded {
+            run(Command::new("launchctl").args(["kickstart", &format!("{domain}/{AGENT_LABEL}")]), false)?
+        } else {
+            run(Command::new("launchctl").args(["bootstrap", &domain]).arg(&path), false)?
+        }
+    } else {
+        run(Command::new("systemctl").args(["--user", "start", UNIT_NAME]), false)?
+    };
+    if !ok {
+        return Ok(false);
+    }
+    let Ok(loaded) = setup::load(global) else { return Ok(true) };
+    let addr = local_api(&loaded.config);
+    if wait_until(START_WAIT, || answers(addr)).await {
+        println!("the relay answers on {addr}");
+        Ok(true)
+    } else {
+        eprintln!(
+            "the service started, but nothing answers on {addr} yet; see logs/relay.log in the state folder"
+        );
+        Ok(false)
+    }
+}
+
+async fn stop(global: &Global) -> anyhow::Result<bool> {
+    if cfg!(windows) {
+        // Ending the task ends its `conhost` only: orca-relay.exe keeps running (and holding the
+        // port and the Telegram poll). Ask the relay itself to stop, as Ctrl+C would.
+        let _ = without_secrets_std(&mut Command::new("schtasks"))
+            .args(["/End", "/TN", TASK_NAME])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        return stop_through_api(global).await;
+    }
+    if cfg!(target_os = "macos") {
+        // `KeepAlive` would start it again after a plain kill.
+        let target = format!("{}/{AGENT_LABEL}", gui_domain());
+        return run(Command::new("launchctl").args(["bootout", &target]), false);
+    }
+    run(Command::new("systemctl").args(["--user", "stop", UNIT_NAME]), false)
+}
+
+/// Where to reach the relay's API from this machine (a wildcard listen address via loopback).
+fn local_api(config: &relay_server::Config) -> SocketAddr {
+    let mut addr = config.api.listen;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
+    }
+    addr
+}
+
+async fn answers(addr: SocketAddr) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn wait_until<F, Fut>(limit: Duration, mut check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        if check().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// `POST /v1/shutdown` with the admin token (or the API token without one), then waits until
+/// the port is free.
+async fn stop_through_api(global: &Global) -> anyhow::Result<bool> {
+    let loaded = setup::load(global).map_err(|e| anyhow::anyhow!(e))?;
+    let addr = local_api(&loaded.config);
+    if !answers(addr).await {
+        println!("the relay is not running");
+        return Ok(true);
+    }
+    let token = loaded.config.api.admin_token.or(loaded.config.api.token);
+    let scheme = if loaded.config.api.tls_cert.is_some() { "https" } else { "http" };
+    let host = if addr.is_ipv6() { format!("[{}]", addr.ip()) } else { addr.ip().to_string() };
+    let url = format!("{scheme}://{host}:{}/v1/shutdown", addr.port());
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let mut req = http.post(&url);
+    if let Some(t) = &token {
+        req = req.bearer_auth(t);
+    }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => anyhow::bail!(
+            "the relay on {addr} refused to stop ({}); is it running with this configuration?",
+            r.status()
+        ),
+        Err(e) => anyhow::bail!("could not ask the relay on {addr} to stop: {e}"),
+    }
+    if wait_until(STOP_WAIT, || async { !answers(addr).await }).await {
+        println!("stopped the relay on {addr}");
+        Ok(true)
+    } else {
+        eprintln!("the relay on {addr} is still running after {} s", STOP_WAIT.as_secs());
+        Ok(false)
     }
 }
 
@@ -352,6 +502,40 @@ fn status() -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `service stop` does on Windows, against a relay started here: it asks the relay to
+    /// stop and returns once the port is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_through_api_stops_a_running_relay() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-service-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let file = dir.join("relay.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "state_dir = \"state\"
+[api]
+listen = \"127.0.0.1:{port}\"
+token = \"0123456789abcdef0123456789abcdef\"
+"
+            ),
+        )
+        .unwrap();
+        let global = Global { config: Some(file.clone()), env_file: None, no_env_file: true };
+        let config = setup::load(&global).unwrap().config;
+        let options = relay_server::RunOptions { factory: crate::factory(), legacy_telegram: None };
+        let relay = tokio::spawn(relay_server::run(config, options, std::future::pending()));
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert!(wait_until(Duration::from_secs(10), || answers(addr)).await);
+
+        assert!(stop_through_api(&global).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(10), relay).await.unwrap().unwrap().unwrap();
+        // Nothing left to stop: still a success.
+        assert!(stop_through_api(&global).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn launch() -> Launch {
         Launch {

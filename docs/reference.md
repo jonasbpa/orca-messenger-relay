@@ -134,6 +134,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
 | `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
+| `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
 | `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
 
 **Send.** Long text is split into several messages (at the connector's limit); the first one quotes `replyTo`. `files` are absolute paths on the relay's machine (up to 10), sent after the text, images as photos and everything else as documents. `POST /v1/send` also takes `multipart/form-data`: the JSON body in a `request` field, the files as file fields, and a sticker as a field named `sticker` (`orca-relay send` does this by itself when the relay is not local). Each upload gets its own folder under `<state dir>/uploads`. When the send is done, whatever its answer, the files that went out stay like received files in the inbox (the history points at them; nothing is pruned, so clean up `uploads` yourself if needed) and the others are removed. A `400` or `502` can come after part of the request went out: the history lists what did. When bots may be on another machine (the API listens off loopback, or `api.public_url` is set for a reverse proxy or tunnel, or `api.restrict_files = true`), `files` and sticker paths must be uploads, received files (the inbox) or lie in `api.send_dirs` (`RELAY_SEND_DIRS`); a path is resolved (links included) before the check, the connector gets the resolved path, and one that does not resolve is refused. Otherwise (a local relay for a local bot) any path on the relay's machine works, as before; `restrict_files = false` keeps that explicitly. `messageId` is the first message sent. Polls, stickers, locations and contacts are sent alone:
@@ -215,7 +216,7 @@ orca-relay delete --channel telegram --chat 42 --message-id 11
 orca-relay history --channel telegram --chat 42 --limit 50 --before 120 --text
 orca-relay fetch <attachment url> --out downloads
 orca-relay status | doctor | config check | pair <connector> | health
-orca-relay init | token | service install|uninstall|status
+orca-relay init | token | service install|uninstall|start|stop|restart|status
 orca-relay import --from-dir <old data dir> --env <old .env> --to <new state dir>
 orca-relay conformance --builtin telegram | -- <connector command>
 ```

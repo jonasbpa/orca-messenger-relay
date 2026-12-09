@@ -283,7 +283,7 @@ fn main() -> ExitCode {
                 println!("{}", init::token()?);
                 Ok(true)
             }
-            Cmd::Service(c) => service::service(&global, c),
+            Cmd::Service(c) => service::service(&global, c).await,
             Cmd::Import(a) => import::import(a).await,
             Cmd::ExportOffset(a) => import::export_offset(&global, a),
             Cmd::Conformance(a) => conformance(a).await,

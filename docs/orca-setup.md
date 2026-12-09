@@ -155,8 +155,11 @@ On the same machine the bot needs nothing else: `orca-relay` reads the API token
 ```sh
 orca-relay service install      # register
 orca-relay service status
+orca-relay service restart      # after changing relay.toml (also: service stop, service start)
 orca-relay service uninstall
 ```
+
+Restart through `service restart` rather than the service manager. On Windows, ending the task (`schtasks /End`, or **End** in Task Scheduler) stops only its hidden console: `orca-relay.exe` keeps running with the old settings, holding the port and the Telegram poll. `service stop` ends the task and then asks the relay itself to stop (`POST /v1/shutdown` with the admin token, or the API token when there is none), so open batches are sent first, and waits until the port is free; run it with the same `--config` / `--env-file` options as `service install`. On Linux it is `systemctl --user stop`, on macOS `launchctl bootout` (the agent loads again at the next login or `service start`).
 
 | System | What it installs |
 | --- | --- |

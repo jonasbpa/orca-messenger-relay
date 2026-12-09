@@ -93,12 +93,23 @@ const SETTINGS: &[&str] = &[
     "WA_DB",
 ];
 
-/// The prefix whose `_API_TOKEN` or `_TELEGRAM_BOT_TOKEN` is set.
+/// Names older relays used for a setting, with the setting's current name. The current name
+/// wins when both are set.
+const LEGACY_SETTINGS: &[(&str, &str)] = &[
+    ("ORCA_WEBHOOK_URL", "WEBHOOK_URL"),
+    ("ORCA_WEBHOOK_TOKEN", "WEBHOOK_TOKEN"),
+    ("RELAY_TOKEN", "API_TOKEN"),
+];
+
+/// The prefix whose `_API_TOKEN`, `_RELAY_TOKEN` or `_TELEGRAM_BOT_TOKEN` is set.
 pub fn detect_prefix(env: &Env) -> String {
     let mut found: Vec<String> = env
         .keys()
         .filter_map(|k| {
-            k.strip_suffix("_API_TOKEN").or_else(|| k.strip_suffix("_TELEGRAM_BOT_TOKEN")).map(String::from)
+            k.strip_suffix("_API_TOKEN")
+                .or_else(|| k.strip_suffix("_RELAY_TOKEN"))
+                .or_else(|| k.strip_suffix("_TELEGRAM_BOT_TOKEN"))
+                .map(String::from)
         })
         .filter(|p| {
             !p.is_empty() && p.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
@@ -109,12 +120,18 @@ pub fn detect_prefix(env: &Env) -> String {
     if found.iter().any(|p| p == "RELAY") || found.is_empty() { "RELAY".into() } else { found[0].clone() }
 }
 
-/// Settings of the old .env under their current `RELAY_*` names.
+/// Settings of the old .env under their current `RELAY_*` names, legacy names included.
 pub fn normalize_env(env: &Env, prefix: &str) -> Env {
-    SETTINGS
+    let mut out: Env = SETTINGS
         .iter()
         .filter_map(|name| env.get(&format!("{prefix}_{name}")).map(|v| (format!("RELAY_{name}"), v.clone())))
-        .collect()
+        .collect();
+    for (old, name) in LEGACY_SETTINGS {
+        if let Some(v) = env.get(&format!("{prefix}_{old}")) {
+            out.entry(format!("RELAY_{name}")).or_insert_with(|| v.clone());
+        }
+    }
+    out
 }
 
 fn toml_str(s: &str) -> String {
@@ -453,6 +470,13 @@ pub struct Imported {
     pub labels: bool,
 }
 
+/// The state folder as written to relay.toml: absolute, but not canonicalized, since on
+/// Windows that gives a verbatim `\\?\C:\...` path that would then show up in every inbox
+/// path the bot receives.
+fn config_state_dir(to: &Path) -> PathBuf {
+    std::path::absolute(to).unwrap_or_else(|_| to.to_path_buf())
+}
+
 /// A path's identity: canonical when it exists, else its canonical folder plus its name.
 fn identity(path: &Path) -> PathBuf {
     if let Ok(p) = std::fs::canonicalize(path) {
@@ -550,7 +574,7 @@ pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
             copy_database(&old, &store, &bot, &relay)?
         };
         let labels = plan.keep_labels && (bot != "bot" || relay != "relay");
-        let state_dir = std::fs::canonicalize(&plan.to).unwrap_or_else(|_| plan.to.clone());
+        let state_dir = config_state_dir(&plan.to);
         let text = render_config(env, &state_dir, labels.then_some((bot.as_str(), relay.as_str())));
         write_private(&staged_config, &text)?;
         Ok(Imported { counts, bot, relay, labels })
@@ -783,6 +807,35 @@ mod tests {
         drop(store);
         drop(old);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_folder_in_the_config_is_absolute_and_not_verbatim() {
+        let dir = config_state_dir(Path::new("."));
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(!dir.display().to_string().starts_with(r"\\?\"), "{}", dir.display());
+    }
+
+    #[test]
+    fn legacy_setting_names_are_imported_and_current_names_win() {
+        let mut raw = Env::new();
+        merge_dotenv(
+            "ORION_RELAY_TOKEN=0123456789abcdef0123456789abcdef
+ORION_ORCA_WEBHOOK_URL=https://example.invalid/hook
+ORION_ORCA_WEBHOOK_TOKEN=hooktoken
+ORION_WHATSAPP_ENABLED=false
+",
+            &mut raw,
+        );
+        assert_eq!(detect_prefix(&raw), "ORION");
+        let env = normalize_env(&raw, "ORION");
+        assert_eq!(env.get("RELAY_API_TOKEN").map(String::as_str), Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(env.get("RELAY_WEBHOOK_URL").map(String::as_str), Some("https://example.invalid/hook"));
+        assert_eq!(env.get("RELAY_WEBHOOK_TOKEN").map(String::as_str), Some("hooktoken"));
+
+        raw.insert("ORION_WEBHOOK_URL".into(), "https://example.invalid/current".into());
+        let env = normalize_env(&raw, "ORION");
+        assert_eq!(env.get("RELAY_WEBHOOK_URL").map(String::as_str), Some("https://example.invalid/current"));
     }
 
     #[test]

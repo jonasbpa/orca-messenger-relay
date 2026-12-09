@@ -809,3 +809,29 @@ async fn unsigned_calls_carry_no_signature_headers() {
 
 #[allow(dead_code)]
 fn unused(_: HashMap<String, String>, _: SocketAddr) {}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_request_stops_the_relay_like_ctrl_c() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let relay = start_relay_with("shutdown", &[("RELAY_ADMIN_TOKEN", ADMIN)]).await;
+    // The API token alone may not stop the relay once an admin token is set.
+    let (status, _) = relay.api("POST", "/v1/shutdown", None).await;
+    assert_eq!(status, 403);
+
+    relay.mock.sink().inbound(inbound("1", "before the stop")).await.unwrap();
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/shutdown", relay.base))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+
+    // It stops by itself, and the open batch goes out first.
+    let mut relay = relay;
+    tokio::time::timeout(Duration::from_secs(20), &mut relay.done).await.unwrap().unwrap().unwrap();
+    let calls = relay.hook.calls.lock().unwrap().clone();
+    assert_eq!(calls.last().unwrap().1["text"], "before the stop");
+    assert!(reqwest::get(format!("{}/healthz", relay.base)).await.is_err());
+    let _ = std::fs::remove_dir_all(&relay.dir);
+}

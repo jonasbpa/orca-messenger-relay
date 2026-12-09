@@ -70,8 +70,12 @@ pub async fn run(
     info!("{summary}");
     let app = router(core.clone());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let asked = core.clone();
     tokio::spawn(async move {
-        shutdown.await;
+        tokio::select! {
+            () = shutdown => {}
+            () = asked.stop_requested() => info!("stop requested through the API"),
+        }
         let _ = stop_tx.send(true);
     });
     let mut stop = stop_rx.clone();
