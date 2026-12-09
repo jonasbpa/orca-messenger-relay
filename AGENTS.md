@@ -4,7 +4,7 @@ Notes for anyone (people or coding agents) changing this repository. Read CONTRI
 
 ## What this is
 
-orca-messenger-relay: a Telegram/WhatsApp gateway for an Orca bot (named by `RELAY_BOT_NAME`, default "The bot"). The bot is the brain; this repo only relays. Allowed inbound messages are POSTed as JSON to the bot's webhook, and the bot answers through the API (`/v1/*`, with `/internal/*` as a permanent alias), usually with `orca-relay send`. [docs/reference.md](docs/reference.md) holds the bot-facing contract (webhook JSON, API, CLI, settings) and [docs/connector-protocol.md](docs/connector-protocol.md) the connector contract; keep both in sync when behaviour changes.
+orca-messenger-relay: a Telegram/WhatsApp gateway for an Orca bot (named by `RELAY_BOT_NAME`, default "The bot"). The bot is the brain; this repo only relays. Allowed inbound messages are POSTed as JSON to the bot's webhook, and the bot answers through the API (`/v1/*`, with `/internal/*` as a permanent alias), usually with `orca-relay send`. [docs/reference.md](docs/reference.md) holds the bot-facing contract (webhook JSON, API, CLI, settings) and [docs/connector-protocol.md](docs/connector-protocol.md) the connector contract; keep both in sync when behaviour changes. [docs/architecture.md](docs/architecture.md) has the repository layout and the stack, and [docs/releasing.md](docs/releasing.md) the release process.
 
 ## Commands
 

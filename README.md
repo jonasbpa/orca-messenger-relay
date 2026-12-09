@@ -1,114 +1,125 @@
 # orca-messenger-relay
 
-A small, self-hosted gateway between **Telegram / WhatsApp** and an **[Orca](https://github.com/stablyai/orca) bot**. The bot is the brain (persona, memory, tools, tasks); the relay only moves messages:
+**Talk to your [Orca](https://github.com/stablyai/orca) bot from Telegram or WhatsApp.** A small, self-hosted gateway that forwards your messages to the bot's webhook and sends its replies, questions and files back.
 
-- **In:** every message from an allowed sender is POSTed as JSON to the bot's webhook. Consecutive messages are batched, voice notes are transcribed locally (whisper.cpp), and photos, documents, audio and stickers are saved on disk and passed as paths (or download URLs when the relay runs on another machine).
-- **Out:** the bot answers with `orca-relay send` (text, files, replies, reactions, typing, edits, deletes, stickers, locations, contacts, and on Telegram questions with inline buttons, polls or a forced reply).
+[![Latest release](https://img.shields.io/github/v/release/jonasbpa/orca-messenger-relay)](https://github.com/jonasbpa/orca-messenger-relay/releases/latest)
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![PR CI](https://github.com/jonasbpa/orca-messenger-relay/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/jonasbpa/orca-messenger-relay/actions/workflows/ci.yml?query=event%3Apull_request)
 
-`orca-relay` is one binary for Windows, Linux and macOS. Messaging platforms plug in as **connectors**: Telegram and WhatsApp ([whatsapp-rust](https://github.com/oxidezap/whatsapp-rust), experimental) are built in; external connectors in any language talk to the relay over JSON-RPC on stdio, like the WhatsApp connectors on [whatsmeow](https://github.com/tulir/whatsmeow) (Go, recommended) and [Baileys](https://github.com/WhiskeySockets/Baileys) (Node) in this repository.
-
-## Features
-
-- **Telegram:** long polling (no public URL needed), private chats with allowed users only, inline-button questions with a recommended option and "answer all", native polls, force reply.
-- **WhatsApp:** a linked secondary number through whatsmeow, Baileys or whatsapp-rust, paired with a QR code or a pairing code from `orca-relay pair`.
-- **One webhook call per burst:** per-chat debounce, so a voice note plus a line of text reaches the bot together; answers to questions go out together too.
-- **Quotes:** the webhook says what the owner replied to, from the platform or from the relay's own history.
-- **Voice notes:** local transcription with ffmpeg + whisper.cpp, echoed back to the owner.
-- **Edits, deletes, stickers, locations and contacts** in both directions where the platform allows; anything a connector cannot do fails with a clear `unsupported` error, never silently.
-- **Durable:** every accepted message waits in SQLite until delivered and is replayed after a crash; webhook delivery retries with backoff; the owner is told when the bot did not get a message.
-- **Compatible:** the webhook body (schema 1), the `/internal/*` API, the `RELAY_*` variables and the PowerShell send scripts of the first release keep working; `orca-relay import` moves an existing setup over.
-- **Runs anywhere:** per-user autostart with `orca-relay service install` (Windows Task Scheduler, systemd, launchd), an Orca-terminal mode, or a container image; a relay on another machine works through a private network, HTTPS or a tunnel.
-
-## Documentation
-
-- [Setting up orca-relay with Orca](docs/orca-setup.md): install, connect Telegram and WhatsApp, the webhook automation, how the bot replies, autostart, remote setups
-- [Reference: webhook, API, command line and settings](docs/reference.md)
-- [Connector protocol](docs/connector-protocol.md) and its [JSON Schema](schema/v1/)
-- [Writing a connector](docs/connectors.md)
-- [Moving from the first (TypeScript) relay](docs/migration.md)
-- [Releasing](docs/releasing.md)
-- [Changelog](CHANGELOG.md) and [releases](https://github.com/jonasbpa/orca-messenger-relay/releases)
-- [Contributing](CONTRIBUTING.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Private vulnerability reporting](SECURITY.md)
-
-## Built with
-
-| Layer | Technology |
-| --- | --- |
-| Language | [Rust](https://www.rust-lang.org) (edition 2024), one workspace |
-| Runtime and HTTP | [Tokio](https://tokio.rs), [axum](https://github.com/tokio-rs/axum), [reqwest](https://github.com/seanmonstar/reqwest) with [rustls](https://github.com/rustls/rustls) |
-| Storage | SQLite through [rusqlite](https://github.com/rusqlite/rusqlite) (bundled) |
-| Telegram | Bot API through [frankenstein](https://github.com/ayrat555/frankenstein) |
-| WhatsApp | [whatsmeow](https://github.com/tulir/whatsmeow) (Go connector), [Baileys](https://github.com/WhiskeySockets/Baileys) (Node connector), [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (built in, experimental) |
-| Connector protocol | [JSON-RPC 2.0](https://www.jsonrpc.org/specification) over stdio, schema from [schemars](https://github.com/GREsau/schemars), checked with [jsonschema](https://github.com/Stranger6667/jsonschema) |
-| Transcription | [ffmpeg](https://ffmpeg.org) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp) as child processes |
-| Command line | [clap](https://github.com/clap-rs/clap) |
-| Releases | [Release Please](https://github.com/googleapis/release-please), GitHub Actions, GHCR |
-
-## Layout
+[Quick start](#quick-start) · [Setup guide](docs/orca-setup.md) · [Reference](docs/reference.md) · [Get help](https://github.com/jonasbpa/orca-messenger-relay/discussions/categories/q-a) · [Contribute](CONTRIBUTING.md)
 
 ```
-crates/
-  relay-connector/    Connector trait, protocol v1 wire types, JSON-RPC codec, JSON Schema
-  relay-core/         pure logic: webhook body, debounce, quotes, questions, request validation
-  relay-store/        SQLite store and migrations (opens the first relay's database)
-  relay-server/       the runtime: config, API, webhook delivery, connector host, transcription
-  relay-conformance/  the suite every connector must pass
-  orca-relay/         the binary and its commands
-connectors/
-  telegram/           built-in Telegram connector (Rust)
-  whatsapp-rust/      built-in WhatsApp connector (Rust, experimental)
-  whatsmeow/          external WhatsApp connector (Go)
-  baileys/            external WhatsApp connector (Node)
-schema/v1/            generated JSON Schema of the protocol (checked in CI)
-scripts/              Windows helpers kept from the first release (send, history, Orca terminal)
-docs/                 setup guide, reference, protocol, connectors, migration, releasing
+phone ─► Telegram / WhatsApp ─► orca-relay ─► Orca webhook automation ─► the bot
+phone ◄─ Telegram / WhatsApp ◄─ orca-relay ◄─ orca-relay send (run by the bot)
 ```
+
+The bot is the brain (persona, memory, tools, tasks); the relay only moves messages. `orca-relay` is one program for Windows, Linux and macOS, on x64 and ARM64. It needs no public URL or open port: it polls Telegram, joins WhatsApp as a linked device, and its API listens only on your machine unless you change that.
 
 ## Quick start
 
-```sh
-orca-relay init --bot-name "<your bot>" --telegram-token "<from @BotFather>"
-orca-relay run        # message the bot: it answers with your user id; add it to `allowed`
-```
+You need an Orca bot and a Telegram account. WhatsApp can be added later.
 
-Then create the bot's webhook automation in Orca and paste its URL into `relay.toml`: the [setup guide](docs/orca-setup.md) walks through every step on Windows, Linux and macOS, including WhatsApp and autostart.
+**1. Install.** On Linux (glibc 2.39 or newer, such as Ubuntu 24.04 or Debian 13) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
 
-Building from source needs Rust (the toolchain pinned in `rust-toolchain.toml` installs itself through rustup), Go for the whatsmeow connector and Node 24 for the Baileys one:
+<!-- x-release-please-start-version -->
 
 ```sh
-cargo build --release -p orca-relay                      # Telegram built in
-cargo build --release -p orca-relay --features whatsapp-rust,tls
-(cd connectors/whatsmeow && go build -o whatsmeow-connector .)
+version=0.2.0
+target=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-apple-darwin
+name="orca-relay-$version-$target"
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/jonasbpa/orca-messenger-relay/releases/download/v$version/$name.tar.gz" |
+  tar -xz -C ~/.local/bin --strip-components 1 "$name/orca-relay" "$name/whatsmeow-connector"
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+$version = "0.2.0"
+$target = "x86_64-pc-windows-msvc"   # or aarch64-pc-windows-msvc
+$name = "orca-relay-$version-$target"
+$dir = "$env:LOCALAPPDATA\Programs\orca-relay"
+Invoke-WebRequest -UseBasicParsing "https://github.com/jonasbpa/orca-messenger-relay/releases/download/v$version/$name.zip" -OutFile "$env:TEMP\$name.zip"
+Expand-Archive "$env:TEMP\$name.zip" $env:TEMP -Force
+New-Item -ItemType Directory -Force $dir | Out-Null
+Copy-Item "$env:TEMP\$name\*.exe" $dir
+$env:Path += ";$dir"   # this window only: add the folder to your user PATH to keep it
+```
+
+<!-- x-release-please-end -->
+
+There is also a [container image](docs/orca-setup.md#container-image), and you can [build from source](docs/orca-setup.md#1-install-orca-relay).
+
+**2. Connect Telegram.** Create a bot with [@BotFather](https://t.me/BotFather) and give its token to the relay:
+
+```sh
+orca-relay init --bot-name "<your bot>" --telegram-token "<token from BotFather>"
+orca-relay run
+```
+
+Message your new Telegram bot. It answers with your Telegram user id. `init` printed where it wrote `relay.toml`: put the id there, in `allowed = ["<your id>"]`.
+
+**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Then stop the relay with Ctrl+C, check the setup and start it again:
+
+```sh
+orca-relay doctor
+orca-relay run
+```
+
+The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp](docs/orca-setup.md#whatsapp), [starting at logon](docs/orca-setup.md#5-start-the-relay-at-logon-optional) and a [relay on another machine](docs/orca-setup.md#6-relay-on-another-machine-optional).
+
+## Features
+
+- **Telegram:** private chats with allowed users, inline-button questions with a recommended option and "answer all", native polls and forced replies.
+- **WhatsApp:** a linked secondary number, paired with a QR code or a pairing code from `orca-relay pair`.
+- **Files and more:** photos, documents, audio, stickers, locations, contacts, replies, reactions, typing, edits and deletes, where the platform allows. Anything a connector cannot do fails with a clear `unsupported` error. [What each channel supports](docs/reference.md#outbound-the-api)
+- **One webhook call per burst:** messages sent close together reach the bot as one call, so a voice note plus a line of text arrive together.
+- **Quotes:** the webhook says what you replied to, from the platform or from the relay's own history.
+- **Voice notes:** optional local transcription with ffmpeg and whisper.cpp, echoed back to you.
+- **Durable:** every accepted message waits in SQLite until its batch is done and is replayed after a crash. Webhook delivery retries with backoff, and you are told when the bot did not get a message.
+- **Pluggable:** platforms are connectors, built in or external in any language over JSON-RPC on stdio. [Writing a connector](docs/connectors.md)
+
+## Connectors
+
+| Connector | Platform | How it runs |
+| --- | --- | --- |
+| `telegram` | Telegram Bot API | Built in |
+| [`whatsmeow`](connectors/whatsmeow/README.md) | WhatsApp, recommended | Go program in the release archives |
+| [`baileys`](connectors/baileys/README.md) | WhatsApp, example connector | Node program, source in the releases |
+| `whatsapp-rust` | WhatsApp, experimental | Built into the release binaries |
 
 ## Security
 
 - **Who can talk.** Only allowed senders (`allowed` per connector), in private chats. The connector checks the sender and the relay checks it again. Groups, broadcasts and statuses are dropped. Unknown Telegram users only get their own user id back.
-- **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Inbound media paths are forwarded only when they lie inside the inbox.
-- **Files out.** `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
+- **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
+- **Files out.** On a local setup `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
 - **Messages are data.** The relay never acts on message content; it only forwards it.
 - **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings: install only connectors you trust. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
-- **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) stay out of git. The audit log records events, never message text.
-- **WhatsApp ToS.** Every WhatsApp library here uses the unofficial multi-device protocol. Use a secondary number you can afford to lose.
+- **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) are private: keep them out of git and backups you share. The audit log records events, never message text.
 
-Please report vulnerabilities privately through [GitHub Security Advisories](https://github.com/jonasbpa/orca-messenger-relay/security/advisories/new), not in a public issue. See [SECURITY.md](SECURITY.md) for what to include.
+Report vulnerabilities through the [private reporting process](SECURITY.md), not in a public issue.
 
-## Contributing
+## FAQ
 
-Issues and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for the local setup, the checks to run, the commit style and how to add a connector, and follow the [Code of Conduct](CODE_OF_CONDUCT.md) in every project space.
+**Do I need a server or a public URL?** No. The relay can run on the computer where Orca runs. It has to reach Telegram or WhatsApp and the webhook URL Orca gives you.
 
-Thank you to everyone who has contributed to orca-messenger-relay:
+**Is the WhatsApp connection official?** No. Every WhatsApp library here uses the unofficial multi-device protocol, which WhatsApp does not allow. Use a secondary number you can afford to lose.
+
+**Where are my messages stored?** In a SQLite database and an inbox folder on the relay's machine. Nothing is pruned automatically. Messages also pass through Telegram or WhatsApp and reach your bot, which has its own storage and model provider.
+
+**I used the first (TypeScript) release. Can I upgrade?** Yes. The webhook body, the `/internal/*` API, the `RELAY_*` variables and the PowerShell scripts keep working. [Migration guide](docs/migration.md)
+
+## Community and contributing
+
+- [Ask a question](https://github.com/jonasbpa/orca-messenger-relay/discussions/categories/q-a) or [suggest an idea](https://github.com/jonasbpa/orca-messenger-relay/discussions/categories/ideas).
+- [Report a bug](https://github.com/jonasbpa/orca-messenger-relay/issues/new/choose), or start with the [contributor guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
+- [Architecture and repository layout](docs/architecture.md) · [Connector protocol](docs/connector-protocol.md) and its [JSON Schema](schema/v1/) · [Releasing](docs/releasing.md)
+- [Releases](https://github.com/jonasbpa/orca-messenger-relay/releases) · [Changelog](CHANGELOG.md)
+
+Thank you to everyone who has contributed:
 
 [![Contributors](https://contrib.rocks/image?repo=jonasbpa/orca-messenger-relay&max=100)](https://github.com/jonasbpa/orca-messenger-relay/graphs/contributors)
-
-Not ready to contribute code? Star the repo and share it with people who might use it.
 
 ## License
 
 orca-messenger-relay is licensed under the [MIT License](LICENSE). The whatsmeow connector links whatsmeow (MPL-2.0) and the Baileys connector depends on the `baileys` npm package (MIT); see each connector's README.
-
-## Support the project
-
-[Sponsor orca-messenger-relay on GitHub Sponsors](https://github.com/sponsors/jonasbpa).
