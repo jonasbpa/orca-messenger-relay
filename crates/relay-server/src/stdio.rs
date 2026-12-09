@@ -34,6 +34,9 @@ const STABLE_AFTER: Duration = Duration::from_secs(5 * 60);
 struct Running {
     peer: RpcPeer,
     child: Child,
+    /// Set once when the connector could not keep up: the supervisor ends the process (it may
+    /// not exit on its closed input by itself) and starts it again.
+    overloaded: Arc<AtomicBool>,
 }
 
 pub struct StdioConnector {
@@ -97,9 +100,9 @@ const MAX_REFUSALS: usize = 32;
 
 /// Queues a request from the connector for the worker. The reader never waits on a full queue
 /// (it must keep reading the answers to the relay's own requests): a request that does not fit
-/// is answered `rateLimited` at once, and the connector sends it again later. When even those
-/// answers pile up (the connector does not read its input), its input is closed: it exits and
-/// the supervisor starts it again.
+/// is answered `rateLimited` at once, and the connector sends it again later. Returns `true`
+/// when even those answers pile up (the connector does not read its input): the caller stops
+/// reading and the connector is replaced.
 fn dispatch(
     requests: &mpsc::Sender<(Value, String, Value)>,
     peer: &RpcPeer,
@@ -107,15 +110,12 @@ fn dispatch(
     rid: Value,
     method: String,
     params: Value,
-) {
+) -> bool {
     match requests.try_send((rid, method, params)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Full((rid, method, _))) => {
             if refusing.load(Ordering::SeqCst) >= MAX_REFUSALS {
-                warn!("the connector does not read its input; closing it");
-                let peer = peer.clone();
-                tokio::spawn(async move { peer.close().await });
-                return;
+                return true;
             }
             warn!("connector request {method} refused: the relay is busy");
             refusing.fetch_add(1, Ordering::SeqCst);
@@ -131,6 +131,7 @@ fn dispatch(
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {}
     }
+    false
 }
 
 /// Starts the process and runs the handshake.
@@ -194,6 +195,8 @@ async fn launch(
     });
     let reader_peer = peer.clone();
     let refusing = Arc::new(AtomicUsize::new(0));
+    let overloaded = Arc::new(AtomicBool::new(false));
+    let reader_overloaded = overloaded.clone();
     let reader_ctx = ctx.clone();
     let tag = id.to_string();
     tokio::spawn(async move {
@@ -214,7 +217,13 @@ async fn launch(
             }
             match reader_peer.handle_line(&line) {
                 Incoming::Request { id: rid, method, params } => {
-                    dispatch(&requests, &reader_peer, &refusing, rid, method, params)
+                    if dispatch(&requests, &reader_peer, &refusing, rid, method, params) {
+                        // One signal: stop reading this process, close it, let the supervisor
+                        // replace it.
+                        warn!("[{tag}] the connector does not read its input; replacing it");
+                        reader_overloaded.store(true, Ordering::SeqCst);
+                        break;
+                    }
                 }
                 Incoming::Notification { method, params } => notify(&reader_ctx, &method, params).await,
                 Incoming::Response => {}
@@ -253,7 +262,7 @@ async fn launch(
     }
     let _ = open_gate.send(());
     let _ = peer.notify("initialized", Value::Object(Default::default())).await;
-    Ok((Running { peer, child }, result))
+    Ok((Running { peer, child, overloaded }, result))
 }
 
 /// A request from the connector.
@@ -407,6 +416,10 @@ impl Supervisor {
                         return;
                     }
                     let mut guard = self.current.lock().await;
+                    // A connector that could not keep up may not exit on its closed input.
+                    if let Some(r) = guard.as_mut().filter(|r| r.overloaded.load(Ordering::SeqCst)) {
+                        let _ = r.child.start_kill();
+                    }
                     match guard.as_mut() {
                         None => return,
                         Some(r) => match r.child.try_wait() {
@@ -502,28 +515,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_connector_that_cannot_take_its_refusals_is_closed() {
+    async fn a_connector_that_cannot_take_its_refusals_is_reported_once() {
         // The connector never reads its input, so refusals pile up.
         let (ours, _never_read) = tokio::io::duplex(64);
         let peer = RpcPeer::new(ours);
         let (requests, _queue) = mpsc::channel(1);
         let refusing = Arc::new(AtomicUsize::new(0));
-        dispatch(&requests, &peer, &refusing, serde_json::json!(0), "inbound".into(), Value::Null);
+        assert!(!dispatch(&requests, &peer, &refusing, serde_json::json!(0), "inbound".into(), Value::Null));
+        let mut overloaded = false;
         for id in 1..=(MAX_REFUSALS as u64 + 1) {
-            dispatch(&requests, &peer, &refusing, serde_json::json!(id), "inbound".into(), Value::Null);
-        }
-        // No more than the bound wait to be written, and the connection is closed.
-        assert!(refusing.load(Ordering::SeqCst) <= MAX_REFUSALS);
-        let closed = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if peer.notify("status", Value::Null).await.is_err() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            overloaded =
+                dispatch(&requests, &peer, &refusing, serde_json::json!(id), "inbound".into(), Value::Null);
+            if overloaded {
+                break;
             }
+        }
+        // No more than the bound wait to be written, and the overload is reported (once: the
+        // reader stops there).
+        assert!(refusing.load(Ordering::SeqCst) <= MAX_REFUSALS);
+        assert!(overloaded, "a connector that cannot keep up was not reported");
+    }
+
+    /// Not a test: the connector the next test runs as a child process (this test binary with
+    /// `--ignored`). It answers the handshake, then floods requests and never reads its input
+    /// again, not even to see it closed. It acts only when the handshake asks for it.
+    #[test]
+    #[ignore]
+    fn misbehaving_connector() {
+        use std::io::{BufRead, IsTerminal, Write};
+        if std::io::stdin().is_terminal() {
+            return;
+        }
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(&line) else { return };
+        if request["params"]["settings"]["misbehave"] != true {
+            return;
+        }
+        let result = InitializeResult::new(
+            relay_connector::ConnectorInfo::new("misbehaving", "whatsapp", "0"),
+            relay_connector::Capabilities::default(),
+        );
+        let mut out = std::io::stdout().lock();
+        let answer = serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+        let _ = writeln!(out, "{answer}");
+        let _ = out.flush();
+        for id in 1u64.. {
+            let flood = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "inbound", "params": {
+                "id": format!("m{id}"), "chat": "c", "sender": "s", "timestamp": 1, "kind": "text", "text": "x"
+            }});
+            if writeln!(out, "{flood}").and_then(|()| out.flush()).is_err() {
+                // The relay stopped reading: stay alive regardless, as a stuck connector would.
+                std::thread::sleep(Duration::from_secs(600));
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overloaded_connector_that_ignores_its_closed_input_is_replaced() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let command =
+            ["stdio::tests::misbehaving_connector", "--exact", "--ignored", "--test-threads=1", "-q"];
+        let connector = StdioConnector::new(
+            "flood",
+            std::iter::once(exe).chain(command.iter().map(|s| s.to_string())).collect(),
+            std::env::temp_dir(),
+        );
+        let (events, mut rx) = relay_connector::EventSink::channel("flood", 1024);
+        let mut params = InitializeParams::default();
+        params.protocol = relay_connector::PROTOCOL_VERSION.into();
+        params.settings = serde_json::json!({"misbehave": true});
+        let ctx = ConnectorContext { params, events, state: Arc::new(MemoryState::default()) };
+        connector.start(ctx).await.unwrap();
+        // The relay side never finishes an inbound message, so the request queue fills, the
+        // refusals pile up, and the connector has to be replaced.
+        let replaced = tokio::time::timeout(Duration::from_secs(60), async {
+            let mut held = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                match ev.event {
+                    relay_connector::Event::Inbound { reply, .. } => held.push(reply),
+                    relay_connector::Event::Ready(_) => return true,
+                    _ => {}
+                }
+            }
+            false
         })
         .await;
-        assert!(closed.is_ok(), "a connector that cannot keep up was not closed");
+        assert_eq!(replaced, Ok(true), "the overloaded connector was not replaced");
+        tokio::time::timeout(Duration::from_secs(15), connector.shutdown()).await.unwrap().unwrap();
     }
 
     #[tokio::test]

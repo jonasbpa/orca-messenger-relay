@@ -73,7 +73,7 @@ Every field is optional; a missing capability means unsupported. The relay refus
 
 ### `inbound` (request)
 
-An allowed message from the owner. The connector answers nothing to the platform (no read receipt, no ack, no offset advance) until the relay answers `{"accepted":true}`: the relay answers only once the message is stored durably, so a crash on either side loses nothing. Sending the same `id` twice is harmless. A relay with many requests still waiting answers `rateLimited` (with `retryAfterMs`) instead of queueing more: treat it like any refusal (do not acknowledge; send it again later, or tell the owner).
+An allowed message from the owner. The connector answers nothing to the platform (no read receipt, no ack, no offset advance) until the relay answers `{"accepted":true}`: the relay answers only once the message is stored durably, so a crash on either side loses nothing. Sending the same `id` twice is harmless. A relay with many requests still waiting answers `rateLimited` (with `retryAfterMs`) instead of queueing more: treat it like any refusal (do not acknowledge; send it again later, or tell the owner). A connector that stops reading its input while those answers pile up is stopped and started again.
 
 ```jsonc
 {"jsonrpc":"2.0","id":7,"method":"inbound","params":{
