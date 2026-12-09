@@ -185,6 +185,8 @@ The relay and Orca talk in both directions, so both must reach each other.
 
    - HTTPS: a release binary has built-in TLS (`tls_cert` and `tls_key` in `[api]`, PEM files), or keep the relay on loopback behind a reverse proxy such as Caddy or nginx.
    - An SSH local forward from the Orca machine: `ssh -L 7780:127.0.0.1:7780 <relay host>`, and the relay stays on loopback.
+
+   Behind a reverse proxy or a tunnel the relay itself still listens on loopback, so set `public_url` (the URL the bot uses; attachments need it anyway) or `restrict_files = true` in `[api]`: then bots may send only uploads, received files and files in `send_dirs`, as off loopback.
 3. **Files.** Paths of one machine mean nothing on the other. With `public_url` set, every attachment also gets a `url` (`GET /v1/files/<id>`, bearer token); the bot downloads it with `orca-relay fetch <url> --out <folder>`, which sends the token only to that relay's `/v1/files/` route (same scheme, host and port as `RELAY_API_URL`) and follows no redirects. `orca-relay send --file` uploads files automatically when the API URL is not local.
 4. **The bot's side.** Set `RELAY_API_URL` and `RELAY_API_TOKEN` in the bot's environment so `orca-relay send` reaches the remote relay. A separate `admin_token` keeps status and pairing away from the bot's token.
 

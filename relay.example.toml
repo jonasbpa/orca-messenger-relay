@@ -16,7 +16,8 @@ token = "<orca-relay token>"            # or token_file = "/path/to/file"
 # public_url = "https://relay.example.internal:7780"  # attachments get a download url
 # tls_cert = "cert.pem"                 # built-in HTTPS (tls feature)
 # tls_key = "key.pem"
-# send_dirs = ["/srv/outbox"]          # off loopback: folders bots may send files from (besides uploads and the inbox)
+# send_dirs = ["/srv/outbox"]          # remote bots: folders they may send files from (besides uploads and the inbox)
+# restrict_files = true                 # default: true off loopback or with public_url (reverse proxy, tunnel)
 
 [webhook]
 url = "<copy it from the Orca automation card>"

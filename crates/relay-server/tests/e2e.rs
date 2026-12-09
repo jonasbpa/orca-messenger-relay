@@ -378,6 +378,60 @@ async fn tells_the_owner_when_the_webhook_refuses_and_flushes_on_shutdown() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_relay_behind_a_local_proxy_restricts_files_too() {
+    // Loopback, but bots come through a reverse proxy or SSH tunnel: public_url says so.
+    for (name, extra) in [
+        ("proxy", ("RELAY_PUBLIC_URL", "https://relay.example.test")),
+        ("restricted", ("RELAY_RESTRICT_FILES", "true")),
+    ] {
+        let relay = start_relay_with(name, &[extra]).await;
+        let outside = relay.dir.join("outside.txt");
+        std::fs::write(&outside, b"not for remote bots").unwrap();
+        let send = |path: String| {
+            relay.api(
+                "POST",
+                "/v1/send",
+                Some(json!({"channel": "telegram", "chatId": "42", "files": [path]})),
+            )
+        };
+        let (status, err) = send(outside.to_string_lossy().into_owned()).await;
+        assert_eq!(status, 400, "{name}: {err}");
+        assert!(err["error"].as_str().unwrap().starts_with("not allowed:"), "{name}: {err}");
+        // A path that does not resolve is refused as well (fail closed).
+        let (status, _) =
+            send(relay.dir.join("inbox").join("missing.txt").to_string_lossy().into_owned()).await;
+        assert_eq!(status, 400, "{name}");
+        // A received file is fine, and the connector gets its resolved path.
+        let inbox = relay.dir.join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("photo.jpg"), b"jpeg").unwrap();
+        let spelled = inbox.join(".").join("photo.jpg");
+        let (status, body) = send(spelled.to_string_lossy().into_owned()).await;
+        assert_eq!(status, 200, "{name}: {body}");
+        let sent = relay.mock.commands.lock().unwrap().iter().rev().find_map(|c| match c {
+            Command::SendFile(f) => Some(f.path.clone()),
+            _ => None,
+        });
+        let expected = std::fs::canonicalize(inbox.join("photo.jpg")).unwrap();
+        assert_eq!(sent.as_deref(), Some(expected.to_string_lossy().as_ref()), "{name}");
+        relay.stop().await;
+    }
+    // A local relay without public_url keeps accepting any path for local bots.
+    let relay = start_relay("local-paths").await;
+    let outside = relay.dir.join("outside.txt");
+    std::fs::write(&outside, b"local bot file").unwrap();
+    let (status, body) = relay
+        .api(
+            "POST",
+            "/v1/send",
+            Some(json!({"channel": "telegram", "chatId": "42", "files": [outside.to_string_lossy()]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
     // Listening on all interfaces: the relay is for bots on other machines.
     let relay =

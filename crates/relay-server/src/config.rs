@@ -47,6 +47,9 @@ pub struct ApiConfig {
     /// Folders on the relay's machine a bot may send files from when the API is not on
     /// loopback (besides uploads and the inbox). On loopback any path works, as before.
     pub send_dirs: Vec<PathBuf>,
+    /// Whether bots may send only uploads, received files and `send_dirs` (bots on other
+    /// machines). `None`: restricted when the API is off loopback or `public_url` is set.
+    pub restrict_files: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +150,7 @@ struct FileApi {
     tls_cert: Option<String>,
     tls_key: Option<String>,
     send_dirs: Vec<String>,
+    restrict_files: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -358,6 +362,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         errors.add("RELAY_PUBLIC_URL", "must be an http(s) URL");
     }
 
+    let restrict_files = env_flag(env, "RELAY_RESTRICT_FILES", &mut errors).or(fc.api.restrict_files);
     let send_dirs: Vec<PathBuf> = match env.get("RELAY_SEND_DIRS").filter(|v| !v.trim().is_empty()) {
         Some(v) => std::env::split_paths(v).map(|p| absolute(cwd, &p.to_string_lossy())).collect(),
         None => fc.api.send_dirs.iter().map(|p| absolute(cwd, p)).collect(),
@@ -499,6 +504,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
             tls_cert,
             tls_key,
             send_dirs,
+            restrict_files,
         },
         webhook: WebhookConfig {
             url: webhook_url,
@@ -647,6 +653,14 @@ impl Config {
         is_loopback(&self.api.listen)
     }
 
+    /// Whether bots may send only uploads, received files and `api.send_dirs`. Bots on other
+    /// machines are expected when the API listens off loopback or when `public_url` is set (a
+    /// reverse proxy or a tunnel in front of a loopback relay); `api.restrict_files` decides
+    /// explicitly.
+    pub fn restricted_files(&self) -> bool {
+        self.api.restrict_files.unwrap_or(!self.loopback() || self.api.public_url.is_some())
+    }
+
     /// Effective configuration with secrets masked (`orca-relay config check`).
     pub fn masked(&self) -> Value {
         let mask = |s: &Option<String>| s.as_ref().map(|_| "********");
@@ -683,6 +697,7 @@ impl Config {
                 "adminToken": mask(&self.api.admin_token),
                 "allowNonLoopback": self.api.allow_non_loopback,
                 "publicUrl": self.api.public_url,
+                "restrictFiles": self.restricted_files(),
                 "tls": self.api.tls_cert.is_some(),
             },
             "webhook": {

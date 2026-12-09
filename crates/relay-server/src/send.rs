@@ -77,7 +77,7 @@ impl Core {
     }
 
     /// Sends a request; returns the ids of the messages sent, in order.
-    pub async fn send(self: &Arc<Self>, req: SendRequest) -> Result<Vec<String>> {
+    pub async fn send(self: &Arc<Self>, mut req: SendRequest) -> Result<Vec<String>> {
         let handle = self.handle_for(&req.target)?;
         let caps = handle.caps();
         if req.buttons.is_some() {
@@ -119,18 +119,34 @@ impl Core {
             self.require(&handle, Capability::Files)?;
         }
         // A bot on another machine may only send what it uploaded, received, or what the
-        // configuration allows; paths anywhere on the relay's machine are for local bots.
-        if !self.config.loopback() {
+        // configuration allows; paths anywhere on the relay's machine are for local bots. Each
+        // path is resolved (links included) and the connector gets the resolved one it was
+        // checked as; a path that does not resolve is refused.
+        if self.config.restricted_files() {
             let mut allowed = vec![self.uploads_dir.clone(), self.config.inbox_dir.clone()];
             allowed.extend(self.config.api.send_dirs.iter().cloned());
-            let sticker = req.sticker.as_ref().and_then(|s| s.path.as_ref());
-            for path in req.files.iter().chain(sticker) {
-                let p = std::path::Path::new(path);
-                if !allowed.iter().any(|dir| relay_core::mime::inside(dir, p)) {
-                    return Err(SendError::Request(format!(
+            let allowed: Vec<_> = allowed.iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect();
+            let check = |path: &str| -> Result<String> {
+                let refused = || {
+                    SendError::Request(format!(
                         "not allowed: {path} (a remote bot sends uploads, received files or files in api.send_dirs)"
-                    )));
+                    ))
+                };
+                let p = std::path::Path::new(path);
+                if !p.is_absolute() {
+                    return Err(refused());
                 }
+                let real = std::fs::canonicalize(p).map_err(|_| refused())?;
+                if !allowed.iter().any(|dir| real != *dir && real.starts_with(dir)) {
+                    return Err(refused());
+                }
+                Ok(real.to_string_lossy().into_owned())
+            };
+            for f in req.files.iter_mut() {
+                *f = check(f)?;
+            }
+            if let Some(path) = req.sticker.as_mut().and_then(|s| s.path.as_mut()) {
+                *path = check(path)?;
             }
         }
         let files = &caps.files;
