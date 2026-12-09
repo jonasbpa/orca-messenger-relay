@@ -59,6 +59,11 @@ jobs:
           key: cargo-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-lint-${{ runner.os }}-
 
+      # First, before any cargo command could refresh it: the committed Cargo.lock must match the
+      # committed manifests exactly (a release PR whose lockfile sync did not land fails here).
+      - name: Cargo.lock matches the manifests
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - name: Format
         run: cargo fmt --all --check
 

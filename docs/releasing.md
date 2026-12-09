@@ -5,7 +5,7 @@ Releases are cut by [Release Please](https://github.com/googleapis/release-pleas
 - `.github/workflows/binaries.yml`: archives for Windows, Linux and macOS (x64 and ARM64), each with `orca-relay` (Telegram, whatsapp-rust and TLS built in), `whatsmeow-connector`, the README, the license and the example settings, plus the Baileys connector's source; with build provenance attestations on public repositories.
 - `.github/workflows/images.yml`: the optional container image `ghcr.io/<owner>/orca-relay` for linux/amd64 and linux/arm64.
 
-Versions follow [Conventional Commits](https://www.conventionalcommits.org/): `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. `Cargo.lock` records the workspace crates' versions too; Cargo refreshes those entries on the next build after a release, and the next commit that touches the lock carries them.
+Versions follow [Conventional Commits](https://www.conventionalcommits.org/): `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. `Cargo.lock` records the workspace crates' versions too: the release workflow's lockfile job commits the matching `Cargo.lock` to the release PR (`scripts/sync-lockfile.sh`), and CI's first step fails any PR whose `Cargo.lock` does not match its manifests, so a release PR is merged only once that sync landed and CI is green.
 
 ## GitHub App
 
