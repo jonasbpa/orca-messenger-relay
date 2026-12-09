@@ -35,6 +35,10 @@ pub struct Global {
     /// .env file to read RELAY_* variables from (default: ./.env when present).
     #[arg(long, global = true)]
     pub env_file: Option<PathBuf>,
+    /// Read no .env file, not even ./.env (the installed service uses it when the relay was
+    /// set up without one).
+    #[arg(long, global = true, conflicts_with = "env_file")]
+    pub no_env_file: bool,
 }
 
 #[derive(Subcommand)]

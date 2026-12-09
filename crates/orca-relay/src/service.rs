@@ -6,7 +6,7 @@
 //!   boot without a login.
 //! - macOS: a LaunchAgent with `RunAtLoad` and `KeepAlive`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Subcommand;
@@ -54,15 +54,37 @@ impl Launch {
             args.push("--config".into());
             args.push(c.display().to_string());
         }
-        if let Some(e) = &self.env_file {
-            args.push("--env-file".into());
-            args.push(e.display().to_string());
+        // The foreground's choice, explicitly: the service starts in another folder, whose own
+        // `.env` must not take the place of none.
+        match &self.env_file {
+            Some(e) => {
+                args.push("--env-file".into());
+                args.push(e.display().to_string());
+            }
+            None => args.push("--no-env-file".into()),
         }
         args.push("run".into());
         args.push("--log-file".into());
         args.push(self.log.display().to_string());
         args
     }
+}
+
+/// `path` made absolute against `cwd` with `.` and `..` removed lexically (links are not
+/// resolved, unlike canonicalize).
+fn spelled(path: &Path, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in cwd.join(path).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn xml_escape(s: &str) -> String {
@@ -203,15 +225,14 @@ fn run(cmd: &mut Command, dry_run: bool) -> anyhow::Result<bool> {
 
 fn launch(global: &Global) -> anyhow::Result<Launch> {
     let loaded = setup::load(global).map_err(|e| anyhow::anyhow!(e))?;
-    let config = loaded.file.map(|f| std::fs::canonicalize(&f).unwrap_or(f));
+    let cwd = std::env::current_dir()?;
+    // Absolute but as spelled, links not followed: a config reached through a link keeps the
+    // link's folder as the base of its relative paths, as in the foreground.
+    let config = loaded.file.map(|f| spelled(&f, &cwd));
     // The folder relative paths (connector commands included) resolve against, the same in the
     // foreground and as a service.
     let workdir = loaded.config.base_dir.clone();
-    let env_file = global
-        .env_file
-        .clone()
-        .or_else(|| Some(PathBuf::from(".env")).filter(|p| p.is_file()))
-        .map(|f| std::fs::canonicalize(&f).unwrap_or(f));
+    let env_file = setup::env_file_choice(global, &cwd).map(|f| spelled(&f, &cwd));
     Ok(Launch {
         exe: std::env::current_exe()?,
         config,
@@ -365,6 +386,31 @@ mod tests {
         assert!(plist.contains("<string>/opt/orca relay/orca-relay</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains(AGENT_LABEL));
+    }
+
+    #[test]
+    fn a_service_without_an_env_file_says_so() {
+        let mut l = launch();
+        l.env_file = None;
+        let args = l.args();
+        assert!(args.contains(&"--no-env-file".to_string()), "{args:?}");
+        assert!(!args.contains(&"--env-file".to_string()));
+    }
+
+    #[test]
+    fn the_service_keeps_the_config_path_as_spelled() {
+        let cwd = std::env::temp_dir().join(format!("orca-relay-spelled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd);
+        std::fs::create_dir_all(cwd.join("real")).unwrap();
+        std::fs::write(cwd.join("real").join("relay.toml"), "").unwrap();
+        assert_eq!(spelled(Path::new("./sub/../relay.toml"), &cwd), cwd.join("relay.toml"));
+        #[cfg(unix)]
+        {
+            // A config reached through a link keeps the link's folder as its base.
+            std::os::unix::fs::symlink(cwd.join("real").join("relay.toml"), cwd.join("relay.toml")).unwrap();
+            assert_eq!(spelled(Path::new("relay.toml"), &cwd), cwd.join("relay.toml"));
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]

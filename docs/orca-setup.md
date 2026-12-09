@@ -164,7 +164,7 @@ orca-relay service uninstall
 | Linux | `~/.config/systemd/user/orca-relay.service` (`Restart=on-failure`); run `loginctl enable-linger $USER` to start it at boot without logging in |
 | macOS | `~/Library/LaunchAgents/io.github.jonasbpa.orca-relay.plist` with `RunAtLoad` and `KeepAlive` |
 
-It runs per user on purpose: received files must be readable by your Orca, and no admin rights are needed. `--dry-run` prints what would be written. The log goes to `logs/relay.log` in the state folder.
+It runs per user on purpose: received files must be readable by your Orca, and no admin rights are needed. `--dry-run` prints what would be written. Run `service install` from the folder (and with the `--config` / `--env-file` options) you run the relay with: the service gets the same config path as you spelled it, the same `.env` (or `--no-env-file` when there was none) and starts in the config's folder. The log goes to `logs/relay.log` in the state folder.
 
 Prefer to watch it in Orca? Run `orca-relay run` in an Orca terminal instead. On Windows, `scripts\start-relay.ps1` opens a "Messenger relay" terminal running `scripts\relay-loop.ps1` (a restart loop) and can itself be registered at logon (see the script's header).
 

@@ -23,11 +23,23 @@ pub fn user_data_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "orca-relay").map(|d| d.data_dir().to_path_buf())
 }
 
+/// The `.env` file to read: the one given, none with `--no-env-file`, else `<cwd>/.env` when
+/// it exists. The installed service passes this same choice explicitly.
+pub fn env_file_choice(global: &Global, cwd: &Path) -> Option<PathBuf> {
+    if global.no_env_file {
+        return None;
+    }
+    match &global.env_file {
+        Some(f) => Some(cwd.join(f)),
+        None => Some(cwd.join(".env")).filter(|p| p.is_file()),
+    }
+}
+
 /// The environment plus the `.env` file (variables already set win).
 pub fn environment(global: &Global) -> Env {
     let mut env = process_env();
-    let file = global.env_file.clone().or_else(|| Some(PathBuf::from(".env")).filter(|p| p.is_file()));
-    if let Some(text) = file.and_then(|f| std::fs::read_to_string(f).ok()) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if let Some(text) = env_file_choice(global, &cwd).and_then(|f| std::fs::read_to_string(f).ok()) {
         merge_dotenv(&text, &mut env);
     }
     env
@@ -116,5 +128,25 @@ model = \"models/m.bin\"
         assert!(Path::new(c.transcription.model.as_deref().unwrap()).is_absolute());
         assert_eq!(c.transcription.ffmpeg, "ffmpeg");
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+}
+
+#[cfg(test)]
+mod env_file_tests {
+    use super::*;
+
+    #[test]
+    fn no_env_file_means_none_even_when_the_folder_has_one() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-envfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "RELAY_PORT=7790\n").unwrap();
+        let implicit = Global::default();
+        assert_eq!(env_file_choice(&implicit, &dir), Some(dir.join(".env")));
+        let none = Global { no_env_file: true, ..Global::default() };
+        assert_eq!(env_file_choice(&none, &dir), None);
+        let explicit = Global { env_file: Some(PathBuf::from("other.env")), ..Global::default() };
+        assert_eq!(env_file_choice(&explicit, &dir), Some(dir.join("other.env")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

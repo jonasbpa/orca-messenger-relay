@@ -195,7 +195,7 @@ The relay stores every inbound message as forwarded and every message it sends (
 
 ## The command line
 
-`orca-relay` is the relay and its client. Every command takes `--config <relay.toml>` and `--env-file <file>`; client commands take `--api-url` and `--token` (default: `RELAY_API_URL` / `RELAY_API_TOKEN`, or the local relay's own settings).
+`orca-relay` is the relay and its client. Every command takes `--config <relay.toml>` and `--env-file <file>` (or `--no-env-file` to read none, not even `./.env`); client commands take `--api-url` and `--token` (default: `RELAY_API_URL` / `RELAY_API_TOKEN`, or the local relay's own settings).
 
 ```sh
 orca-relay run                                   # the relay (the default command)
