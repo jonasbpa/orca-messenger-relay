@@ -58,19 +58,17 @@ impl SigningKey {
     }
 }
 
-/// A fresh `webhook-id` (`msg_` and 24 random bytes, URL-safe base64), kept across the retries
-/// of one call so the receiver can tell a retry from a new call.
-pub fn new_id() -> String {
-    let mut bytes = [0u8; 24];
-    if getrandom::fill(&mut bytes).is_err() {
-        // No OS randomness: fall back to the clock, still unique enough for an id.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        bytes[..16].copy_from_slice(&nanos.to_le_bytes());
+/// The `webhook-id` of a call: `msg_` and a hash of the identities of the messages it carries,
+/// so a batch sent again after a restart (the relay stopped before it could note the delivery)
+/// keeps its id and the receiver can tell it was delivered before. Its retries keep it too.
+pub fn batch_id<S: AsRef<str>>(members: &[S]) -> String {
+    use sha2::Digest;
+    let mut hash = Sha256::new();
+    for m in members {
+        hash.update(m.as_ref().as_bytes());
+        hash.update([0u8]);
     }
-    format!("msg_{}", general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    format!("msg_{}", general_purpose::URL_SAFE_NO_PAD.encode(&hash.finalize()[..24]))
 }
 
 #[cfg(test)]
@@ -112,9 +110,13 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_prefixed_and_unique() {
-        let (a, b) = (new_id(), new_id());
+    fn batch_ids_follow_their_members() {
+        let a = batch_id(&["telegram|42|1", "telegram|42|2"]);
+        assert_eq!(a, batch_id(&["telegram|42|1", "telegram|42|2"]));
         assert!(a.starts_with("msg_") && a.len() == 36, "{a}");
-        assert_ne!(a, b);
+        assert_ne!(a, batch_id(&["telegram|42|1"]));
+        assert_ne!(a, batch_id(&["telegram|42|2", "telegram|42|1"]));
+        // Members cannot run into each other.
+        assert_ne!(batch_id(&["ab", "c"]), batch_id(&["a", "bc"]));
     }
 }

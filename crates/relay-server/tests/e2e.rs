@@ -156,10 +156,17 @@ async fn start_relay(name: &str) -> Relay {
 }
 
 async fn start_relay_with(name: &str, extra: &[(&str, &str)]) -> Relay {
+    start_relay_in(name, extra, true).await
+}
+
+/// `fresh: false` keeps the state folder of an earlier relay of the same name (a restart).
+async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Relay {
     let (url, hook) = start_hook().await;
     let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    if fresh {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     let env: Env = [
         ("RELAY_PORT", port.to_string()),
         ("RELAY_STATE_DIR", dir.to_string_lossy().into_owned()),
@@ -231,6 +238,13 @@ impl Relay {
         let _ = self.stop.take().unwrap().send(());
         self.done.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+
+    /// Stops and keeps the state folder for a restart.
+    async fn halt(mut self) -> std::path::PathBuf {
+        let _ = self.stop.take().unwrap().send(());
+        self.done.await.unwrap().unwrap();
+        self.dir.clone()
     }
 }
 
@@ -638,6 +652,31 @@ async fn signs_every_attempt_with_one_id_per_call() {
         header(&calls[1].0, "webhook-id"),
         "a new call gets a new id"
     );
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_replayed_after_a_crash_keeps_its_webhook_id() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", SECRET)];
+    let relay = start_relay_in("replay-id", &signed, true).await;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    let first = relay.wait_hook(1).await;
+    let id = first[0].0["webhook-id"].to_str().unwrap().to_string();
+    let dir = relay.halt().await;
+    // The relay died after the POST was accepted and before its buffer row was removed.
+    relay_store::Store::open(&dir.join("relay.db"))
+        .unwrap()
+        .buffer_add("telegram", &inbound("1", "hello"))
+        .unwrap();
+    let relay = start_relay_in("replay-id", &signed, false).await;
+    let again = relay.wait_hook(1).await;
+    assert_eq!(again.len(), 1, "the row was not replayed");
+    assert_eq!(again[0].0["webhook-id"].to_str().unwrap(), id, "the replay got a new webhook-id");
+    // A different message is a different call.
+    relay.mock.sink().inbound(inbound("2", "other")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_ne!(calls[1].0["webhook-id"].to_str().unwrap(), id);
     relay.stop().await;
 }
 

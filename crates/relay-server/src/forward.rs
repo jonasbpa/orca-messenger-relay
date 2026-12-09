@@ -272,7 +272,15 @@ impl Core {
         match &url {
             None => warn!("RELAY_WEBHOOK_URL is not set: dropped {count}."),
             Some(url) => {
-                delivered = self.post(url, &payload).await;
+                // Messages by their identity; an answer (never replayed) by its content.
+                let members: Vec<String> = items
+                    .iter()
+                    .map(|i| match &i.message {
+                        Some(m) => dedupe_key(&i.channel, m),
+                        None => format!("answer|{}", serde_json::to_string(&i.payload).unwrap_or_default()),
+                    })
+                    .collect();
+                delivered = self.post(url, &payload, &signing::batch_id(&members)).await;
                 if let Ok(mut last) = self.last_webhook.lock() {
                     *last = Some((now_ms(), delivered));
                 }
@@ -341,7 +349,7 @@ impl Core {
     }
 
     /// POSTs with retries and backoff (one short try while stopping); `true` once accepted.
-    async fn post(&self, url: &str, payload: &WebhookPayload) -> bool {
+    async fn post(&self, url: &str, payload: &WebhookPayload, id: &str) -> bool {
         let body = match serde_json::to_vec(payload) {
             Ok(b) => b,
             Err(e) => {
@@ -350,9 +358,7 @@ impl Core {
             }
         };
         let attempts = if self.stopping() { 1 } else { RETRY_DELAYS_MS.len() + 1 };
-        // One id for every retry of this call.
         let signing = self.config.webhook.signing_key.as_ref();
-        let id = signing.as_ref().map(|_| signing::new_id());
         for attempt in 0..attempts {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
@@ -368,7 +374,7 @@ impl Core {
             if let Some(token) = &self.config.webhook.token {
                 req = req.bearer_auth(token);
             }
-            if let (Some(key), Some(id)) = (&signing, &id) {
+            if let Some(key) = signing {
                 // Each attempt is signed with its own time, so a late retry stays inside the
                 // receiver's tolerance window.
                 let ts = now_ms() / 1000;
