@@ -1,6 +1,6 @@
 {
   "name": "orca-relay-connector-baileys",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Example external WhatsApp connector for orca-relay, built on Baileys",
   "license": "MIT",
