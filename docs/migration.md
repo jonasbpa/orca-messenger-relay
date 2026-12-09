@@ -14,7 +14,7 @@ The Rust relay keeps the Orca-facing contract: the same webhook body (schema 1),
 | `scripts/start-relay.ps1` with the Node relay | Starts `orca-relay`; `orca-relay service install` is the simpler autostart |
 | The relay had no health endpoint | `GET /healthz` and `GET /v1/status` |
 
-The database is migrated in place on first start (schema version 2), so the previous relay's `data/relay.db` opens directly when the new relay uses the same state folder. Before migrating, the relay keeps a copy of the old database next to it (`relay.db.v1.bak`), and the tables the previous relay reads for buttons and polls are kept.
+The database is migrated in place on first start (to the current schema version), so the previous relay's `data/relay.db` opens directly when the new relay uses the same state folder. Before migrating, the relay keeps a copy of the old database next to it (`relay.db.v1.bak`), and the tables the previous relay reads for buttons and polls are kept.
 
 ## The same machine, same folder
 

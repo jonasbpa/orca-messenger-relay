@@ -122,6 +122,36 @@ INSERT OR IGNORE INTO kv(key, value)
 INSERT OR IGNORE INTO kv(key, value)
   SELECT 'connector:telegram:poll:' || poll_id, chat_id || ':' || message_id FROM telegram_polls;
 ",
+    // 3: an earlier build dropped the previous relay's question and poll tables in migration 2.
+    // Bring them back (where missing) with the Telegram questions and polls of the new tables, so
+    // the writes that keep them in step work and a rollback finds them.
+    "
+CREATE TABLE IF NOT EXISTS telegram_questions (
+  chat_id TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  spec TEXT NOT NULL,
+  answers TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS telegram_polls (
+  poll_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  question TEXT NOT NULL,
+  options TEXT NOT NULL,
+  multi INTEGER NOT NULL,
+  answered INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO telegram_questions
+  SELECT chat_id, CAST(message_id AS INTEGER), text, spec, answers, created_at FROM questions
+  WHERE channel = 'telegram' AND message_id <> '' AND message_id NOT GLOB '*[^0-9]*';
+INSERT OR IGNORE INTO telegram_polls
+  SELECT poll_id, chat_id, CAST(message_id AS INTEGER), question, options, multi, answered, created_at FROM polls
+  WHERE channel = 'telegram' AND message_id <> '' AND message_id NOT GLOB '*[^0-9]*';
+",
 ];
 
 /// Latest schema version.
@@ -428,7 +458,9 @@ impl Store {
     // -- questions ------------------------------------------------------------------------------
 
     pub fn save_question(&self, q: &StoredQuestion) -> Result<()> {
-        let db = self.db();
+        let mut conn = self.db();
+        // Both tables change together or not at all.
+        let db = conn.transaction()?;
         let spec = serde_json::to_string(&q.spec).unwrap_or_default();
         let answers = serde_json::to_string(&q.answers).unwrap_or_default();
         db.execute(
@@ -443,6 +475,7 @@ impl Store {
                 params![q.chat_id, id, q.text, spec, answers, now_ms()],
             )?;
         }
+        db.commit()?;
         Ok(())
     }
 
@@ -479,7 +512,9 @@ impl Store {
         message_id: &str,
         answers: &Answers,
     ) -> Result<()> {
-        let db = self.db();
+        let mut conn = self.db();
+        // Both tables change together or not at all.
+        let db = conn.transaction()?;
         let answers = serde_json::to_string(answers).unwrap_or_default();
         db.execute(
             "UPDATE questions SET answers = ?4 WHERE channel = ?1 AND chat_id = ?2 AND message_id = ?3",
@@ -491,11 +526,14 @@ impl Store {
                 params![chat_id, id, answers],
             )?;
         }
+        db.commit()?;
         Ok(())
     }
 
     pub fn save_poll(&self, p: &StoredPoll) -> Result<()> {
-        let db = self.db();
+        let mut conn = self.db();
+        // Both tables change together or not at all.
+        let db = conn.transaction()?;
         let options = serde_json::to_string(&p.options).unwrap_or_default();
         db.execute(
             "INSERT OR REPLACE INTO polls(channel, poll_id, chat_id, message_id, question, options, multi, answered, created_at)
@@ -509,6 +547,7 @@ impl Store {
                 params![p.poll_id, p.chat_id, id, p.question, options, p.multi, now_ms()],
             )?;
         }
+        db.commit()?;
         Ok(())
     }
 
@@ -544,7 +583,9 @@ impl Store {
 
     /// Marks a poll answered; `false` when it already was (a second vote is ignored).
     pub fn mark_poll_answered(&self, channel: &str, poll_id: &str) -> Result<bool> {
-        let db = self.db();
+        let mut conn = self.db();
+        // Both tables change together or not at all.
+        let db = conn.transaction()?;
         let n = db.execute(
             "UPDATE polls SET answered = 1 WHERE channel = ?1 AND poll_id = ?2 AND answered = 0",
             [channel, poll_id],
@@ -552,6 +593,7 @@ impl Store {
         if channel == "telegram" {
             db.execute("UPDATE telegram_polls SET answered = 1 WHERE poll_id = ?1", [poll_id])?;
         }
+        db.commit()?;
         Ok(n > 0)
     }
 
@@ -928,6 +970,66 @@ mod tests {
         assert_eq!(found.attachments, vec!["/i/a.ogg"]);
         s.update_text("telegram", "42", "2", "edited").unwrap();
         assert_eq!(s.find("telegram", "42", "2").unwrap().unwrap().text, "edited");
+    }
+
+    #[test]
+    fn a_schema_2_database_without_the_legacy_tables_gets_them_back() {
+        // What an earlier build of this relay left: schema 2 with the legacy tables dropped.
+        let dir = std::env::temp_dir().join(format!("relay-store-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("relay.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(BASELINE).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.execute_batch(
+                "DROP TABLE telegram_questions; DROP TABLE telegram_polls; PRAGMA user_version = 2;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO questions VALUES ('telegram', '42', '118', 'Deploy?', ?1, '[null]', 1)",
+                [r#"{"questions":[{"text":"Deploy?","options":[{"label":"Yes","recommended":true}]}]}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO polls VALUES ('telegram', 'p1', '42', '120', 'Where?', '[\"a\",\"b\"]', 0, 0, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        // The vote is recorded in both places (it used to be marked answered, then fail).
+        assert!(s.mark_poll_answered("telegram", "p1").unwrap());
+        s.set_answers("telegram", "42", "118", &vec![Some(0)]).unwrap();
+        let (answered, answers): (bool, String) = s
+            .db()
+            .query_row(
+                "SELECT (SELECT answered FROM telegram_polls WHERE poll_id = 'p1'),
+                        (SELECT answers FROM telegram_questions WHERE message_id = 118)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(answered);
+        assert_eq!(answers, "[0]");
+
+        // Both writes of one change happen together: when the second fails, the first is undone.
+        s.db().execute_batch("DROP TABLE telegram_polls").unwrap();
+        s.save_poll(&StoredPoll {
+            channel: "telegram".into(),
+            poll_id: "p2".into(),
+            chat_id: "42".into(),
+            message_id: "121".into(),
+            question: "When?".into(),
+            options: vec!["now".into(), "later".into()],
+            multi: false,
+            answered: false,
+        })
+        .unwrap_err();
+        assert!(s.find_poll("telegram", "p2").unwrap().is_none(), "half of a failed write stayed");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
