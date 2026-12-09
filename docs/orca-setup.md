@@ -11,17 +11,35 @@ Commands below were checked against the Orca CLI 1.4. `<Bot>` is your bot's name
 
 ## 1. Install orca-relay
 
-**From a release** (recommended): download the archive for your system from the [releases page](https://github.com/jonasbpa/orca-messenger-relay/releases) and unpack it somewhere permanent. It holds `orca-relay`, the `whatsmeow-connector` for WhatsApp, the example settings and this project's README.
+**From a release** (recommended): download the archive for your system from the [latest release](https://github.com/jonasbpa/orca-messenger-relay/releases/latest) and put its two programs somewhere permanent. The archive holds one folder with `orca-relay`, the `whatsmeow-connector` for WhatsApp, the example settings (`relay.example.toml`, `.env.example`), the README, the changelog and the license.
 
 | System | Archive | Put it in |
 | --- | --- | --- |
-| Windows x64 / ARM64 | `orca-relay-<version>-x86_64-pc-windows-msvc.zip` / `aarch64-pc-windows-msvc.zip` | for example `%LOCALAPPDATA%\Programs\orca-relay` |
-| Linux x64 / ARM64 | `orca-relay-<version>-x86_64-unknown-linux-gnu.tar.gz` / `aarch64-unknown-linux-gnu.tar.gz` | for example `~/.local/bin` |
-| macOS Intel / Apple silicon | `orca-relay-<version>-x86_64-apple-darwin.tar.gz` / `aarch64-apple-darwin.tar.gz` | for example `~/.local/bin` |
+| Windows x64 / ARM64 | `orca-relay-<version>-x86_64-pc-windows-msvc.zip` / `orca-relay-<version>-aarch64-pc-windows-msvc.zip` | for example `%LOCALAPPDATA%\Programs\orca-relay` |
+| Linux x64 / ARM64 | `orca-relay-<version>-x86_64-unknown-linux-gnu.tar.gz` / `orca-relay-<version>-aarch64-unknown-linux-gnu.tar.gz` | for example `~/.local/bin` |
+| macOS Intel / Apple silicon | `orca-relay-<version>-x86_64-apple-darwin.tar.gz` / `orca-relay-<version>-aarch64-apple-darwin.tar.gz` | for example `~/.local/bin` |
 
 Add that folder to `PATH` so the bot can run `orca-relay` from anywhere. On macOS, a binary downloaded with a browser is quarantined: run `xattr -d com.apple.quarantine orca-relay whatsmeow-connector` once.
 
-**From source**: with Rust (the toolchain in `rust-toolchain.toml` installs itself through rustup) run `cargo install --git https://github.com/jonasbpa/orca-messenger-relay orca-relay`, and for WhatsApp build the connector with Go: `cd connectors/whatsmeow && go build -o whatsmeow-connector .` (copy it next to `orca-relay` or onto `PATH`).
+The [README](../README.md#quick-start) has the download commands for each system. The Linux archives need glibc 2.39 or newer (Ubuntu 24.04, Debian 13); on an older system build from source or use the [container image](#container-image).
+
+Each of these archives has a build provenance attestation. To check that this repository's workflow built the file you downloaded, with the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify "<downloaded archive>" -R jonasbpa/orca-messenger-relay
+```
+
+**From source**: with Rust (the toolchain in `rust-toolchain.toml` installs itself through rustup) run the command below. It builds the release's relay with Telegram; add `--features whatsapp-rust,tls` for what the release archives also have built in.
+
+<!-- x-release-please-start-version -->
+
+```sh
+cargo install --locked --git https://github.com/jonasbpa/orca-messenger-relay --tag v0.2.0 orca-relay
+```
+
+<!-- x-release-please-end -->
+
+For WhatsApp, clone the repository and build the connector with Go: `cd connectors/whatsmeow && go build -o whatsmeow-connector .` (copy it next to `orca-relay` or onto `PATH`).
 
 Then write a configuration:
 
@@ -192,6 +210,32 @@ The relay and Orca talk in both directions, so both must reach each other.
    Behind a reverse proxy or a tunnel the relay itself still listens on loopback, so set `public_url` (the URL the bot uses; attachments need it anyway) or `restrict_files = true` in `[api]`: then bots may send only uploads, received files and files in `send_dirs`, as off loopback. `/healthz` needs no token and answers loopback clients; the relay refuses it when the request carries `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`, so make the proxy send one of them (Caddy and nginx do with their usual proxy settings) or do not route `/healthz` through it. An SSH forward adds no header: its users reach `/healthz` like a local client (it only reports that the relay is up).
 3. **Files.** Paths of one machine mean nothing on the other. With `public_url` set, every attachment also gets a `url` (`GET /v1/files/<id>`, bearer token); the bot downloads it with `orca-relay fetch <url> --out <folder>`, which sends the token only to that relay's `/v1/files/` route (same scheme, host and port as `RELAY_API_URL`) and follows no redirects. `orca-relay send --file` uploads files automatically when the API URL is not local.
 4. **The bot's side.** Set `RELAY_API_URL` and `RELAY_API_TOKEN` in the bot's environment so `orca-relay send` reaches the remote relay. A separate `admin_token` keeps status and pairing away from the bot's token.
+
+### Container image
+
+`ghcr.io/jonasbpa/orca-relay` (linux/amd64 and linux/arm64) has the relay and the whatsmeow connector, without ffmpeg and whisper.cpp. A container has its own network and files, so treat it as another machine even when Orca runs on the same one. Make a token with `docker run --rm ghcr.io/jonasbpa/orca-relay token`, then put the settings in a private `relay.env` file:
+
+```dotenv
+RELAY_API_TOKEN=<the token>
+RELAY_WEBHOOK_URL=<the copied URL, reachable from inside the container>
+RELAY_TELEGRAM_BOT_TOKEN=<token from BotFather>
+RELAY_TELEGRAM_ALLOWED_USERS=<your id>
+RELAY_PUBLIC_URL=http://127.0.0.1:7780
+```
+
+and start it:
+
+```sh
+docker run -d --name orca-relay --restart unless-stopped \
+  -p 127.0.0.1:7780:7780 -v orca-relay:/data --env-file relay.env \
+  ghcr.io/jonasbpa/orca-relay
+docker exec orca-relay orca-relay status
+```
+
+- In the bot's environment set `RELAY_API_URL=http://127.0.0.1:7780` and the same `RELAY_API_TOKEN`. Received files are inside the container: the bot gets them with `orca-relay fetch <url>`.
+- Send files with `orca-relay send --file <path> --upload`. The address is local, so without `--upload` the client passes a path the container cannot see.
+- `/healthz` answers only inside the container, where the image's health check uses it.
+- State is in the `orca-relay` volume. For voice notes, build an image on top of this one that adds ffmpeg, whisper.cpp and a model (see the [Dockerfile](../Dockerfile)).
 
 ## 7. Troubleshooting
 
