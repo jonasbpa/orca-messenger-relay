@@ -14,10 +14,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-/// Schema of a new database (user_version 0 → 1). Identical to the TypeScript relay's, so its
-/// databases open without conversion. Never edit it: add a migration.
 const BASELINE_VERSION: i64 = 1;
-const BASELINE: &str = "
+/// Schema of a new database (user_version 0 → 1). Identical to the TypeScript relay's, so its
+/// databases open without conversion. Never edit it: add a migration. Public only for tests that
+/// build historical databases.
+#[doc(hidden)]
+pub const BASELINE: &str = "
 CREATE TABLE kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -151,6 +153,27 @@ INSERT OR IGNORE INTO telegram_questions
 INSERT OR IGNORE INTO telegram_polls
   SELECT poll_id, chat_id, CAST(message_id AS INTEGER), question, options, multi, answered, created_at FROM polls
   WHERE channel = 'telegram' AND message_id <> '' AND message_id NOT GLOB '*[^0-9]*';
+",
+    // 4: bring the two sides in step after upgrades by earlier builds. The new tables are
+    // authoritative for question answers (only they were written since the upgrade); a poll is
+    // closed when either side closed it. Open Telegram polls get the lookup the connector closes
+    // them by (an earlier build's migration 2 wrote none).
+    "
+UPDATE telegram_questions SET answers = (
+  SELECT q.answers FROM questions q
+  WHERE q.channel = 'telegram' AND q.chat_id = telegram_questions.chat_id
+    AND q.message_id = CAST(telegram_questions.message_id AS TEXT))
+WHERE EXISTS (
+  SELECT 1 FROM questions q
+  WHERE q.channel = 'telegram' AND q.chat_id = telegram_questions.chat_id
+    AND q.message_id = CAST(telegram_questions.message_id AS TEXT));
+UPDATE telegram_polls SET answered = 1 WHERE answered = 0 AND EXISTS (
+  SELECT 1 FROM polls p WHERE p.channel = 'telegram' AND p.poll_id = telegram_polls.poll_id AND p.answered = 1);
+UPDATE polls SET answered = 1 WHERE channel = 'telegram' AND answered = 0 AND EXISTS (
+  SELECT 1 FROM telegram_polls t WHERE t.poll_id = polls.poll_id AND t.answered = 1);
+INSERT OR IGNORE INTO kv(key, value)
+  SELECT 'connector:telegram:poll:' || poll_id, chat_id || ':' || message_id FROM polls
+  WHERE channel = 'telegram' AND answered = 0;
 ",
 ];
 
@@ -989,6 +1012,43 @@ mod tests {
         assert_eq!(found.attachments, vec!["/i/a.ogg"]);
         s.update_text("telegram", "42", "2", "edited").unwrap();
         assert_eq!(s.find("telegram", "42", "2").unwrap().unwrap().text, "edited");
+    }
+
+    #[test]
+    fn stale_legacy_rows_take_the_new_tables_state_on_upgrade() {
+        // Schema 2 as an earlier build left it: legacy tables kept, but answers given since were
+        // written to the new tables only.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(BASELINE).unwrap();
+        conn.execute(
+            "INSERT INTO telegram_questions VALUES ('42', 118, 'Deploy?', ?1, '[null]', 1)",
+            [r#"{"questions":[{"text":"Deploy?","options":[{"label":"Yes","recommended":true}]}]}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO telegram_polls VALUES ('p1', '42', 120, 'Where?', '[\"a\",\"b\"]', 0, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(
+            "UPDATE questions SET answers = '[0]';
+             UPDATE polls SET answered = 1;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        let (answers, answered): (String, bool) = s
+            .db()
+            .query_row(
+                "SELECT (SELECT answers FROM telegram_questions WHERE message_id = 118),
+                        (SELECT answered FROM telegram_polls WHERE poll_id = 'p1')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(answers, "[0]", "the legacy question kept its stale answers");
+        assert!(answered, "the legacy poll stayed open after the new relay closed it");
     }
 
     #[test]

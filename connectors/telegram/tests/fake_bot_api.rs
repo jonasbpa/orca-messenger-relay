@@ -192,3 +192,87 @@ async fn talks_to_a_bot_api_server() {
     connector.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Migration 2 as an earlier build of this relay shipped it (it dropped the previous relay's
+/// question and poll tables and wrote no poll lookup for the connector).
+const HISTORICAL_MIGRATION_2: &str = "
+ALTER TABLE relay_buffer ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE questions (
+  channel TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL, text TEXT NOT NULL,
+  spec TEXT NOT NULL, answers TEXT NOT NULL, created_at INTEGER NOT NULL,
+  PRIMARY KEY (channel, chat_id, message_id)
+);
+INSERT INTO questions
+  SELECT 'telegram', chat_id, CAST(message_id AS TEXT), text, spec, answers, created_at FROM telegram_questions;
+DROP TABLE telegram_questions;
+CREATE TABLE polls (
+  channel TEXT NOT NULL, poll_id TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+  question TEXT NOT NULL, options TEXT NOT NULL, multi INTEGER NOT NULL,
+  answered INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  PRIMARY KEY (channel, poll_id)
+);
+INSERT INTO polls
+  SELECT 'telegram', poll_id, chat_id, CAST(message_id AS TEXT), question, options, multi, answered, created_at
+  FROM telegram_polls;
+DROP TABLE telegram_polls;
+INSERT OR IGNORE INTO kv(key, value)
+  SELECT 'connector:telegram:offset', value FROM kv WHERE key = 'telegram_offset';
+PRAGMA user_version = 2;
+";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poll_carried_over_by_an_earlier_build_is_still_closed_on_telegram() {
+    let dir = std::env::temp_dir().join(format!("tg-historical-poll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("relay.db");
+    {
+        // The previous relay's database with an open poll, upgraded by that earlier build.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(relay_store::BASELINE).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO telegram_polls VALUES ('p1', '42', 120, 'Where?', '[\"a\",\"b\"]', 0, 0, 1);",
+        )
+        .unwrap();
+        conn.execute_batch(HISTORICAL_MIGRATION_2).unwrap();
+    }
+    let store = relay_store::Store::open(&db).unwrap();
+
+    let (url, fake) = start_fake().await;
+    fake.updates.lock().unwrap().push(json!({"update_id": 20, "poll_answer": {
+        "poll_id": "p1", "user": {"id": 42, "first_name": "Ana"}, "option_ids": [0]
+    }}));
+    let (sink, mut rx) = EventSink::channel("telegram", 64);
+    let mut params = InitializeParams::default();
+    params.protocol = "1.0".into();
+    params.instance = "telegram".into();
+    params.state_dir = dir.to_string_lossy().into_owned();
+    params.inbox_dir = dir.join("inbox").to_string_lossy().into_owned();
+    params.settings = json!({"token": "TEST:token", "apiUrl": url, "allowed": ["42"]});
+    let connector = TelegramConnector::new();
+    connector
+        .start(ConnectorContext { params, events: sink, state: store.connector_state("telegram") })
+        .await
+        .unwrap();
+    // The "relay": the vote is the poll's first answer, so the poll closes.
+    let votes = Arc::new(Mutex::new(0));
+    let seen = votes.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let Event::Answer { answer, reply } = ev.event {
+                assert_eq!(answer.poll_id.as_deref(), Some("p1"));
+                *seen.lock().unwrap() += 1;
+                let mut r = relay_connector::AnswerResult::default();
+                r.close_poll = true;
+                let _ = reply.send(Ok(r));
+            }
+        }
+    });
+    eventually(|| *votes.lock().unwrap() == 1).await;
+    eventually(|| calls(&fake, "stopPoll").iter().any(|p| p["chat_id"] == "42" && p["message_id"] == 120))
+        .await;
+    connector.shutdown().await.unwrap();
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
