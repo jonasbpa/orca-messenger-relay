@@ -20,9 +20,12 @@ concurrency:
 permissions:
   contents: read
 
+# Self-hosted (temporary): with the repository variable CI_SELF_HOSTED=true on a private repository
+# the jobs run on the owner's self-hosted runners (see ci.yml); delete the variable and remove the
+# runners before this repository is made public.
 jobs:
   release-please:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     # Only used by the GITHUB_TOKEN fallback; the app token carries its own permissions.
     permissions:
@@ -71,7 +74,8 @@ jobs:
   lockfile:
     needs: release-please
     if: needs.release-please.outputs.pr != ''
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    container: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && 'rust:1.100-bookworm' || '' }}
     timeout-minutes: 15
     permissions:
       contents: write
@@ -101,6 +105,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: sync Cargo.lock with the release version" -- Cargo.lock
           git push
+
+      # The container runs as root; give the files back to the runner's user.
+      - name: Restore file ownership (self-hosted container)
+        if: always() && job.container.id
+        run: chown -R "$(stat -c %u:%g /__w)" /__w
 
   # With the app token, the published release starts binaries.yml and images.yml through its
   # release event. A release created with GITHUB_TOKEN starts nothing, so the fallback calls them
