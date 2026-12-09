@@ -14,6 +14,12 @@ concurrency:
 permissions:
   contents: read
 
+# Self-hosted CI (temporary): with the repository variable CI_SELF_HOSTED=true and a private
+# repository, jobs run on the owner's self-hosted runners (labels self-hosted+linux+x64+docker in
+# WSL, the Rust jobs inside a rust container; self-hosted+windows+x64 on Windows) and the macOS and
+# Windows arm64 targets are skipped. Otherwise everything runs on GitHub-hosted runners. Before
+# this repository is made public, delete CI_SELF_HOSTED and remove the self-hosted runners: fork
+# pull requests must never reach a self-hosted machine.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -22,18 +28,28 @@ env:
 jobs:
   rust:
     name: Format, lint, test, schema
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    container: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && 'rust:1.100-bookworm' || '' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
+      # Self-hosted: keep the cargo registry and the build output between runs, outside the checkout.
+      - name: Cargo directories (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/_cargo/target-${{ github.job }}" >> "$GITHUB_ENV"
+          if [ -n "${{ job.container.id }}" ]; then echo "CARGO_HOME=$RUNNER_WORKSPACE/_cargo/home" >> "$GITHUB_ENV"; fi
+
       # rustup reads rust-toolchain.toml and installs the pinned toolchain with rustfmt and clippy.
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - if: runner.environment != 'self-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -58,14 +74,29 @@ jobs:
       - name: A release version bump keeps locked builds working
         run: bash scripts/sync-lockfile.sh --check
 
+      # The container runs as root; give the files back to the runner's user so host jobs and the
+      # next checkout can clean them.
+      - name: Restore file ownership (self-hosted container)
+        if: always() && job.container.id
+        run: chown -R "$(stat -c %u:%g /__w)" /__w
+
   connectors:
     name: External connectors and conformance
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
+    container: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && 'rust:1.100-bookworm' || '' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # Self-hosted: keep the cargo registry and the build output between runs, outside the checkout.
+      - name: Cargo directories (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/_cargo/target-${{ github.job }}" >> "$GITHUB_ENV"
+          if [ -n "${{ job.container.id }}" ]; then echo "CARGO_HOME=$RUNNER_WORKSPACE/_cargo/home" >> "$GITHUB_ENV"; fi
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -79,7 +110,8 @@ jobs:
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - if: runner.environment != 'self-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -109,10 +141,11 @@ jobs:
 
       - name: Conformance (built-in telegram, built-in whatsapp-rust, whatsmeow, baileys)
         run: |
-          ./target/debug/orca-relay conformance --builtin telegram --allowed 100001
-          ./target/debug/orca-relay conformance --builtin whatsapp-rust --allowed 15551234567
-          ./target/debug/orca-relay conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
-          ./target/debug/orca-relay conformance --allowed 15551234567 -- node connectors/baileys/src/main.js
+          relay="${CARGO_TARGET_DIR:-target}/debug/orca-relay"
+          "$relay" conformance --builtin telegram --allowed 100001
+          "$relay" conformance --builtin whatsapp-rust --allowed 15551234567
+          "$relay" conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
+          "$relay" conformance --allowed 15551234567 -- node connectors/baileys/src/main.js
 
       - name: Relay with external connectors over stdio
         env:
@@ -121,24 +154,60 @@ jobs:
           RELAY_TEST_CONNECTOR="$PWD/connectors/whatsmeow/whatsmeow-connector" cargo test -p relay-server --test external
           RELAY_TEST_CONNECTOR="node $PWD/connectors/baileys/src/main.js" cargo test -p relay-server --test external
 
+      # The container runs as root; give the files back to the runner's user so host jobs and the
+      # next checkout can clean them.
+      - name: Restore file ownership (self-hosted container)
+        if: always() && job.container.id
+        run: chown -R "$(stat -c %u:%g /__w)" /__w
+
   build:
     name: Build and test ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
-          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { runner: macos-15, target: aarch64-apple-darwin }
+        # Self-hosted: Linux x64 and arm64 (cross-compiled, tests under qemu-user) in a rust
+        # container on the WSL runner, Windows x64 on the Windows runner; no macOS or Windows arm64.
+        # GitHub-hosted: native runners for every target.
+        include: ${{ fromJSON(vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && '[
+          {"runner":["self-hosted","linux","x64","docker"],"container":"rust:1.100-bookworm","target":"x86_64-unknown-linux-gnu"},
+          {"runner":["self-hosted","linux","x64","docker"],"container":"rust:1.100-bookworm","target":"aarch64-unknown-linux-gnu","cross":true},
+          {"runner":["self-hosted","windows","x64"],"container":"","target":"x86_64-pc-windows-msvc"}
+          ]' || '[
+          {"runner":"ubuntu-24.04","container":"","target":"x86_64-unknown-linux-gnu"},
+          {"runner":"ubuntu-24.04-arm","container":"","target":"aarch64-unknown-linux-gnu"},
+          {"runner":"windows-2025","container":"","target":"x86_64-pc-windows-msvc"},
+          {"runner":"windows-11-arm","container":"","target":"aarch64-pc-windows-msvc"},
+          {"runner":"macos-15-intel","container":"","target":"x86_64-apple-darwin"},
+          {"runner":"macos-15","container":"","target":"aarch64-apple-darwin"}
+          ]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # Self-hosted: keep the cargo registry and the build output between runs, outside the checkout.
+      - name: Cargo directories (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/_cargo/target-${{ github.job }}" >> "$GITHUB_ENV"
+          if [ -n "${{ job.container.id }}" ]; then echo "CARGO_HOME=$RUNNER_WORKSPACE/_cargo/home" >> "$GITHUB_ENV"; fi
+
+      - name: Cross toolchain for ${{ matrix.target }}
+        if: matrix.cross
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc"
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 -L /usr/aarch64-linux-gnu"
+            echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"
+            echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"
+            echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"
+          } >> "$GITHUB_ENV"
 
       - name: Toolchain
         shell: bash
@@ -146,7 +215,8 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.target }}
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - if: runner.environment != 'self-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -162,9 +232,15 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p orca-relay --features whatsapp-rust,tls --target ${{ matrix.target }}
 
+      # The container runs as root; give the files back to the runner's user so host jobs and the
+      # next checkout can clean them.
+      - name: Restore file ownership (self-hosted container)
+        if: always() && job.container.id
+        run: chown -R "$(stat -c %u:%g /__w)" /__w
+
   image:
     name: Container image builds
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_SELF_HOSTED == 'true' && github.event.repository.private && fromJSON('["self-hosted","linux","x64","docker"]') || 'ubuntu-24.04' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
