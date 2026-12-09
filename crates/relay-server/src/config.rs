@@ -56,8 +56,9 @@ pub struct ApiConfig {
 pub struct WebhookConfig {
     pub url: Option<String>,
     pub token: Option<String>,
-    /// Standard Webhooks signing secret (`whsec_...`): when set, every call is signed.
-    pub signing_key: Option<String>,
+    /// Standard Webhooks signing secret (`whsec_...`): when set, every call is signed. Kept
+    /// decoded, and its debug form never shows it.
+    pub signing_key: Option<crate::signing::SigningKey>,
     /// Value written for the bot in `quoted.from` and history `from` (`bot`).
     pub bot_label: String,
     /// Value written for the relay's own messages in history `from` (`relay`).
@@ -280,6 +281,34 @@ fn valid_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
 }
 
+/// A TOML parse error by its place only: the parser's own text quotes the offending line (a
+/// pasted token or signing key), and its message can quote a value.
+fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    let mut message = String::new();
+    let mut quoted = false;
+    for c in e.message().chars() {
+        match c {
+            '"' | '`' => {
+                if !quoted && !message.ends_with('…') {
+                    message.push('…');
+                }
+                quoted = !quoted;
+            }
+            _ if !quoted => message.push(c),
+            _ => {}
+        }
+    }
+    match e.span() {
+        Some(span) => {
+            let before = &text[..span.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("{} at line {line}, column {column}", message.trim())
+        }
+        None => message.trim().to_string(),
+    }
+}
+
 /// Reads `relay.toml` (if given) and the environment into a validated configuration. Relative
 /// paths resolve against `cwd`. Errors name every invalid setting.
 pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
@@ -287,7 +316,8 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         Some(path) => {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?
+            toml::from_str(&text)
+                .map_err(|e| format!("invalid {}: {}", path.display(), toml_error(&text, &e)))?
         }
         None => FileConfig::default(),
     };
@@ -383,13 +413,15 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
             &mut errors,
         )
     });
-    if let Some(Err(e)) = signing_key.as_deref().map(crate::signing::SigningKey::parse) {
+    let signing_key = signing_key.as_deref().map(crate::signing::SigningKey::parse);
+    if let Some(Err(e)) = &signing_key {
         // Name where the bad secret came from.
         let from_env = ["RELAY_WEBHOOK_SIGNING_KEY", "RELAY_WEBHOOK_SIGNING_KEY_FILE"]
             .iter()
             .any(|k| env_str(env, k).is_some());
-        errors.add(if from_env { "RELAY_WEBHOOK_SIGNING_KEY" } else { "webhook.signing_key" }, e);
+        errors.add(if from_env { "RELAY_WEBHOOK_SIGNING_KEY" } else { "webhook.signing_key" }, e.clone());
     }
+    let signing_key = signing_key.and_then(Result::ok);
     let label = |key: &str, file: Option<String>, default: &str, errors: &mut Errors| {
         let v = env_str(env, key).or(file).unwrap_or_else(|| default.into());
         if v.is_empty() || v.len() > 64 {
@@ -703,7 +735,7 @@ impl Config {
             "webhook": {
                 "url": self.webhook.url.as_ref().map(|_| "(set)"),
                 "token": mask(&self.webhook.token),
-                "signingKey": mask(&self.webhook.signing_key),
+                "signingKey": self.webhook.signing_key.as_ref().map(|_| "********"),
                 "botLabel": self.webhook.bot_label,
                 "relayLabel": self.webhook.relay_label,
             },
@@ -810,7 +842,9 @@ mod tests {
         let file = dir.join("relay.toml");
         std::fs::write(&file, "[webhook]\nsigning_key_file = \"signing.txt\"\n").unwrap();
         let c = load(Some(&file), &env(&[]), &dir).unwrap();
-        assert_eq!(c.webhook.signing_key.as_deref(), Some(secret));
+        assert_eq!(c.webhook.signing_key, Some(crate::signing::SigningKey::parse(secret).unwrap()));
+        // Neither the effective configuration nor its debug form shows it.
+        assert!(!format!("{c:?}").contains("MfKQ9r8"), "debug output shows the key");
         let shown = c.masked().to_string();
         assert!(shown.contains(r#""signingKey":"********""#), "{shown}");
         assert!(!shown.contains("MfKQ9r8"), "{shown}");
@@ -819,6 +853,11 @@ mod tests {
         let err = load(Some(&file), &env(&[]), &dir).unwrap_err();
         assert!(err.contains("webhook.signing_key"), "{err}");
         assert!(load(None, &env(&[]), &dir).unwrap().webhook.signing_key.is_none());
+        // A pasted secret missing its closing quote: the parse error names the place, not the line.
+        std::fs::write(&file, format!("[webhook]\nsigning_key = \"{secret}\n")).unwrap();
+        let err = load(Some(&file), &env(&[]), &dir).unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(!err.contains("MfKQ9r8"), "the parse error shows the secret: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

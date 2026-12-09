@@ -4,27 +4,21 @@
 use std::path::{Path, PathBuf};
 
 /// Variables never passed to child processes.
-pub const SECRETS: &[&str] = &[
-    // The webhook URL can carry the hook's credential.
-    "RELAY_WEBHOOK_URL",
-    "RELAY_API_TOKEN",
-    "RELAY_API_TOKEN_FILE",
-    "RELAY_ADMIN_TOKEN",
-    "RELAY_ADMIN_TOKEN_FILE",
-    "RELAY_WEBHOOK_TOKEN",
-    "RELAY_WEBHOOK_TOKEN_FILE",
-    "RELAY_WEBHOOK_SIGNING_KEY",
-    "RELAY_WEBHOOK_SIGNING_KEY_FILE",
-    "RELAY_BRIDGE_TOKEN",
-    "RELAY_TELEGRAM_BOT_TOKEN",
-    "RELAY_TELEGRAM_BOT_TOKEN_FILE",
-];
+pub const SECRETS: &[&str] = relay_connector::SECRET_ENV;
 
 /// Removes the relay's secrets from a command's environment.
 pub fn without_secrets(cmd: &mut tokio::process::Command) {
     for key in SECRETS {
         cmd.env_remove(key);
     }
+}
+
+/// The same for the command-line tools the CLI runs (Task Scheduler, systemctl, launchctl).
+pub fn without_secrets_std(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for key in SECRETS {
+        cmd.env_remove(key);
+    }
+    cmd
 }
 
 /// Full path of a command found on PATH (with PATHEXT on Windows).
@@ -93,6 +87,19 @@ pub fn pick_bin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_line_helpers_drop_the_secrets_too() {
+        let mut cmd = std::process::Command::new("schtasks");
+        cmd.env("RELAY_WEBHOOK_SIGNING_KEY", "x").env("KEEP", "1");
+        without_secrets_std(&mut cmd);
+        let envs: Vec<_> =
+            cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some())).collect();
+        for key in SECRETS {
+            assert!(envs.contains(&(key.to_string(), false)), "{key} is not removed");
+        }
+        assert!(envs.contains(&("KEEP".to_string(), true)));
+    }
 
     #[test]
     fn picks_configured_then_path() {

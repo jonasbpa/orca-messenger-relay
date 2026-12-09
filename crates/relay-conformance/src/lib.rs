@@ -134,7 +134,12 @@ struct StdioDriver {
 impl StdioDriver {
     async fn spawn(command: &[String], relay: Relay) -> Result<Self, String> {
         let (program, args) = command.split_first().ok_or("empty command")?;
-        let mut child = Process::new(program)
+        let mut cmd = Process::new(program);
+        // The connector under test gets no secret of the shell that runs the suite.
+        for key in relay_connector::SECRET_ENV {
+            cmd.env_remove(key);
+        }
+        let mut child = cmd
             .args(args)
             .env("RELAY_CONFORMANCE", "1")
             .stdin(Stdio::piped())

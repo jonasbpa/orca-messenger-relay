@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 
 use crate::core::Core;
 use crate::files::file_id;
-use crate::signing::{self, SigningKey};
+use crate::signing;
 
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
 /// One short webhook attempt per batch while stopping; what fails is replayed on the next start.
@@ -350,8 +350,8 @@ impl Core {
             }
         };
         let attempts = if self.stopping() { 1 } else { RETRY_DELAYS_MS.len() + 1 };
-        // Validated when the configuration loads; one id for every retry of this call.
-        let signing = self.config.webhook.signing_key.as_deref().and_then(|k| SigningKey::parse(k).ok());
+        // One id for every retry of this call.
+        let signing = self.config.webhook.signing_key.as_ref();
         let id = signing.as_ref().map(|_| signing::new_id());
         for attempt in 0..attempts {
             if attempt > 0 {

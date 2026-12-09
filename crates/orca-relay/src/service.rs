@@ -13,6 +13,7 @@ use clap::Subcommand;
 
 use crate::Global;
 use crate::setup;
+use relay_server::process::without_secrets_std;
 
 pub const TASK_NAME: &str = "Orca Messenger Relay";
 pub const UNIT_NAME: &str = "orca-relay.service";
@@ -187,6 +188,7 @@ fn home() -> anyhow::Result<PathBuf> {
 }
 
 fn run(cmd: &mut Command, dry_run: bool) -> anyhow::Result<bool> {
+    without_secrets_std(cmd);
     let shown = format!("{:?}", cmd).replace('"', "");
     if dry_run {
         println!("would run: {shown}");
@@ -268,7 +270,7 @@ fn install(global: &Global, dry_run: bool) -> anyhow::Result<bool> {
             std::fs::create_dir_all(path.parent().expect("has a parent"))?;
             std::fs::write(&path, plist)?;
         }
-        let uid = Command::new("id")
+        let uid = without_secrets_std(&mut Command::new("id"))
             .arg("-u")
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -297,7 +299,7 @@ fn uninstall(dry_run: bool) -> anyhow::Result<bool> {
     }
     if cfg!(target_os = "macos") {
         let path = home()?.join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"));
-        let uid = Command::new("id")
+        let uid = without_secrets_std(&mut Command::new("id"))
             .arg("-u")
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -312,7 +314,8 @@ fn uninstall(dry_run: bool) -> anyhow::Result<bool> {
     let ok = run(Command::new("systemctl").args(["--user", "disable", "--now", UNIT_NAME]), dry_run)?;
     if !dry_run {
         let _ = std::fs::remove_file(home()?.join(".config/systemd/user").join(UNIT_NAME));
-        let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
+        let _ =
+            without_secrets_std(&mut Command::new("systemctl")).args(["--user", "daemon-reload"]).status();
     }
     Ok(ok)
 }

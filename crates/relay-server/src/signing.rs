@@ -22,7 +22,7 @@ const SECRET_BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 /// A decoded signing secret. Its `Debug` never shows the key.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SigningKey(Vec<u8>);
 
 impl std::fmt::Debug for SigningKey {
