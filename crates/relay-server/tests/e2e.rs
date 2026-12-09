@@ -99,10 +99,24 @@ struct Hook {
     status: Arc<Mutex<u16>>,
     /// Answer 503 to this many requests first.
     fail_first: Arc<Mutex<u32>>,
+    /// Answer with a 307 redirect to this URL.
+    redirect: Arc<Mutex<Option<String>>>,
 }
 
-async fn hook(State(h): State<Hook>, headers: HeaderMap, body: axum::body::Bytes) -> StatusCode {
+async fn hook(
+    State(h): State<Hook>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
     h.raw.lock().unwrap().push((headers.clone(), body.to_vec()));
+    if let Some(to) = h.redirect.lock().unwrap().clone() {
+        return (StatusCode::TEMPORARY_REDIRECT, [("location", to)]).into_response();
+    }
+    hook_status(&h, headers, &body).into_response()
+}
+
+fn hook_status(h: &Hook, headers: HeaderMap, body: &[u8]) -> StatusCode {
     {
         let mut fail = h.fail_first.lock().unwrap();
         if *fail > 0 {
@@ -110,7 +124,7 @@ async fn hook(State(h): State<Hook>, headers: HeaderMap, body: axum::body::Bytes
             return StatusCode::SERVICE_UNAVAILABLE;
         }
     }
-    h.calls.lock().unwrap().push((headers, serde_json::from_slice(&body).unwrap()));
+    h.calls.lock().unwrap().push((headers, serde_json::from_slice(body).unwrap()));
     StatusCode::from_u16(*h.status.lock().unwrap()).unwrap()
 }
 
@@ -624,6 +638,25 @@ async fn signs_every_attempt_with_one_id_per_call() {
         header(&calls[1].0, "webhook-id"),
         "a new call gets a new id"
     );
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirected_webhook_call_is_not_followed() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let relay = start_relay_with("redirect", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
+    let (elsewhere, other) = start_hook().await;
+    *relay.hook.redirect.lock().unwrap() = Some(elsewhere);
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    for _ in 0..60 {
+        if !relay.hook.raw.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!relay.hook.raw.lock().unwrap().is_empty());
+    assert!(other.raw.lock().unwrap().is_empty(), "the signed call followed the redirect");
     relay.stop().await;
 }
 

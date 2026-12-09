@@ -59,7 +59,7 @@ With `webhook.signing_key` (`RELAY_WEBHOOK_SIGNING_KEY`) set, every call is sign
 - `webhook-timestamp`: the attempt's time in Unix seconds (retries are signed again).
 - `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>` over the exact bytes sent, keyed with the base64-decoded secret (the `whsec_` prefix removed).
 
-The bearer token still goes along when one is set. Any other receiver can verify the same headers with a Standard Webhooks library.
+The bearer token still goes along when one is set. Redirects are not followed (a signed call never reaches another address): the webhook URL must be the final one. Any other receiver can verify the same headers with a Standard Webhooks library.
 
 ### Debounce
 

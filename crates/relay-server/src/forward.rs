@@ -381,7 +381,11 @@ impl Core {
                 Ok(res) if res.status().is_success() => return true,
                 Ok(res) => {
                     let status = res.status().as_u16();
-                    warn!("webhook answered {status} (attempt {})", attempt + 1);
+                    if res.status().is_redirection() {
+                        warn!("webhook answered {status}, a redirect: set the final URL as the webhook URL");
+                    } else {
+                        warn!("webhook answered {status} (attempt {})", attempt + 1);
+                    }
                     if !retryable(status) {
                         break;
                     }

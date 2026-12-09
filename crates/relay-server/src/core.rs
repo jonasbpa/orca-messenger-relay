@@ -132,7 +132,12 @@ impl Core {
         }
         let audit = Audit::new(&config.state_dir);
         let transcriber = Transcriber::new(config.transcription.clone(), config.inbox_dir.clone());
-        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build()?;
+        // The webhook client follows no redirect: a signed call (or its bearer token) must not
+        // reach another address, and a 301/302 would turn the POST into a GET.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let uploads_dir = config.state_dir.join("uploads");
         let options = DebounceOptions {
             quiet: Duration::from_millis(config.debounce.quiet_ms),
