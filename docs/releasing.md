@@ -2,8 +2,8 @@
 
 Releases are cut by [Release Please](https://github.com/googleapis/release-please) in `.github/workflows/release.yml`. On every push to `main` it updates a release pull request with the next version and its `CHANGELOG.md` entry. There is one version for everything: the Rust workspace (`Cargo.toml`), the whatsmeow connector and the Baileys connector are bumped together. Merging that pull request tags `vX.Y.Z` and publishes the GitHub Release, which starts:
 
-- `.github/workflows/binaries.yml`: archives for Windows, Linux and macOS (x64 and ARM64), each with `orca-relay` (Telegram, whatsapp-rust and TLS built in), `whatsmeow-connector`, the README, the license and the example settings, plus the Baileys connector's source; with build provenance attestations on public repositories.
-- `.github/workflows/images.yml`: the optional container image `ghcr.io/<owner>/orca-relay` for linux/amd64 and linux/arm64.
+- `.github/workflows/binaries.yml`: archives for Windows, Linux and macOS (x64 and ARM64), each with `orca-relay` (Telegram, whatsapp-rust and TLS built in), `whatsmeow-connector`, the README, the license and the example settings, plus the Baileys connector's source. On a public repository the system archives get a build provenance attestation; the Baileys source archive has none.
+- `.github/workflows/images.yml`: the optional container image `ghcr.io/<owner>/orca-relay` for linux/amd64 and linux/arm64, with a provenance attestation, and its section in the release notes.
 
 Versions follow [Conventional Commits](https://www.conventionalcommits.org/): `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. `Cargo.lock` records the workspace crates' versions too: the release workflow's lockfile job commits the matching `Cargo.lock` to the release PR (`scripts/sync-lockfile.sh`), and CI's first step fails any PR whose `Cargo.lock` does not match its manifests, so a release PR is merged only once that sync landed and CI is green.
 
@@ -43,3 +43,13 @@ Forks and repositories without the variable or the secret fall back to `GITHUB_T
 ## Rebuilding
 
 Run the Binaries or Images workflow by hand (Actions → Run workflow) with an existing tag to rebuild its archives or image.
+
+## Container image in the release notes
+
+GitHub does not attach container packages to a release, so after the image is pushed the Images workflow appends a "Container image" section to the release notes: the pull command, package page, digest, platforms and how to verify its provenance. The section sits between `<!-- orca-relay-container-image:start -->` and `<!-- orca-relay-container-image:end -->` and is replaced on every run, so re-runs never duplicate it and the notes from Release Please stay as they are.
+
+To add or refresh the section for a release whose image already exists, without building or tagging anything, run the workflow with `notes_only`:
+
+```sh
+gh workflow run images.yml --repo jonasbpa/orca-messenger-relay -f tag=v0.2.0 -f notes_only=true
+```

@@ -2,10 +2,11 @@ name: Images
 
 # Optional container image for Linux: builds the Dockerfile of a release for linux/amd64 and
 # linux/arm64 on native runners and pushes ghcr.io/<owner>/orca-relay:<version> (and :latest for
-# the newest release), then attests its build provenance.
+# the newest release), attests its build provenance and lists the image in the release notes.
 #
 # A release published with the Release Please app token, or by hand, runs this through the release
-# event. Without the app, release.yml calls it directly. A manual run rebuilds an existing tag.
+# event. Without the app, release.yml calls it directly. A manual run rebuilds an existing tag, or
+# with notes_only only rewrites the image section of its release notes, without building or tagging.
 on:
   release:
     types: [published]
@@ -21,6 +22,11 @@ on:
         description: Release tag to publish, for example v0.2.0
         required: true
         type: string
+      notes_only:
+        description: Only list the tag's existing image in its release notes; build and push nothing
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: images-${{ inputs.tag || github.event.release.tag_name }}
@@ -63,6 +69,7 @@ jobs:
 
   build:
     needs: prepare
+    if: ${{ !inputs.notes_only }}
     name: Build ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -189,3 +196,90 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
+
+  # GitHub does not attach container packages to a release, so this appends a "Container image"
+  # section to its notes once the image is published. The section sits between markers and is
+  # replaced on every run: re-runs never duplicate it, and Release Please's notes stay as they are.
+  # The registry lookup is anonymous, which works because the package is public.
+  notes:
+    needs: [prepare, merge]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.merge.result == 'success' || (inputs.notes_only && needs.merge.result == 'skipped')) }}
+    name: Release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      attestations: read
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      SOURCE: ${{ github.server_url }}/${{ github.repository }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -euo pipefail
+          start='<!-- orca-relay-container-image:start -->'
+          end='<!-- orca-relay-container-image:end -->'
+          package="${IMAGE#ghcr.io/}"
+          token=$(curl -fsS "https://ghcr.io/token?scope=repository:$package:pull" | jq -r .token)
+          curl -fsS -o "$RUNNER_TEMP/index.json" \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            "https://ghcr.io/v2/$package/manifests/$VERSION"
+          # The digest of a manifest is the sha256 of its exact bytes.
+          digest="sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d' ' -f1)"
+          platforms=$(jq -r '[.manifests[].platform | select(. != null and .os != "unknown")
+            | "\(.os)/\(.architecture)"] | join(", ")' "$RUNNER_TEMP/index.json")
+          if [ -z "$platforms" ]; then
+            echo "$IMAGE:$VERSION is not a multi-arch index" >&2
+            exit 1
+          fi
+
+          # 404 means no attestation; any other failure stops the job rather than publishing a
+          # wrong "none recorded".
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/attestations/$digest")
+          case "$status" in
+            200) provenance="\`gh attestation verify oci://$IMAGE:$VERSION -R $GITHUB_REPOSITORY\`" ;;
+            404) provenance='none recorded' ;;
+            *)
+              echo "Attestation lookup returned HTTP $status" >&2
+              exit 1
+              ;;
+          esac
+
+          # Drop any earlier image section, then append the new one. A start marker without its end
+          # marker stops the job, so text after it is never dropped.
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/body.md"
+          awk -v start="$start" -v end="$end" '
+            { line = $0; sub(/\r$/, "", line) }
+            line == start { skip = 1; next }
+            skip { if (line == end) skip = 0; next }
+            { lines[++n] = $0 }
+            END {
+              if (skip) {
+                print "The release notes have an image section start marker without its end marker" > "/dev/stderr"
+                exit 1
+              }
+              while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+              for (i = 1; i <= n; i++) print lines[i]
+            }' "$RUNNER_TEMP/body.md" > "$RUNNER_TEMP/notes.md"
+          {
+            echo
+            echo "$start"
+            echo '## Container image'
+            echo
+            echo '```sh'
+            echo "docker pull $IMAGE:$VERSION"
+            echo '```'
+            echo
+            echo "- Package: [orca-relay]($SOURCE/pkgs/container/orca-relay)"
+            echo "- Digest: \`$digest\`"
+            echo "- Platforms: $platforms"
+            echo "- Provenance: $provenance"
+            echo "$end"
+          } >> "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
