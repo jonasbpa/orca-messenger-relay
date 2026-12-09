@@ -472,47 +472,75 @@ fn sqlite_sidecars(db: &Path) -> [PathBuf; 3] {
     [db.to_path_buf(), PathBuf::from(format!("{s}-wal")), PathBuf::from(format!("{s}-shm"))]
 }
 
-fn remove_db(db: &Path) -> std::io::Result<()> {
-    for f in sqlite_sidecars(db) {
-        match std::fs::remove_file(&f) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+/// A fresh name in `dir` (`<prefix><random><suffix>`) that did not exist before.
+fn fresh_name(dir: &Path, prefix: &str, suffix: &str) -> PathBuf {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut bytes);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{prefix}{hex}{nanos:08x}{suffix}"))
+}
+
+/// The folder holding `path` (`.` for a bare name).
+fn folder_of(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
     }
-    Ok(())
 }
 
 /// Copies the old database into a staged new one and writes a staged config; both replace the
-/// destination only once everything succeeded. The source is opened read-only and must not be
-/// (an alias of) the destination database or config.
+/// destination only once everything succeeded, and a failed replacement puts the previous files
+/// back. The source is opened read-only before anything is written, and no path of the import
+/// may alias another: the staging uses fresh names that cannot be an existing file.
 pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
     std::fs::create_dir_all(&plan.to)?;
     let new_db = plan.to.join("relay.db");
-    let source = identity(&plan.source);
-    if source == identity(&new_db) || source == identity(&plan.config_out) {
+    let config_dir = folder_of(&plan.config_out);
+    std::fs::create_dir_all(&config_dir)?;
+    for p in [&new_db, &plan.config_out] {
+        if p.is_dir() {
+            anyhow::bail!("{} is a folder; name a file there instead", p.display());
+        }
+        if p.exists() && !plan.force {
+            anyhow::bail!("{} exists; pass --force to overwrite it", p.display());
+        }
+    }
+    let sources: Vec<PathBuf> = sqlite_sidecars(&plan.source).iter().map(|p| identity(p)).collect();
+    let db_files: Vec<PathBuf> = sqlite_sidecars(&new_db).iter().map(|p| identity(p)).collect();
+    let config = identity(&plan.config_out);
+    if sources.iter().any(|s| db_files.contains(s) || *s == config) {
         anyhow::bail!(
             "the source database {} is the destination; import into another folder",
             plan.source.display()
         );
     }
-    for p in [&new_db, &plan.config_out] {
-        if p.exists() && !plan.force {
-            anyhow::bail!("{} exists; pass --force to overwrite it", p.display());
-        }
+    if db_files.contains(&config) {
+        anyhow::bail!(
+            "the config {} and the database {} are the same file; choose another --config-out",
+            plan.config_out.display(),
+            new_db.display()
+        );
     }
-    let staged_db = plan.to.join("relay.db.importing");
-    let staged_config = PathBuf::from(format!("{}.importing", plan.config_out.display()));
-    remove_db(&staged_db)?;
+    // Read-only, before any file is created or removed.
+    let old = Connection::open_with_flags(
+        &plan.source,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+
+    let stage = fresh_name(&plan.to, ".import-", "");
+    std::fs::create_dir(&stage)?;
+    let staged_config = fresh_name(&config_dir, ".", ".importing");
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&staged_config)?;
     let result = (|| -> anyhow::Result<Imported> {
-        let old = Connection::open_with_flags(
-            &plan.source,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
         let (detected_bot, detected_relay) = detect_labels(&old);
         let bot = plan.bot_label.clone().unwrap_or(detected_bot);
         let relay = plan.relay_label.clone().unwrap_or(detected_relay);
         let counts = {
-            let store = Store::open(&staged_db)?;
+            let store = Store::open(&stage.join("relay.db"))?;
             copy_database(&old, &store, &bot, &relay)?
         };
         let labels = plan.keep_labels && (bot != "bot" || relay != "relay");
@@ -521,20 +549,74 @@ pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
         write_private(&staged_config, &text)?;
         Ok(Imported { counts, bot, relay, labels })
     })();
-    let imported = match result {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = remove_db(&staged_db);
-            let _ = std::fs::remove_file(&staged_config);
-            return Err(e);
+    drop(old);
+    let published = result.and_then(|imported| {
+        publish(&stage, &new_db, &staged_config, &plan.config_out)?;
+        Ok(imported)
+    });
+    // A failed publication that could not put everything back keeps the set-aside files.
+    let kept = std::fs::read_dir(stage.join("previous")).is_ok_and(|mut d| d.next().is_some());
+    if published.is_ok() || !kept {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    let _ = std::fs::remove_file(&staged_config);
+    published
+}
+
+/// Moves the staged database (`<stage>/relay.db` and its sidecars) and config into place. The
+/// files they replace are set aside first and put back when any step fails.
+fn publish(stage: &Path, db: &Path, staged_config: &Path, config: &Path) -> anyhow::Result<()> {
+    let backup = stage.join("previous");
+    std::fs::create_dir_all(&backup)?;
+    let config_backup = fresh_name(&folder_of(config), ".", ".previous");
+    // (original place, where it was set aside) and the files published so far.
+    let mut set_aside: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut placed: Vec<PathBuf> = Vec::new();
+    let steps = (|| -> std::io::Result<()> {
+        for f in sqlite_sidecars(db) {
+            if f.exists() {
+                let to = backup.join(f.file_name().unwrap_or_default());
+                std::fs::rename(&f, &to)?;
+                set_aside.push((f, to));
+            }
         }
-    };
-    // Everything is written: publish.
-    remove_db(&new_db)?;
-    std::fs::rename(&staged_db, &new_db)?;
-    let _ = std::fs::remove_file(&plan.config_out);
-    std::fs::rename(&staged_config, &plan.config_out)?;
-    Ok(imported)
+        if config.exists() {
+            std::fs::rename(config, &config_backup)?;
+            set_aside.push((config.to_path_buf(), config_backup.clone()));
+        }
+        for (from, to) in sqlite_sidecars(&stage.join("relay.db")).into_iter().zip(sqlite_sidecars(db)) {
+            if from.exists() {
+                std::fs::rename(&from, &to)?;
+                placed.push(to);
+            }
+        }
+        std::fs::rename(staged_config, config)?;
+        placed.push(config.to_path_buf());
+        Ok(())
+    })();
+    match steps {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&config_backup);
+            Ok(())
+        }
+        Err(e) => {
+            for p in placed.iter().rev() {
+                let _ = std::fs::remove_file(p);
+            }
+            let mut restored = true;
+            for (original, aside) in set_aside.iter().rev() {
+                restored &= std::fs::rename(aside, original).is_ok();
+            }
+            if restored {
+                anyhow::bail!("could not put the import in place ({e}); the previous files are back")
+            }
+            anyhow::bail!(
+                "could not put the import in place ({e}), and some previous files could not be moved back; they are in {} and {}",
+                backup.display(),
+                config_backup.display()
+            )
+        }
+    }
 }
 
 async fn old_relay_answers(env: &Env) -> bool {
@@ -736,6 +818,73 @@ mod tests {
         let done = import_files(&plan(&dest, true), &Env::new()).unwrap();
         assert_eq!(done.counts.history, 3);
         assert!(Store::open(&dest.join("relay.db")).unwrap().find("telegram", "42", "2").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plan_for(source: &Path, to: &Path, config_out: &Path) -> Plan {
+        Plan {
+            source: source.to_path_buf(),
+            to: to.to_path_buf(),
+            config_out: config_out.to_path_buf(),
+            force: true,
+            bot_label: None,
+            relay_label: None,
+            keep_labels: false,
+        }
+    }
+
+    #[test]
+    fn a_source_named_like_a_staging_file_is_never_deleted() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-import-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A saved database that happens to carry the old staging name, imported into its folder.
+        let source = dir.join("relay.db.importing");
+        legacy_db(&source);
+        let before = std::fs::read(&source).unwrap();
+        let done = import_files(&plan_for(&source, &dir, &dir.join("relay.toml")), &Env::new()).unwrap();
+        assert_eq!(done.counts.history, 3);
+        assert_eq!(std::fs::read(&source).unwrap(), before, "the source changed");
+        // Nothing of the staging is left behind.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_publication_leaves_the_previous_destination_whole() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-import-publish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let source = dir.join("old.db");
+        legacy_db(&source);
+        std::fs::write(dest.join("relay.db"), b"previous good database").unwrap();
+
+        // The config output is a folder: refused before anything is written.
+        std::fs::create_dir_all(dest.join("taken")).unwrap();
+        let err = import_files(&plan_for(&source, &dest, &dest.join("taken")), &Env::new()).err().unwrap();
+        assert!(err.to_string().contains("is a folder"), "{err}");
+        assert_eq!(std::fs::read(dest.join("relay.db")).unwrap(), b"previous good database");
+
+        // The config output is the database itself: refused too.
+        let err = import_files(&plan_for(&source, &dest, &dest.join("relay.db")), &Env::new()).err().unwrap();
+        assert!(err.to_string().contains("same file"), "{err}");
+        assert_eq!(std::fs::read(dest.join("relay.db")).unwrap(), b"previous good database");
+
+        // A publication that fails halfway (the staged config vanished) puts the previous files back.
+        std::fs::write(dest.join("relay.toml"), b"previous config").unwrap();
+        let stage = dest.join(".stage-test");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("relay.db"), b"new database").unwrap();
+        let missing_config = dest.join(".missing.importing");
+        assert!(publish(&stage, &dest.join("relay.db"), &missing_config, &dest.join("relay.toml")).is_err());
+        assert_eq!(std::fs::read(dest.join("relay.db")).unwrap(), b"previous good database");
+        assert_eq!(std::fs::read(dest.join("relay.toml")).unwrap(), b"previous config");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
