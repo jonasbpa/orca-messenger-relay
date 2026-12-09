@@ -40,6 +40,10 @@ Forks and repositories without the variable or the secret fall back to `GITHUB_T
 - CI does not run on the release pull request. Close and reopen it, or push an empty commit to its branch, to start the checks.
 - `release.yml` calls `binaries.yml` and `images.yml` directly after a release, since the release event does not start them.
 
+## Version numbers in the docs
+
+The install commands in `README.md` and `docs/orca-setup.md` name a version. They sit between `<!-- x-release-please-start-version -->` and `<!-- x-release-please-end -->`, and both files are listed in `release-please-config.json`, so the release pull request bumps them. Every `x.y.z` between the markers is replaced: keep other version numbers and IP addresses out of those blocks, and keep the version in a variable rather than in a file name, where `0.2.0-x86_64` would be read as a prerelease and replaced whole.
+
 ## Rebuilding
 
 Run the Binaries or Images workflow by hand (Actions → Run workflow) with an existing tag to rebuild its archives or image.
