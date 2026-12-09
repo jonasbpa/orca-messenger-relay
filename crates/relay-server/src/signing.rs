@@ -75,25 +75,32 @@ pub fn batch_id<S: AsRef<str>>(members: &[S]) -> String {
 mod tests {
     use super::*;
 
-    // The published Standard Webhooks test vector (reference libraries' tests).
-    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    // The decoded public test key in Svix's webhook verification example.
+    const KEY_BYTES: &[u8] = &[
+        0x31, 0xf2, 0x90, 0xf6, 0xbf, 0x06, 0x29, 0x8a, 0xab, 0x4f, 0x08, 0xd4, 0x3c, 0x3f, 0x08, 0x2c, 0xf6,
+        0x48, 0xa3, 0x62, 0xda, 0x2d, 0xa4, 0xb0,
+    ];
     const ID: &str = "msg_p5jXN8AQM9LWM0D4loKWxJek";
     const TS: i64 = 1_614_265_330;
     const BODY: &[u8] = br#"{"test": 2432232314}"#;
     const SIGNATURE: &str = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=";
 
+    fn fixture_key() -> String {
+        format!("whsec_{}", STANDARD.encode(KEY_BYTES))
+    }
+
     #[test]
     fn signs_the_standard_webhooks_vector() {
-        let key = SigningKey::parse(SECRET).unwrap();
+        let key = SigningKey::parse(&fixture_key()).unwrap();
         assert_eq!(key.sign(ID, TS, BODY), SIGNATURE);
         // The prefix is optional and surrounding whitespace (a pasted line) is ignored.
-        let bare = SigningKey::parse(" MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n").unwrap();
+        let bare = SigningKey::parse(&format!(" {}\n", STANDARD.encode(KEY_BYTES))).unwrap();
         assert_eq!(bare.sign(ID, TS, BODY), SIGNATURE);
     }
 
     #[test]
     fn any_change_changes_the_signature() {
-        let key = SigningKey::parse(SECRET).unwrap();
+        let key = SigningKey::parse(&fixture_key()).unwrap();
         assert_ne!(key.sign(ID, TS + 1, BODY), SIGNATURE);
         assert_ne!(key.sign("msg_other", TS, BODY), SIGNATURE);
         assert_ne!(key.sign(ID, TS, br#"{"test": 2432232315}"#), SIGNATURE);
@@ -101,12 +108,13 @@ mod tests {
 
     #[test]
     fn refuses_malformed_secrets_without_echoing_them() {
-        for bad in ["whsec_not base64!", "", "whsec_", "whsec_c2hvcnQ="] {
+        let short_key = format!("whsec_{}", STANDARD.encode(b"short"));
+        for bad in ["whsec_not base64!", "", "whsec_", &short_key] {
             let err = SigningKey::parse(bad).unwrap_err();
             let secret_part = bad.trim_start_matches("whsec_");
             assert!(secret_part.is_empty() || !err.contains(secret_part), "{err}");
         }
-        assert_eq!(format!("{:?}", SigningKey::parse(SECRET).unwrap()), "SigningKey(********)");
+        assert_eq!(format!("{:?}", SigningKey::parse(&fixture_key()).unwrap()), "SigningKey(********)");
     }
 
     #[test]

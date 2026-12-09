@@ -795,6 +795,7 @@ pub fn ip_is_loopback(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     fn env(pairs: &[(&str, &str)]) -> Env {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -836,21 +837,23 @@ mod tests {
         assert!(err.contains("RELAY_WEBHOOK_SIGNING_KEY"), "{err}");
         assert!(!err.contains("not-base64-secret"), "the secret is echoed: {err}");
 
-        let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let encoded = STANDARD.encode(b"relay config test key bytes");
+        let secret = format!("whsec_{encoded}");
         let dir = std::env::temp_dir().join(format!("relay-config-signing-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("signing.txt"), format!("{secret}\n")).unwrap();
         let file = dir.join("relay.toml");
         std::fs::write(&file, "[webhook]\nsigning_key_file = \"signing.txt\"\n").unwrap();
         let c = load(Some(&file), &env(&[]), &dir).unwrap();
-        assert_eq!(c.webhook.signing_key, Some(crate::signing::SigningKey::parse(secret).unwrap()));
+        assert_eq!(c.webhook.signing_key, Some(crate::signing::SigningKey::parse(&secret).unwrap()));
         // Neither the effective configuration nor its debug form shows it.
-        assert!(!format!("{c:?}").contains("MfKQ9r8"), "debug output shows the key");
+        assert!(!format!("{c:?}").contains(&encoded[..12]), "debug output shows the key");
         let shown = c.masked().to_string();
         assert!(shown.contains(r#""signingKey":"********""#), "{shown}");
-        assert!(!shown.contains("MfKQ9r8"), "{shown}");
+        assert!(!shown.contains(&encoded[..12]), "{shown}");
         // A bad secret in the file is named by its file setting.
-        std::fs::write(&file, "[webhook]\nsigning_key = \"whsec_c2hvcnQ=\"\n").unwrap();
+        let short_key = STANDARD.encode(b"short");
+        std::fs::write(&file, format!("[webhook]\nsigning_key = \"whsec_{short_key}\"\n")).unwrap();
         let err = load(Some(&file), &env(&[]), &dir).unwrap_err();
         assert!(err.contains("webhook.signing_key"), "{err}");
         assert!(load(None, &env(&[]), &dir).unwrap().webhook.signing_key.is_none());
@@ -858,7 +861,7 @@ mod tests {
         std::fs::write(&file, format!("[webhook]\nsigning_key = \"{secret}\n")).unwrap();
         let err = load(Some(&file), &env(&[]), &dir).unwrap_err();
         assert!(err.contains("line 2"), "{err}");
-        assert!(!err.contains("MfKQ9r8"), "the parse error shows the secret: {err}");
+        assert!(!err.contains(&encoded[..12]), "the parse error shows the secret: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use relay_connector::{
     Answer, Capabilities, Command, CommandResult, Connector, ConnectorContext, ConnectorError, ConnectorInfo,
     Direction, EventSink, FileCaps, Inbound, InitializeResult, MessageKind, PollCaps, QuestionCaps, TextCaps,
@@ -683,10 +684,14 @@ async fn a_replayed_voice_note_is_not_echoed_twice() {
     relay.stop().await;
 }
 
+fn signing_key_fixture() -> String {
+    format!("whsec_{}", STANDARD.encode(b"relay webhook e2e test key"))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signs_every_attempt_with_one_id_per_call() {
-    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
-    let relay = start_relay_with("signed", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
+    let secret = signing_key_fixture();
+    let relay = start_relay_with("signed", &[("RELAY_WEBHOOK_SIGNING_KEY", secret.as_str())]).await;
     *relay.hook.fail_first.lock().unwrap() = 1;
     relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
     for _ in 0..100 {
@@ -697,7 +702,7 @@ async fn signs_every_attempt_with_one_id_per_call() {
     }
     let raw = relay.hook.raw.lock().unwrap().clone();
     assert_eq!(raw.len(), 2, "one refused attempt and its retry");
-    let key = relay_server::signing::SigningKey::parse(SECRET).unwrap();
+    let key = relay_server::signing::SigningKey::parse(&secret).unwrap();
     let header = |h: &HeaderMap, k: &str| h.get(k).unwrap().to_str().unwrap().to_string();
     for (headers, body) in &raw {
         let id = header(headers, "webhook-id");
@@ -721,8 +726,8 @@ async fn signs_every_attempt_with_one_id_per_call() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_replayed_after_a_crash_keeps_its_webhook_id() {
-    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
-    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", SECRET)];
+    let secret = signing_key_fixture();
+    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", secret.as_str())];
     let relay = start_relay_in("replay-id", &signed, true).await;
     relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
     let first = relay.wait_hook(1).await;
@@ -746,8 +751,8 @@ async fn a_batch_replayed_after_a_crash_keeps_its_webhook_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_installations_never_share_a_webhook_id() {
-    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
-    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", SECRET)];
+    let secret = signing_key_fixture();
+    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", secret.as_str())];
     let mut ids = Vec::new();
     for name in ["install-a", "install-b"] {
         let relay = start_relay_with(name, &signed).await;
@@ -761,8 +766,8 @@ async fn two_installations_never_share_a_webhook_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_redirected_webhook_call_is_not_followed() {
-    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
-    let relay = start_relay_with("redirect", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
+    let secret = signing_key_fixture();
+    let relay = start_relay_with("redirect", &[("RELAY_WEBHOOK_SIGNING_KEY", secret.as_str())]).await;
     let (elsewhere, other) = start_hook().await;
     *relay.hook.redirect.lock().unwrap() = Some(elsewhere);
     relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
