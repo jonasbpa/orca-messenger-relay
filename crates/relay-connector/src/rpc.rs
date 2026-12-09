@@ -16,6 +16,16 @@ use tokio::sync::{Mutex, oneshot};
 use crate::error::{ConnectorError, ErrorKind};
 
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// Longest a single line may take to write before the peer counts as gone.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The writing end, and whether a line is half written (its write was abandoned).
+struct Pipe {
+    writer: Writer,
+    dirty: bool,
+}
+
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, Value>>>;
 
 /// A line read from the other side.
@@ -40,32 +50,68 @@ pub enum Incoming {
 /// One end of a JSON-RPC connection.
 #[derive(Clone)]
 pub struct RpcPeer {
-    writer: Arc<Mutex<Option<Writer>>>,
+    writer: Arc<Mutex<Option<Pipe>>>,
     pending: Arc<std::sync::Mutex<Pending>>,
     next_id: Arc<AtomicU64>,
+    write_timeout: Duration,
 }
 
 impl RpcPeer {
     pub fn new(writer: impl AsyncWrite + Send + Unpin + 'static) -> Self {
+        Self::with_write_timeout(writer, WRITE_TIMEOUT)
+    }
+
+    /// A peer whose every line must be written within `write_timeout`.
+    pub fn with_write_timeout(
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+        write_timeout: Duration,
+    ) -> Self {
         Self {
-            writer: Arc::new(Mutex::new(Some(Box::new(writer)))),
+            writer: Arc::new(Mutex::new(Some(Pipe { writer: Box::new(writer), dirty: false }))),
             pending: Arc::default(),
             next_id: Arc::new(AtomicU64::new(1)),
+            write_timeout,
         }
     }
 
+    /// Writes one line within the write timeout. A line that could not be written whole (the
+    /// time ran out, an error, or the caller gave up halfway) leaves the stream unusable: it is
+    /// closed, never continued by the next line.
     async fn write(&self, message: Value) -> Result<(), ConnectorError> {
         let mut line = serde_json::to_vec(&message).map_err(|e| ConnectorError::failed(e.to_string()))?;
         line.push(b'\n');
         let mut guard = self.writer.lock().await;
-        let writer =
-            guard.as_mut().ok_or_else(|| ConnectorError::not_connected("connector pipe is closed"))?;
-        let result = async {
-            writer.write_all(&line).await?;
-            writer.flush().await
+        if guard.as_ref().is_some_and(|p| p.dirty) {
+            Self::shut(&mut guard).await;
         }
+        let pipe = guard.as_mut().ok_or_else(|| ConnectorError::not_connected("connector pipe is closed"))?;
+        pipe.dirty = true;
+        let result = tokio::time::timeout(self.write_timeout, async {
+            pipe.writer.write_all(&line).await?;
+            pipe.writer.flush().await
+        })
         .await;
-        result.map_err(|e| ConnectorError::not_connected(format!("connector pipe: {e}")))
+        match result {
+            Ok(Ok(())) => {
+                pipe.dirty = false;
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                Self::shut(&mut guard).await;
+                Err(ConnectorError::not_connected(format!("connector pipe: {e}")))
+            }
+            Err(_) => {
+                Self::shut(&mut guard).await;
+                Err(ConnectorError::not_connected("the connector stopped reading its input"))
+            }
+        }
+    }
+
+    /// Drops the writing end (with a bounded attempt to shut it down first).
+    async fn shut(guard: &mut Option<Pipe>) {
+        if let Some(mut pipe) = guard.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), pipe.writer.shutdown()).await;
+        }
     }
 
     /// Sends a request and waits for its answer (`timeout` bounds the wait).
@@ -151,9 +197,7 @@ impl RpcPeer {
     /// The other side is gone: fails every waiting request and refuses further writes.
     pub async fn close(&self) {
         self.lock_pending().clear();
-        if let Some(mut writer) = self.writer.lock().await.take() {
-            let _ = writer.shutdown().await;
-        }
+        Self::shut(&mut *self.writer.lock().await).await;
     }
 
     fn lock_pending(&self) -> std::sync::MutexGuard<'_, Pending> {
@@ -246,6 +290,36 @@ mod tests {
         assert_eq!(echoed, json!({"a": 1}));
         let err = client.request("fail", json!({}), Duration::from_secs(5)).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_stops_reading_cannot_hold_a_writer_or_close() {
+        // The other side never reads: its pipe fills after 64 bytes.
+        let (a, _never_read) = tokio::io::duplex(64);
+        let peer = RpcPeer::with_write_timeout(a, Duration::from_millis(200));
+        let big = json!({"text": "x".repeat(4096)});
+        // A response (no request timeout of its own) gives up, and so does close.
+        let respond = peer.respond(json!(1), Ok(big.clone()));
+        let answered = tokio::time::timeout(Duration::from_secs(2), respond).await;
+        assert!(matches!(answered, Ok(Err(_))), "the response write never gave up");
+        // The half-written line is not continued: the stream is closed for good.
+        let next = tokio::time::timeout(Duration::from_secs(2), peer.notify("status", json!({}))).await;
+        assert!(matches!(next, Ok(Err(_))), "a half-written stream was reused");
+        assert!(tokio::time::timeout(Duration::from_secs(2), peer.close()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_is_not_continued_by_the_next_one() {
+        let (a, _never_read) = tokio::io::duplex(64);
+        let peer = RpcPeer::with_write_timeout(a, Duration::from_secs(30));
+        // The caller gives up while the line is half written.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            peer.notify("status", json!({"text": "x".repeat(4096)})),
+        )
+        .await;
+        let next = tokio::time::timeout(Duration::from_secs(2), peer.notify("status", json!({}))).await;
+        assert!(matches!(next, Ok(Err(_))), "a half-written stream was reused");
     }
 
     #[tokio::test]

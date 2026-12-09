@@ -18,7 +18,8 @@ use relay_connector::{
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command as Process};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::process::{find_on_path, without_secrets};
@@ -42,6 +43,9 @@ pub struct StdioConnector {
     current: Arc<Mutex<Option<Running>>>,
     peer: Arc<std::sync::Mutex<Option<RpcPeer>>>,
     stopping: Arc<AtomicBool>,
+    /// Wakes the supervisor out of a restart wait when the relay stops.
+    stop: Arc<Notify>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
     /// Lines on stdout that were not JSON-RPC (the conformance suite fails on any).
     pub invalid_lines: Arc<AtomicU64>,
 }
@@ -56,6 +60,8 @@ impl StdioConnector {
             current: Arc::default(),
             peer: Arc::default(),
             stopping: Arc::default(),
+            stop: Arc::default(),
+            supervisor: Mutex::default(),
             invalid_lines: Arc::default(),
         }
     }
@@ -84,6 +90,33 @@ pub fn resolve_program(program: &str, base_dir: &Path) -> PathBuf {
         }
     }
     find_on_path(program).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Queues a request from the connector for the worker. The reader never waits on a full queue
+/// (it must keep reading the answers to the relay's own requests): a request that does not fit
+/// is answered `rateLimited` at once, and the connector sends it again later.
+fn dispatch(
+    requests: &mpsc::Sender<(Value, String, Value)>,
+    peer: &RpcPeer,
+    rid: Value,
+    method: String,
+    params: Value,
+) {
+    match requests.try_send((rid, method, params)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full((rid, method, _))) => {
+            warn!("connector request {method} refused: the relay is busy");
+            let peer = peer.clone();
+            tokio::spawn(async move {
+                let busy = ConnectorError::new(
+                    relay_connector::ErrorKind::RateLimited { retry_after_ms: Some(1000) },
+                    "the relay is busy; send it again",
+                );
+                let _ = peer.respond(rid, Err(busy)).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
 }
 
 /// Starts the process and runs the handshake.
@@ -166,7 +199,7 @@ async fn launch(
             }
             match reader_peer.handle_line(&line) {
                 Incoming::Request { id: rid, method, params } => {
-                    let _ = requests.send((rid, method, params)).await;
+                    dispatch(&requests, &reader_peer, rid, method, params)
                 }
                 Incoming::Notification { method, params } => notify(&reader_ctx, &method, params).await,
                 Incoming::Response => {}
@@ -283,11 +316,12 @@ impl Connector for StdioConnector {
             current: self.current.clone(),
             peer: self.peer.clone(),
             stopping: self.stopping.clone(),
+            stop: self.stop.clone(),
             invalid: self.invalid_lines.clone(),
             ctx,
         };
         let running = result.is_ok();
-        tokio::spawn(supervisor.run(running));
+        *self.supervisor.lock().await = Some(tokio::spawn(supervisor.run(running)));
         result
     }
 
@@ -303,6 +337,15 @@ impl Connector for StdioConnector {
 
     async fn shutdown(&self) -> Result<(), ConnectorError> {
         self.stopping.store(true, Ordering::SeqCst);
+        // The supervisor ends first, so no restart publishes a new process after this; a launch
+        // still in progress is dropped, which kills its process.
+        self.stop.notify_one();
+        if let Some(mut supervisor) = self.supervisor.lock().await.take()
+            && tokio::time::timeout(SHUTDOWN_TIMEOUT, &mut supervisor).await.is_err()
+        {
+            supervisor.abort();
+            let _ = supervisor.await;
+        }
         if let Some(peer) = self.peer() {
             let _ = peer.request("shutdown", Value::Object(Default::default()), SHUTDOWN_TIMEOUT).await;
             peer.close().await;
@@ -326,6 +369,7 @@ struct Supervisor {
     current: Arc<Mutex<Option<Running>>>,
     peer: Arc<std::sync::Mutex<Option<RpcPeer>>>,
     stopping: Arc<AtomicBool>,
+    stop: Arc<Notify>,
     invalid: Arc<AtomicU64>,
     ctx: ConnectorContext,
 }
@@ -339,7 +383,14 @@ impl Supervisor {
                 // Wait for the process to exit (polling keeps the child in `current` so
                 // shutdown can reach it).
                 loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        _ = self.stop.notified() => {}
+                    }
+                    // Stopping: the process is shutdown's to end.
+                    if self.stopping.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let mut guard = self.current.lock().await;
                     match guard.as_mut() {
                         None => return,
@@ -377,13 +428,21 @@ impl Supervisor {
                 }
             }
             loop {
+                if self.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
                 warn!("restarting connector {} in {}s", self.id, backoff.as_secs());
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = self.stop.notified() => {}
+                }
                 backoff = (backoff * 2).min(MAX_BACKOFF);
                 if self.stopping.load(Ordering::SeqCst) {
                     return;
                 }
                 match launch(&self.id, &self.command, &self.base_dir, &self.ctx, self.invalid.clone()).await {
+                    // The relay stopped during the handshake: dropping it ends the process.
+                    Ok(_) if self.stopping.load(Ordering::SeqCst) => return,
                     Ok((r, result)) => {
                         if let Ok(mut p) = self.peer.lock() {
                             *p = Some(r.peer.clone());
@@ -402,5 +461,46 @@ impl Supervisor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relay_connector::{InitializeParams, MemoryState};
+
+    #[tokio::test]
+    async fn a_full_request_queue_answers_at_once_instead_of_blocking_the_reader() {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let peer = RpcPeer::new(ours);
+        let (requests, _queue) = mpsc::channel(1);
+        dispatch(&requests, &peer, serde_json::json!(1), "inbound".into(), Value::Null);
+        // The queue is full now: the next request is refused as rate limited, not waited on.
+        dispatch(&requests, &peer, serde_json::json!(2), "inbound".into(), Value::Null);
+        let mut lines = BufReader::new(theirs).lines();
+        let line =
+            tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await.unwrap().unwrap().unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], 2);
+        assert_eq!(answer["error"]["data"]["kind"], "rateLimited", "{answer}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_a_supervisor_whose_first_start_failed() {
+        let connector = StdioConnector::new(
+            "ext",
+            vec!["no-such-connector-program-for-tests".into()],
+            std::env::temp_dir(),
+        );
+        let (events, _rx) = relay_connector::EventSink::channel("ext", 16);
+        let ctx = ConnectorContext {
+            params: InitializeParams::default(),
+            events,
+            state: Arc::new(MemoryState::default()),
+        };
+        assert!(connector.start(ctx).await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), connector.shutdown()).await.unwrap().unwrap();
+        let finished = connector.supervisor.lock().await.as_ref().is_none_or(|h| h.is_finished());
+        assert!(finished, "the supervisor outlived shutdown");
     }
 }

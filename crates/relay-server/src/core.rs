@@ -462,10 +462,9 @@ impl Core {
             info!("shutdown: flushing {open} open batch(es)");
         }
         self.debouncer.flush_all().await;
+        // Every connector, started or not: one whose first start failed may still be retrying.
         for h in &self.handles {
-            if h.snapshot().started
-                && let Err(e) = h.connector.shutdown().await
-            {
+            if let Err(e) = h.connector.shutdown().await {
                 warn!("connector {} did not stop cleanly: {e}", h.config.id);
             }
         }
