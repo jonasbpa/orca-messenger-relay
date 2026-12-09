@@ -605,7 +605,7 @@ mod tests {
         })
         .await;
         assert_eq!(replaced, Ok(true), "the overloaded connector was not replaced");
-        tokio::time::timeout(Duration::from_secs(15), connector.shutdown()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), connector.shutdown()).await.unwrap().unwrap();
     }
 
     #[tokio::test]

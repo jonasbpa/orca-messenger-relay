@@ -110,6 +110,10 @@ impl RpcPeer {
         match result {
             Ok(Ok(())) => {
                 pipe.dirty = false;
+                // Closed while this line was being written: finish the close.
+                if self.closed.load(Ordering::SeqCst) {
+                    Self::shut(&mut guard).await;
+                }
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -214,8 +218,8 @@ impl RpcPeer {
     pub async fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.lock_pending().clear();
-        // A write in progress ends within its deadline; it then finds the peer closed.
-        if let Ok(mut guard) = tokio::time::timeout(self.write_timeout, self.writer.lock()).await {
+        // Never waits for a write in progress: that writer shuts the pipe when it is done.
+        if let Ok(mut guard) = self.writer.try_lock() {
             Self::shut(&mut guard).await;
         }
     }
@@ -326,6 +330,20 @@ mod tests {
         let next = tokio::time::timeout(Duration::from_secs(2), peer.notify("status", json!({}))).await;
         assert!(matches!(next, Ok(Err(_))), "a half-written stream was reused");
         assert!(tokio::time::timeout(Duration::from_secs(2), peer.close()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn close_does_not_wait_for_a_write_in_progress() {
+        let (a, _never_read) = tokio::io::duplex(64);
+        let peer = RpcPeer::with_write_timeout(a, Duration::from_secs(30));
+        let writer = peer.clone();
+        let stuck =
+            tokio::spawn(async move { writer.notify("status", json!({"text": "x".repeat(4096)})).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The write holds the pipe for up to 30 s; closing must not wait for it.
+        assert!(tokio::time::timeout(Duration::from_millis(500), peer.close()).await.is_ok());
+        assert!(peer.notify("status", json!({})).await.is_err());
+        stuck.abort();
     }
 
     #[tokio::test]
