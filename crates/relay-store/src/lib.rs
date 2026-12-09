@@ -344,22 +344,45 @@ impl Store {
     }
 
     /// Messages left over from a previous run, oldest first (rows of the TypeScript relay too).
+    /// A row stored under another key than this build gives its message (an earlier build's key
+    /// format) is moved to the current key first, so attempts and completion find it.
     pub fn buffered(&self) -> Result<Vec<Buffered>> {
         let db = self.db();
-        let mut stmt = db.prepare("SELECT message, attempts FROM relay_buffer ORDER BY created_at, rowid")?;
+        let mut stmt = db.prepare(
+            "SELECT rowid, chat, message_id, message, attempts FROM relay_buffer ORDER BY created_at, rowid",
+        )?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(json, attempts)| {
-                let parsed = parse_buffer_row(&json);
-                if parsed.is_none() {
-                    warn!("skipped an unreadable buffered message");
-                }
-                parsed.map(|(channel, message)| Buffered { channel, message, attempts })
-            })
-            .collect())
+        drop(stmt);
+        let mut out = Vec::new();
+        let mut keys = std::collections::HashSet::new();
+        for (rowid, chat, id, json, attempts) in rows {
+            let Some((channel, message)) = parse_buffer_row(&json) else {
+                warn!("skipped an unreadable buffered message");
+                continue;
+            };
+            let (key_chat, key_id) = (buffer_chat(&channel, &message.chat), buffer_id(&message));
+            if (key_chat.as_str(), key_id.as_str()) != (chat.as_str(), id.as_str()) {
+                // OR REPLACE: a row already under the current key is the same message.
+                db.execute(
+                    "UPDATE OR REPLACE relay_buffer SET chat = ?2, message_id = ?3 WHERE rowid = ?1",
+                    params![rowid, key_chat, key_id],
+                )?;
+            }
+            if keys.insert((key_chat, key_id)) {
+                out.push(Buffered { channel, message, attempts });
+            }
+        }
+        Ok(out)
     }
 
     // -- legacy Telegram pending rows --------------------------------------------------------------
@@ -905,6 +928,29 @@ mod tests {
         assert_eq!(found.attachments, vec!["/i/a.ogg"]);
         s.update_text("telegram", "42", "2", "edited").unwrap();
         assert_eq!(s.find("telegram", "42", "2").unwrap().unwrap().text, "edited");
+    }
+
+    #[test]
+    fn a_row_kept_under_an_older_key_is_still_done_with() {
+        // An edit buffered by an earlier build, whose key had no text hash.
+        let s = Store::memory().unwrap();
+        let mut edit = Inbound::new("5", "42", "42", 1);
+        edit.edited = true;
+        edit.text = "edited".into();
+        let json =
+            serde_json::to_string(&BufferRow { v: 2, channel: "telegram".into(), message: edit.clone() })
+                .unwrap();
+        s.db()
+            .execute(
+                "INSERT INTO relay_buffer(chat, message_id, message, created_at, attempts) VALUES ('tg:42', '5#edit:1', ?1, 1, 0)",
+                [json],
+            )
+            .unwrap();
+        let rows = s.buffered().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(s.buffer_attempt("telegram", &rows[0].message).unwrap(), 1, "attempts not counted");
+        s.buffer_done("telegram", &rows[0].message).unwrap();
+        assert!(s.buffered().unwrap().is_empty(), "the row would be replayed on every start");
     }
 
     #[test]
