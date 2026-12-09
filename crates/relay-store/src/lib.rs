@@ -375,44 +375,63 @@ impl Store {
 
     /// Messages left over from a previous run, oldest first (rows of the TypeScript relay too).
     /// A row stored under another key than this build gives its message (an earlier build's key
-    /// format) is moved to the current key first, so attempts and completion find it.
+    /// format) is moved to the current key first, so attempts and completion find it; when a row
+    /// already has that key, the two merge into it with the older creation time and the higher
+    /// attempt count.
     pub fn buffered(&self) -> Result<Vec<Buffered>> {
-        let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT rowid, chat, message_id, message, attempts FROM relay_buffer ORDER BY created_at, rowid",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        let rows = {
+            let mut stmt =
+                tx.prepare("SELECT rowid, chat, message_id, message FROM relay_buffer ORDER BY rowid")?;
+            stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
                 ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-        let mut out = Vec::new();
-        let mut keys = std::collections::HashSet::new();
-        for (rowid, chat, id, json, attempts) in rows {
-            let Some((channel, message)) = parse_buffer_row(&json) else {
-                warn!("skipped an unreadable buffered message");
-                continue;
-            };
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (rowid, chat, id, json) in rows {
+            let Some((channel, message)) = parse_buffer_row(&json) else { continue };
             let (key_chat, key_id) = (buffer_chat(&channel, &message.chat), buffer_id(&message));
-            if (key_chat.as_str(), key_id.as_str()) != (chat.as_str(), id.as_str()) {
-                // OR REPLACE: a row already under the current key is the same message.
-                db.execute(
-                    "UPDATE OR REPLACE relay_buffer SET chat = ?2, message_id = ?3 WHERE rowid = ?1",
+            if (key_chat.as_str(), key_id.as_str()) == (chat.as_str(), id.as_str()) {
+                continue;
+            }
+            let merged = tx.execute(
+                "UPDATE relay_buffer SET
+                   attempts = MAX(attempts, (SELECT attempts FROM relay_buffer WHERE rowid = ?1)),
+                   created_at = MIN(created_at, (SELECT created_at FROM relay_buffer WHERE rowid = ?1))
+                 WHERE chat = ?2 AND message_id = ?3 AND rowid <> ?1",
+                params![rowid, key_chat, key_id],
+            )?;
+            if merged > 0 {
+                tx.execute("DELETE FROM relay_buffer WHERE rowid = ?1", [rowid])?;
+            } else {
+                tx.execute(
+                    "UPDATE relay_buffer SET chat = ?2, message_id = ?3 WHERE rowid = ?1",
                     params![rowid, key_chat, key_id],
                 )?;
             }
-            if keys.insert((key_chat, key_id)) {
-                out.push(Buffered { channel, message, attempts });
-            }
         }
-        Ok(out)
+        tx.commit()?;
+        let mut stmt =
+            conn.prepare("SELECT message, attempts FROM relay_buffer ORDER BY created_at, rowid")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(json, attempts)| {
+                let parsed = parse_buffer_row(&json);
+                if parsed.is_none() {
+                    warn!("skipped an unreadable buffered message");
+                }
+                parsed.map(|(channel, message)| Buffered { channel, message, attempts })
+            })
+            .collect())
     }
 
     // -- legacy Telegram pending rows --------------------------------------------------------------
@@ -1030,6 +1049,45 @@ mod tests {
         assert!(s.find_poll("telegram", "p2").unwrap().is_none(), "half of a failed write stayed");
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_under_an_older_and_the_current_key_merge_keeping_the_attempts() {
+        let mut edit = Inbound::new("5", "42", "42", 1);
+        edit.edited = true;
+        edit.text = "edited".into();
+        let json =
+            serde_json::to_string(&BufferRow { v: 2, channel: "telegram".into(), message: edit.clone() })
+                .unwrap();
+        let current = buffer_id(&edit);
+        for old_first in [true, false] {
+            let s = Store::memory().unwrap();
+            let insert = |id: &str, created: i64, attempts: i64| {
+                s.db()
+                    .execute(
+                        "INSERT INTO relay_buffer(chat, message_id, message, created_at, attempts) VALUES ('tg:42', ?1, ?2, ?3, ?4)",
+                        params![id, json, created, attempts],
+                    )
+                    .unwrap();
+            };
+            if old_first {
+                insert("5#edit:1", 10, 1);
+                insert(&current, 20, 2);
+            } else {
+                insert(&current, 20, 2);
+                insert("5#edit:1", 10, 1);
+            }
+            let rows = s.buffered().unwrap();
+            assert_eq!(rows.len(), 1, "old_first={old_first}");
+            assert_eq!(rows[0].attempts, 2, "the higher attempt count was lost (old_first={old_first})");
+            let (n, created): (i64, i64) = s
+                .db()
+                .query_row("SELECT COUNT(*), MIN(created_at) FROM relay_buffer", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!((n, created), (1, 10), "old_first={old_first}");
+        }
     }
 
     #[test]
