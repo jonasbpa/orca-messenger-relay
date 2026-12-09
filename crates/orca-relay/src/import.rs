@@ -501,11 +501,17 @@ pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
     let new_db = plan.to.join("relay.db");
     let config_dir = folder_of(&plan.config_out);
     std::fs::create_dir_all(&config_dir)?;
-    for p in [&new_db, &plan.config_out] {
-        if p.is_dir() {
-            anyhow::bail!("{} is a folder; name a file there instead", p.display());
+    // Every path the import may replace (the database, its sidecars, the config) must be free,
+    // or a regular file that --force allows replacing: never a folder or a link, which the
+    // publication would otherwise move aside and remove.
+    let outputs: Vec<PathBuf> =
+        sqlite_sidecars(&new_db).into_iter().chain(std::iter::once(plan.config_out.clone())).collect();
+    for p in &outputs {
+        let Ok(meta) = std::fs::symlink_metadata(p) else { continue };
+        if !meta.file_type().is_file() {
+            anyhow::bail!("{} is not a regular file; move it away or name another destination", p.display());
         }
-        if p.exists() && !plan.force {
+        if !plan.force {
             anyhow::bail!("{} exists; pass --force to overwrite it", p.display());
         }
     }
@@ -856,6 +862,34 @@ mod tests {
     }
 
     #[test]
+    fn occupied_sidecar_paths_are_never_taken_over() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-import-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(dest.join("relay.db-wal")).unwrap();
+        std::fs::write(dest.join("relay.db-wal").join("notes.txt"), b"keep me").unwrap();
+        let source = dir.join("old.db");
+        legacy_db(&source);
+        // A folder where a database sidecar would go: refused, with or without --force.
+        for force in [false, true] {
+            let mut plan = plan_for(&source, &dest, &dest.join("relay.toml"));
+            plan.force = force;
+            let err = import_files(&plan, &Env::new()).err().unwrap().to_string();
+            assert!(err.contains("relay.db-wal"), "{err}");
+            assert_eq!(std::fs::read(dest.join("relay.db-wal").join("notes.txt")).unwrap(), b"keep me");
+        }
+        // A leftover sidecar file counts as an existing destination without --force.
+        std::fs::remove_dir_all(dest.join("relay.db-wal")).unwrap();
+        std::fs::write(dest.join("relay.db-shm"), b"left over").unwrap();
+        let mut plan = plan_for(&source, &dest, &dest.join("relay.toml"));
+        plan.force = false;
+        let err = import_files(&plan, &Env::new()).err().unwrap().to_string();
+        assert!(err.contains("--force"), "{err}");
+        assert_eq!(std::fs::read(dest.join("relay.db-shm")).unwrap(), b"left over");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_failed_publication_leaves_the_previous_destination_whole() {
         let dir = std::env::temp_dir().join(format!("orca-relay-import-publish-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -868,7 +902,7 @@ mod tests {
         // The config output is a folder: refused before anything is written.
         std::fs::create_dir_all(dest.join("taken")).unwrap();
         let err = import_files(&plan_for(&source, &dest, &dest.join("taken")), &Env::new()).err().unwrap();
-        assert!(err.to_string().contains("is a folder"), "{err}");
+        assert!(err.to_string().contains("is not a regular file"), "{err}");
         assert_eq!(std::fs::read(dest.join("relay.db")).unwrap(), b"previous good database");
 
         // The config output is the database itself: refused too.
