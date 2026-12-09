@@ -272,13 +272,13 @@ impl Core {
         match &url {
             None => warn!("RELAY_WEBHOOK_URL is not set: dropped {count}."),
             Some(url) => {
-                // Messages by their identity; an answer (never replayed) by its content.
-                let members: Vec<String> = items
-                    .iter()
-                    .map(|i| match &i.message {
+                // Messages by their identity; an answer (never replayed) by its content. Scoped
+                // to this installation, so another relay never produces the same id.
+                let members: Vec<String> = std::iter::once(format!("installation|{}", self.installation))
+                    .chain(items.iter().map(|i| match &i.message {
                         Some(m) => dedupe_key(&i.channel, m),
                         None => format!("answer|{}", serde_json::to_string(&i.payload).unwrap_or_default()),
-                    })
+                    }))
                     .collect();
                 delivered = self.post(url, &payload, &signing::batch_id(&members)).await;
                 if let Ok(mut last) = self.last_webhook.lock() {

@@ -55,7 +55,7 @@ Bots must tolerate channels they do not know (a new connector) and fields they d
 
 With `webhook.signing_key` (`RELAY_WEBHOOK_SIGNING_KEY`) set, every call is signed as [Standard Webhooks](https://www.standardwebhooks.com/) specifies, which is what Orca checks when a webhook's card has a Standard Webhooks signing secret (Orca then refuses calls without a valid signature, so a leaked URL alone cannot start the bot):
 
-- `webhook-id`: `msg_` and a hash of the messages the call carries: the same on every retry, and when the relay sends a batch again after a restart (it stopped after the POST and before noting it), so a receiver can drop the repeat. A batch with other messages gets another id.
+- `webhook-id`: `msg_` and a hash of this relay's installation id (random, kept in its database) and the messages the call carries. It is the same on every retry, and when the relay sends the same batch again after a restart (it stopped after the POST and before noting it), so a receiver can drop the repeat; two relays never share an id. It is best effort, not an exactly-once guarantee: a replayed batch whose messages differ (part of it was already noted as done, or newer messages joined it) gets another id, and the receiver sees those messages again. Use each entry of `messages` (`channel`, `chatId`, `messageId`, plus `edited`/`deleted`) to drop repeats message by message.
 - `webhook-timestamp`: the attempt's time in Unix seconds (retries are signed again).
 - `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>` over the exact bytes sent, keyed with the base64-decoded secret (the `whsec_` prefix removed).
 

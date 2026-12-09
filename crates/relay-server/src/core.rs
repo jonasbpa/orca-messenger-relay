@@ -83,6 +83,19 @@ impl Handle {
     }
 }
 
+/// The installation id stored in the database, created on first use.
+fn installation_id(store: &Store) -> anyhow::Result<String> {
+    const KEY: &str = "relay:installation";
+    if let Some(id) = store.get_kv(KEY)? {
+        return Ok(id);
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the installation id: {e}"))?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    store.set_kv(KEY, &id)?;
+    Ok(id)
+}
+
 pub struct Core {
     pub config: Config,
     pub store: Store,
@@ -95,6 +108,9 @@ pub struct Core {
     pub(crate) stopping: AtomicBool,
     pub(crate) last_webhook: Mutex<Option<(i64, bool)>>,
     pub(crate) uploads_dir: PathBuf,
+    /// This installation's random id (kept in the database): webhook ids are scoped by it, so
+    /// two relays never send the same id for different messages.
+    pub(crate) installation: String,
     pub(crate) legacy_telegram: Option<LegacyTelegram>,
     events: Mutex<Option<mpsc::Sender<SourcedEvent>>>,
     /// Events received while starting, handled once `listen` runs (after the replay).
@@ -139,6 +155,7 @@ impl Core {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let uploads_dir = config.state_dir.join("uploads");
+        let installation = installation_id(&store)?;
         let options = DebounceOptions {
             quiet: Duration::from_millis(config.debounce.quiet_ms),
             max_wait: Duration::from_millis(config.debounce.max_wait_ms),
@@ -171,6 +188,7 @@ impl Core {
                 stopping: AtomicBool::new(false),
                 last_webhook: Mutex::default(),
                 uploads_dir,
+                installation,
                 legacy_telegram,
                 events: Mutex::default(),
                 pending_events: Mutex::default(),

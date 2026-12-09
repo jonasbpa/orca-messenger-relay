@@ -694,6 +694,21 @@ async fn a_batch_replayed_after_a_crash_keeps_its_webhook_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_installations_never_share_a_webhook_id() {
+    const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+    let signed = [("RELAY_WEBHOOK_SIGNING_KEY", SECRET)];
+    let mut ids = Vec::new();
+    for name in ["install-a", "install-b"] {
+        let relay = start_relay_with(name, &signed).await;
+        relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+        let calls = relay.wait_hook(1).await;
+        ids.push(calls[0].0["webhook-id"].to_str().unwrap().to_string());
+        relay.stop().await;
+    }
+    assert_ne!(ids[0], ids[1], "the same message ids in two relays gave the same webhook-id");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_redirected_webhook_call_is_not_followed() {
     const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
     let relay = start_relay_with("redirect", &[("RELAY_WEBHOOK_SIGNING_KEY", SECRET)]).await;
