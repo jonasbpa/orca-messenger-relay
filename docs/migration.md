@@ -45,7 +45,7 @@ Cut over with the same port and API token, so the bot's existing scripts keep wo
 
 Stop the new relay, then pick one:
 
-- **Start the old relay on the same database.** It ignores the new tables and still answers the buttons and polls it sent itself (questions the new relay sent cannot be answered by the old one). Write the new relay's Telegram offset back first, so already forwarded messages are not sent again:
+- **Start the old relay on the same database.** It ignores the new tables. The new relay keeps the old relay's Telegram question and poll tables in step (answers given, polls closed, buttons and polls sent since the upgrade), so the old relay answers taps and votes with the current state. Write the new relay's Telegram offset back first, so already forwarded messages are not sent again:
 
   ```sh
   orca-relay export-offset --to <data folder>/relay.db

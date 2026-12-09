@@ -405,19 +405,21 @@ impl Store {
     // -- questions ------------------------------------------------------------------------------
 
     pub fn save_question(&self, q: &StoredQuestion) -> Result<()> {
-        self.db().execute(
+        let db = self.db();
+        let spec = serde_json::to_string(&q.spec).unwrap_or_default();
+        let answers = serde_json::to_string(&q.answers).unwrap_or_default();
+        db.execute(
             "INSERT OR REPLACE INTO questions(channel, chat_id, message_id, text, spec, answers, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                q.channel,
-                q.chat_id,
-                q.message_id,
-                q.text,
-                serde_json::to_string(&q.spec).unwrap_or_default(),
-                serde_json::to_string(&q.answers).unwrap_or_default(),
-                now_ms()
-            ],
+            params![q.channel, q.chat_id, q.message_id, q.text, spec, answers, now_ms()],
         )?;
+        if let Some(id) = legacy_message_id(&q.channel, &q.message_id) {
+            db.execute(
+                "INSERT OR REPLACE INTO telegram_questions(chat_id, message_id, text, spec, answers, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![q.chat_id, id, q.text, spec, answers, now_ms()],
+            )?;
+        }
         Ok(())
     }
 
@@ -454,28 +456,36 @@ impl Store {
         message_id: &str,
         answers: &Answers,
     ) -> Result<()> {
-        self.db().execute(
+        let db = self.db();
+        let answers = serde_json::to_string(answers).unwrap_or_default();
+        db.execute(
             "UPDATE questions SET answers = ?4 WHERE channel = ?1 AND chat_id = ?2 AND message_id = ?3",
-            params![channel, chat_id, message_id, serde_json::to_string(answers).unwrap_or_default()],
+            params![channel, chat_id, message_id, answers],
         )?;
+        if let Some(id) = legacy_message_id(channel, message_id) {
+            db.execute(
+                "UPDATE telegram_questions SET answers = ?3 WHERE chat_id = ?1 AND message_id = ?2",
+                params![chat_id, id, answers],
+            )?;
+        }
         Ok(())
     }
 
     pub fn save_poll(&self, p: &StoredPoll) -> Result<()> {
-        self.db().execute(
+        let db = self.db();
+        let options = serde_json::to_string(&p.options).unwrap_or_default();
+        db.execute(
             "INSERT OR REPLACE INTO polls(channel, poll_id, chat_id, message_id, question, options, multi, answered, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-            params![
-                p.channel,
-                p.poll_id,
-                p.chat_id,
-                p.message_id,
-                p.question,
-                serde_json::to_string(&p.options).unwrap_or_default(),
-                p.multi,
-                now_ms()
-            ],
+            params![p.channel, p.poll_id, p.chat_id, p.message_id, p.question, options, p.multi, now_ms()],
         )?;
+        if let Some(id) = legacy_message_id(&p.channel, &p.message_id) {
+            db.execute(
+                "INSERT OR REPLACE INTO telegram_polls(poll_id, chat_id, message_id, question, options, multi, answered, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![p.poll_id, p.chat_id, id, p.question, options, p.multi, now_ms()],
+            )?;
+        }
         Ok(())
     }
 
@@ -511,10 +521,14 @@ impl Store {
 
     /// Marks a poll answered; `false` when it already was (a second vote is ignored).
     pub fn mark_poll_answered(&self, channel: &str, poll_id: &str) -> Result<bool> {
-        let n = self.db().execute(
+        let db = self.db();
+        let n = db.execute(
             "UPDATE polls SET answered = 1 WHERE channel = ?1 AND poll_id = ?2 AND answered = 0",
             [channel, poll_id],
         )?;
+        if channel == "telegram" {
+            db.execute("UPDATE telegram_polls SET answered = 1 WHERE poll_id = ?1", [poll_id])?;
+        }
         Ok(n > 0)
     }
 
@@ -525,6 +539,13 @@ impl Store {
         let history = db.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         Ok((buffered, history))
     }
+}
+
+/// The previous relay's own question and poll tables (Telegram only, integer message ids) are
+/// kept in step with the new ones, so a rollback onto the same database sees the answers given
+/// and the questions asked since the upgrade.
+fn legacy_message_id(channel: &str, message_id: &str) -> Option<i64> {
+    if channel == "telegram" { message_id.parse().ok() } else { None }
 }
 
 /// Before an existing database is migrated, a copy of it is kept next to it
@@ -799,6 +820,62 @@ mod tests {
         let p = s.find_poll("telegram", "p1").unwrap().unwrap();
         assert_eq!(p.message_id, "120");
         assert_eq!(p.options, vec!["a", "b"]);
+        // What happens after the upgrade reaches the legacy tables too, so a rollback onto the
+        // same database sees answered questions and closed polls, and the questions asked since.
+        s.set_answers("telegram", "42", "118", &vec![Some(0)]).unwrap();
+        s.mark_poll_answered("telegram", "p1").unwrap();
+        let asked_later = StoredQuestion {
+            channel: "telegram".into(),
+            chat_id: "42".into(),
+            message_id: "130".into(),
+            text: "Merge?".into(),
+            spec: q.spec.clone(),
+            answers: vec![None],
+        };
+        s.save_question(&asked_later).unwrap();
+        s.save_poll(&StoredPoll {
+            channel: "telegram".into(),
+            poll_id: "p2".into(),
+            chat_id: "42".into(),
+            message_id: "131".into(),
+            question: "When?".into(),
+            options: vec!["now".into(), "later".into()],
+            multi: false,
+            answered: false,
+        })
+        .unwrap();
+        let legacy_answers: String = s
+            .db()
+            .query_row(
+                "SELECT answers FROM telegram_questions WHERE chat_id = '42' AND message_id = 118",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_answers, "[0]");
+        let legacy_closed: bool = s
+            .db()
+            .query_row("SELECT answered FROM telegram_polls WHERE poll_id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(legacy_closed);
+        let later: i64 = s
+            .db()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM telegram_questions WHERE message_id = 130)
+                      + (SELECT COUNT(*) FROM telegram_polls WHERE poll_id = 'p2')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(later, 2);
+        // Other channels and non-numeric ids stay out of the Telegram-only legacy tables.
+        let mut wa = asked_later.clone();
+        wa.channel = "whatsapp".into();
+        wa.message_id = "3EB0".into();
+        s.save_question(&wa).unwrap();
+        let legacy: i64 =
+            s.db().query_row("SELECT COUNT(*) FROM telegram_questions", [], |r| r.get(0)).unwrap();
+        assert_eq!(legacy, 2);
         let buffered = s.buffered().unwrap();
         assert_eq!(buffered.len(), 1);
         assert_eq!(buffered[0].channel, "whatsapp");
