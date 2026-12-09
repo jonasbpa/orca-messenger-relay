@@ -25,6 +25,8 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 #[derive(Default)]
 struct Mock {
     commands: Mutex<Vec<Command>>,
+    /// A file send whose name ends like this fails with that error.
+    file_error: Mutex<Option<(String, ConnectorError)>>,
     sink: Mutex<Option<EventSink>>,
     next: Mutex<u64>,
 }
@@ -54,6 +56,11 @@ impl Connector for Mock {
 
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
         self.commands.lock().unwrap().push(command.clone());
+        if let (Command::SendFile(f), Some((name, e))) = (&command, self.file_error.lock().unwrap().clone())
+            && f.path.ends_with(&name)
+        {
+            return Err(e);
+        }
         let mut n = self.next.lock().unwrap();
         *n += 1;
         Ok(match command {
@@ -541,6 +548,50 @@ async fn a_remote_bot_sends_only_uploads_and_uploads_do_not_linger() {
     for f in &files {
         assert!(std::path::Path::new(f).is_file(), "history points at a removed upload: {f}");
     }
+    relay.stop().await;
+}
+
+/// Uploads the files as one multipart send; the answer's status and the upload files left.
+async fn upload_files(relay: &Relay, files: &[(&'static str, &'static [u8])]) -> (u16, Vec<String>) {
+    let mut form = reqwest::multipart::Form::new()
+        .text("request", json!({"channel": "telegram", "chatId": "42"}).to_string());
+    for (name, bytes) in files {
+        form = form.part("file", reqwest::multipart::Part::bytes(*bytes).file_name(*name));
+    }
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/send", relay.base))
+        .bearer_auth(TOKEN)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let mut left = Vec::new();
+    for dir in std::fs::read_dir(relay.dir.join("uploads")).into_iter().flatten().flatten() {
+        for sub in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                left.push(f.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    (res.status().as_u16(), left)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_keep_exactly_the_files_that_were_sent() {
+    let relay = start_relay("upload-outcome").await;
+    // The platform takes the first file and refuses the second (a client error: 400).
+    *relay.mock.file_error.lock().unwrap() = Some(("b.pdf".into(), ConnectorError::too_large("too big")));
+    let (status, left) = upload_files(&relay, &[("a.pdf", b"first"), ("b.pdf", b"second")]).await;
+    assert_eq!(status, 400);
+    assert_eq!(left, vec!["a.pdf"], "the sent file must stay, the refused one go");
+    // Nothing goes out at all (a channel failure: 502): nothing stays.
+    let _ = std::fs::remove_dir_all(relay.dir.join("uploads"));
+    *relay.mock.file_error.lock().unwrap() = Some(("c.pdf".into(), ConnectorError::failed("down")));
+    let (status, left) = upload_files(&relay, &[("c.pdf", b"third")]).await;
+    assert_eq!(status, 502);
+    assert!(left.is_empty(), "{left:?}");
+    let folders = std::fs::read_dir(relay.dir.join("uploads")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(folders, 0, "an upload folder with nothing sent stayed");
     relay.stop().await;
 }
 

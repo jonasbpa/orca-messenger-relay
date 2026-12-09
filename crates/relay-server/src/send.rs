@@ -77,7 +77,17 @@ impl Core {
     }
 
     /// Sends a request; returns the ids of the messages sent, in order.
-    pub async fn send(self: &Arc<Self>, mut req: SendRequest) -> Result<Vec<String>> {
+    pub async fn send(self: &Arc<Self>, req: SendRequest) -> Result<Vec<String>> {
+        self.send_tracked(req, &mut Vec::new()).await
+    }
+
+    /// [`Core::send`], noting in `delivered` the file paths that went out (and are in the
+    /// history), also when a later part of the request fails.
+    pub async fn send_tracked(
+        self: &Arc<Self>,
+        mut req: SendRequest,
+        delivered: &mut Vec<String>,
+    ) -> Result<Vec<String>> {
         let handle = self.handle_for(&req.target)?;
         let caps = handle.caps();
         if req.buttons.is_some() {
@@ -215,7 +225,8 @@ impl Core {
             cmd.file_id = sticker.file_id.clone();
             cmd.reply_to = reply_to.clone();
             let id = handle.call(Command::SendSticker(cmd)).await?.message_id().map(String::from);
-            let attachments = sticker.path.iter().cloned().collect();
+            let attachments: Vec<String> = sticker.path.iter().cloned().collect();
+            delivered.extend(attachments.iter().cloned());
             self.record_out(target, id.clone(), "[sticker]".into(), attachments, reply_to);
             ids.extend(id);
             return Ok(ids);
@@ -309,6 +320,7 @@ impl Core {
             cmd.reply_to = reply_to.clone();
             cmd.as_photo = is_photo(mime) && files.as_ref().is_some_and(|f| f.photo);
             let id = handle.call(Command::SendFile(cmd)).await?.message_id().map(String::from);
+            delivered.push(path.clone());
             self.record_out(target, id.clone(), String::new(), vec![path.clone()], reply_to.take());
             ids.extend(id);
         }

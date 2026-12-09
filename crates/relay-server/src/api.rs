@@ -137,9 +137,29 @@ fn parse_json(bytes: &Bytes) -> Result<Value, ApiError> {
 pub struct UploadDir(Option<std::path::PathBuf>);
 
 impl UploadDir {
-    /// Keeps the folder: its files were sent, and the history points at them.
-    fn keep(&mut self) {
-        self.0 = None;
+    /// Keeps the uploaded files that were sent (the history points at them) and removes the
+    /// others; with none sent, the whole folder goes when the guard drops.
+    fn keep_only(&mut self, delivered: &[String]) {
+        let Some(dir) = &self.0 else { return };
+        let delivered: Vec<std::path::PathBuf> =
+            delivered.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+        let mut kept = false;
+        // Each file has its own subfolder: <dir>/<n>/<name>.
+        for sub in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let sent = std::fs::read_dir(sub.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|f| std::fs::canonicalize(f.path()).is_ok_and(|p| delivered.contains(&p)));
+            if sent {
+                kept = true;
+            } else {
+                let _ = std::fs::remove_dir_all(sub.path());
+            }
+        }
+        if kept {
+            self.0 = None;
+        }
     }
 }
 
@@ -229,17 +249,15 @@ async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiE
 
 async fn send(State(core): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
     guard(&core, req.headers(), Scope::Send)?;
-    // The upload folder lives until the send is done. Once its files may have gone out (sent,
-    // or a channel failure partway), it stays: the history points at them. A refused request
-    // sent nothing, and its folder goes.
+    // The upload folder lives until the send is done. Then the files that went out stay (the
+    // history points at them) and the others go, whatever the answer.
     let (body, mut uploads) = send_body(&core, req).await?;
     let parsed = parse_send(&body, &core.config.all_label).map_err(bad)?;
     let channel = parsed.target.channel.clone();
     let files = parsed.files.len();
-    let result = core.send(parsed).await;
-    if matches!(result, Ok(_) | Err(crate::send::SendError::Channel(_))) {
-        uploads.keep();
-    }
+    let mut delivered = Vec::new();
+    let result = core.send_tracked(parsed, &mut delivered).await;
+    uploads.keep_only(&delivered);
     let ids = result?;
     core.audit.write("relay-send", json!({"channel": channel, "files": files}));
     let mut out = json!({"ok": true});
