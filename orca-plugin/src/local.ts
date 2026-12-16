@@ -77,14 +77,25 @@ export async function binaryVersion(sys: Sys, bin: string): Promise<string | nul
   }
 }
 
-/** The orca-relay program: in the folder the plugin installs to, else on PATH. */
+/**
+ * The orca-relay program: the plugin's own one, else one on PATH. The first new enough for the
+ * plugin wins; with none, the first found (the panel then offers to update it).
+ */
 export async function findBinary(sys: Sys): Promise<string | null> {
   const { join } = pathsOf(sys)
+  const candidates: string[] = []
   const own = join(relayPaths(sys).binDir, exe(sys, 'orca-relay'))
-  if (await sys.exists(own)) return own
-  const r = await sys.run(sys.platform === 'win32' ? 'where' : 'which', ['orca-relay'], 5000)
-  const line = r.code === 0 ? r.stdout.split(/\r?\n/).find((l) => l.trim()) : undefined
-  return line ? line.trim() : null
+  if (await sys.exists(own)) candidates.push(own)
+  const r = await sys.run(sys.platform === 'win32' ? 'where' : 'which', sys.platform === 'win32' ? ['orca-relay'] : ['-a', 'orca-relay'], 5000)
+  if (r.code === 0) {
+    for (const line of r.stdout.split(/\r?\n/).map((l) => l.trim())) {
+      if (line && !candidates.includes(line)) candidates.push(line)
+    }
+  }
+  for (const c of candidates) {
+    if (await binaryVersion(sys, c)) return c
+  }
+  return candidates[0] ?? null
 }
 
 /** The release archive's target for this machine, or null when there is none. */
@@ -135,6 +146,7 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
         await sys.copy(join(out, folder, exe(sys, program)), join(bin, exe(sys, program)))
       }
       if (sys.platform === 'win32') await addToUserPath(sys, bin)
+      else await linkIntoLocalBin(sys, join(bin, 'orca-relay'))
       return join(bin, exe(sys, 'orca-relay'))
     } finally {
       await sys.remove(out)
@@ -142,6 +154,15 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   } finally {
     await sys.remove(file.path)
   }
+}
+
+/** Makes `orca-relay` reachable as ~/.local/bin/orca-relay, unless one is there already. */
+async function linkIntoLocalBin(sys: Sys, program: string): Promise<void> {
+  const { join } = pathsOf(sys)
+  const link = join(sys.home, '.local', 'bin', 'orca-relay')
+  if (await sys.exists(link)) return
+  await sys.makeDir(join(sys.home, '.local', 'bin'))
+  await sys.run('ln', ['-s', program, link], 10000)
 }
 
 /** Adds a folder to the Windows user PATH (the registry value; new processes see it). */

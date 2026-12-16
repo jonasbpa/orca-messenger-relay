@@ -141,15 +141,17 @@ export function relayPaths(sys: Pick<Sys, 'platform' | 'env' | 'home'>): {
     const roaming = env.APPDATA ?? join(home, 'AppData', 'Roaming')
     configDir = join(roaming, 'orca-relay', 'config')
     dataDir = join(roaming, 'orca-relay', 'data')
-    binDir = join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Programs', 'orca-relay')
+    // The plugin's own program folder, apart from %LOCALAPPDATA%\Programs\orca-relay where the
+    // README installs by hand: an install from the panel never replaces a running relay's program.
+    binDir = join(env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'orca-relay', 'bin')
   } else if (platform === 'darwin') {
     configDir = join(home, 'Library', 'Application Support', 'orca-relay')
     dataDir = configDir
-    binDir = join(home, '.local', 'bin')
+    binDir = join(dataDir, 'bin')
   } else {
     configDir = join(env.XDG_CONFIG_HOME || join(home, '.config'), 'orca-relay')
     dataDir = join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'orca-relay')
-    binDir = join(home, '.local', 'bin')
+    binDir = join(dataDir, 'bin')
   }
   const discoveryDir = env.ORCA_RELAY_DISCOVERY_DIR || join(dataDir, 'instances')
   return { configDir, dataDir, discoveryDir, binDir }

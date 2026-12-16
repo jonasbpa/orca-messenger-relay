@@ -122,7 +122,7 @@ test('a bot without a relay is offered the running ones and a setup', async () =
 
 test('sets a relay up inside Orca, then switches it to a logon service with the same configuration', async () => {
   const { sys } = setUp()
-  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
   startsRelays(sys, BOT.id)
   const h = host('bot')
   const worker = await mount(h)
@@ -158,7 +158,7 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
 
 test('a relay run inside Orca stops with the worker, and one left by an earlier worker is stopped first', async () => {
   const { relay, sys } = setUp()
-  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
   const config = '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml'
   // An orphan from an earlier worker still runs with the same configuration.
   discover(sys, 7781, ADMIN, BOT.id, config)
@@ -180,7 +180,7 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
 
 test('a relay set up again keeps the port of its relay.toml', async () => {
   const { sys } = setUp()
-  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
   sys.files.set('/home/u/.config/orca-relay/bots/nova-bot1/relay.toml', 'bot_name = "Nova"\n[api]\nlisten = "127.0.0.1:7799"\n')
   startsRelays(sys, BOT.id)
   const h = host('bot')
@@ -190,9 +190,23 @@ test('a relay set up again keeps the port of its relay.toml', async () => {
   assert.equal((h.data().storage.managed as Record<string, { port: number }>)[BOT.id].port, 7799)
 })
 
+test('uses the first orca-relay new enough, never replacing one installed by hand', async () => {
+  const { sys } = setUp()
+  // An old relay installed by hand is first on PATH; a current one comes later.
+  sys.answers.set('which', { code: 0, stdout: '/usr/local/bin/orca-relay\n/opt/relay/orca-relay\n', stderr: '' })
+  const run = sys.run
+  sys.run = async (program, args, t) =>
+    args[0] === 'paths' && program === '/usr/local/bin/orca-relay'
+      ? { code: 2, stdout: '', stderr: 'unrecognized subcommand' }
+      : run(program, args, t)
+  const worker = await mount(host('bot'))
+  const v = await worker.request('relay.view')
+  assert.ok(v.focus === 'bot' && v.setup.binary === '/opt/relay/orca-relay' && v.setup.binaryVersion === '0.3.0')
+})
+
 test('an orca-relay too old for the panel is offered an update, never driven', async () => {
   const { sys } = setUp()
-  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
   sys.answers.set('paths', { code: 2, stdout: '', stderr: "error: unrecognized subcommand 'paths'" })
   const worker = await mount(host('bot'))
   const v = await worker.request('relay.view')
@@ -213,13 +227,13 @@ test('installs orca-relay only when the download matches its SHA-256', async () 
   const worker = await mount(host('bot'))
   await assert.rejects(worker.request('relay.install', { botId: BOT.id }), /does not match its SHA-256/)
   assert.ok(!sys.runs.some((r) => r.program === 'tar'))
-  assert.ok(!sys.files.has('/home/u/.local/bin/orca-relay'))
+  assert.ok(!sys.files.has('/home/u/.local/share/orca-relay/bin/orca-relay'))
 
   sys.downloaded = { path: '/tmp/archive', sha256: 'cd'.repeat(32) }
   const v = await worker.request('relay.install', { botId: BOT.id })
   assert.ok(sys.runs.some((r) => r.program === 'tar'))
-  assert.ok(sys.files.has('/home/u/.local/bin/orca-relay') && sys.files.has('/home/u/.local/bin/whatsmeow-connector'))
-  assert.ok(v.focus === 'bot' && v.setup.binary === '/home/u/.local/bin/orca-relay')
+  assert.ok(sys.files.has('/home/u/.local/share/orca-relay/bin/orca-relay') && sys.files.has('/home/u/.local/share/orca-relay/bin/whatsmeow-connector'))
+  assert.ok(v.focus === 'bot' && v.setup.binary === '/home/u/.local/share/orca-relay/bin/orca-relay')
 })
 
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
