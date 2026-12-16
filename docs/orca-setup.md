@@ -101,6 +101,8 @@ allowed = ["<your personal number, digits with country code>"]
 
 Start the relay, then in another terminal run `orca-relay pair whatsapp`. It prints a QR code: on the secondary phone open WhatsApp > Linked devices > Link a device and scan it. To pair with a code instead, add `pairPhone = "<the secondary number>"` to the settings; `orca-relay pair whatsapp` then prints the code to enter under Link with phone number instead. Once paired, the session is kept in the connector's folder inside the state folder.
 
+> **With the Orca plugin** (`orca plugin install jonasbpa/orca-messenger-relay`), its Messenger Relay panel does steps 1, 2 and 5 for the selected bot (install, a relay with its own port, a service or a relay inside Orca), takes the webhook URL and secret of step 3, and gives the bot the `relay_send` tool in place of the reply instructions of step 4. Creating the webhook automation and copying its URL stay manual.
+
 ## 3. Create the bot's webhook automation in Orca
 
 1. Check the bot can start on webhooks:

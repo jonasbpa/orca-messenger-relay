@@ -1,38 +1,43 @@
 # Messenger Relay for Orca
 
-An Orca plugin that adds a **Messenger Relay** panel to Orca's right sidebar. The panel follows the bot selected in the left sidebar and shows the channels of the `orca-relay` that serves that bot: Telegram and WhatsApp, who may talk to the bot on each, whether each is on and connected, and the relay's webhook and queue. From the panel you can add a channel, turn one on or off, change who can talk, choose the groups the bot takes part in (every message, or only when it is mentioned or replied to, and whether anyone there may talk to it) and replace the Telegram bot token. Groups the bot got messages from are offered to tick, so you never need to look up a group id. A Behavior card sets, for the whole relay, whether voice notes get their transcript echoed and how long the relay waits for more messages before it sends a burst to the bot.
-
-The relay stays its own program; the plugin is only its settings screen. Without the plugin the relay works as before.
+An Orca plugin that runs and configures [orca-relay](../README.md), the gateway between your Orca bots and Telegram and WhatsApp. Its **Messenger Relay** panel, in Orca's right sidebar, follows the bot selected in the left sidebar.
 
 ## Install
-
-The relay needs an admin token, which the panel uses and the bot never gets. Add one to `relay.toml` and restart the relay:
-
-```toml
-[api]
-admin_token = "<orca-relay token>"   # a new value from `orca-relay token`
-```
-
-Install the plugin (Orca takes the newest release):
 
 ```sh
 orca plugin install jonasbpa/orca-messenger-relay
 ```
 
-Orca shows the access the plugin asks for and prints the command to approve it. Then select a bot in the left sidebar, open **Messenger Relay** in the right sidebar and link the relay: its URL (`http://127.0.0.1:7780` by default) and the admin token.
+Orca takes the newest release, shows the access the plugin asks for and prints the command to approve it.
+
+## Use
+
+1. Select a bot in the left sidebar and open **Messenger Relay**.
+2. **No relay yet:** press **Install relay** if orca-relay is missing, choose how the relay runs, and press **Set up relay**. A relay already running on this computer that serves no bot is listed: pick it to link it.
+   - **At logon, as a service** (default): Task Scheduler, systemd or launchd starts it when you log in; it keeps receiving messages while Orca is closed.
+   - **Inside Orca:** the plugin starts it with Orca and stops it when Orca closes (messages sent meanwhile wait at Telegram and WhatsApp).
+   You can switch later; the relay keeps its configuration.
+3. **Webhook:** create the bot's webhook automation in Orca ([setup guide](../docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca)), copy its URL with **Copy URL** on its card and its signing secret under **Checks**, and paste both under **Webhook**. This is the one manual step: Orca shows that URL only on the card.
+4. **Channels:** add Telegram or WhatsApp, the people allowed to talk and, if you want, the groups the bot takes part in.
+
+The status bar shows how many relays run and turns red when a channel has a problem. Bots get the tools `relay_send`, `relay_react` and `relay_history` from the plugin's MCP server (`orca-relay mcp`); it needs `orca-relay` on the PATH of Orca's agents (Install relay adds it on Windows; restart Orca once afterwards). A relay on another machine is linked under **Relay on another machine** with its URL and admin token.
+
+## How it links without a token
+
+A running relay writes a private file in the user's data folder (`orca-relay paths` prints it): its URL, the bot it serves (`orca_bot_id` in relay.toml) and a session token made at each start. The plugin and `orca-relay mcp` read it; the file goes away when the relay stops. Only programs of the same user account can read it, as with `relay.toml`.
 
 ## What it may do
 
-- **Runs a worker** (`trusted-worker`): a small Node process that talks to the relay's admin API.
+- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file.
 - **`workspace:read`**: to know which bot is selected (a bot's home folder holds its `bot.json`).
-- **`storage:own`**: which relay URL belongs to which bot.
-- **`secrets:own`**: the relay's admin token, in Orca's encrypted secrets. The panel never shows it again, and the plugin never shows a bot token back: the relay only says whether one is set.
+- **`storage:own`**: which relays it set up, and links to relays on other machines.
+- **`secrets:own`**: the admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back.
 
-The worker sends the admin token only to the relay URL you linked, refuses plain `http` to another machine (use `https` there), and acts only on the bot selected at that moment.
+The worker sends a token only to the relay it belongs to, refuses plain `http` to another machine, and acts only on the bot selected at that moment.
 
 ## How a change is applied
 
-The panel calls `PUT /v1/connectors/{id}` on the relay. The relay writes the change into its `relay.toml` (comments and layout kept), checks the file as it would at start, and restarts its channels in the same process; messages waiting in its database are kept. Channels set by `RELAY_*` variables are shown read only, and a relay started without a `relay.toml` cannot be edited. See [the reference](../docs/reference.md#connector-settings-the-orca-plugin).
+The panel calls the relay's API (`PUT /v1/connectors/{id}`, `PUT /v1/settings`). The relay writes the change into its `relay.toml` (comments and layout kept), checks the file as it would at start, and restarts its channels in the same process; messages waiting in its database are kept. Settings decided by `RELAY_*` variables are shown read only. See [the reference](../docs/reference.md#connector-settings-the-orca-plugin).
 
 ## Develop
 
