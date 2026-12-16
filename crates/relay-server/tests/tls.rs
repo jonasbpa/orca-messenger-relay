@@ -27,7 +27,7 @@ async fn a_stalled_handshake_does_not_block_other_clients() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None },
+        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None, discovery: None },
         async move {
             let _ = stopped.await;
         },

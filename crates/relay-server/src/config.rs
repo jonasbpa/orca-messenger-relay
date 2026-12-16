@@ -18,6 +18,9 @@ pub struct Config {
     /// external connector commands too.
     pub base_dir: PathBuf,
     pub bot_name: String,
+    /// The Orca bot this relay serves (the `id` of its `bot.json`), set by the Orca plugin when
+    /// it links the relay, so the plugin finds the relay of a bot by itself.
+    pub orca_bot_id: Option<String>,
     pub state_dir: PathBuf,
     pub inbox_dir: PathBuf,
     pub database: PathBuf,
@@ -216,6 +219,7 @@ impl ConnectorConfig {
 #[serde(default)]
 struct FileConfig {
     bot_name: Option<String>,
+    orca_bot_id: Option<String>,
     state_dir: Option<String>,
     inbox_dir: Option<String>,
     database: Option<String>,
@@ -429,6 +433,11 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
         errors.add("RELAY_BOT_NAME", "must be 1-64 characters");
     }
 
+    let orca_bot_id = fc.orca_bot_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if orca_bot_id.as_ref().is_some_and(|id| id.len() > 128 || id.chars().any(char::is_control)) {
+        errors.add("orca_bot_id", "must be 1-128 printable characters");
+    }
+
     let state_dir =
         absolute(cwd, &env_str(env, "RELAY_STATE_DIR").or(fc.state_dir).unwrap_or_else(|| "data".into()));
     let inbox_dir = env_str(env, "RELAY_INBOX_DIR")
@@ -635,6 +644,7 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
     Ok(Config {
         base_dir: cwd.to_path_buf(),
         bot_name,
+        orca_bot_id,
         state_dir,
         inbox_dir,
         database,
@@ -684,7 +694,14 @@ const TELEGRAM_ENV: [&str; 4] = [
     "RELAY_TELEGRAM_API_URL",
 ];
 /// Variables of the relay-wide settings the API edits (`PUT /v1/settings`).
-pub const BEHAVIOR_ENV: [&str; 2] = ["RELAY_TRANSCRIPT_ECHO", "RELAY_DEBOUNCE_MS"];
+pub const BEHAVIOR_ENV: [&str; 6] = [
+    "RELAY_TRANSCRIPT_ECHO",
+    "RELAY_DEBOUNCE_MS",
+    "RELAY_BOT_NAME",
+    "RELAY_WEBHOOK_URL",
+    "RELAY_WEBHOOK_SIGNING_KEY",
+    "RELAY_WEBHOOK_SIGNING_KEY_FILE",
+];
 const WHATSAPP_ENV: [&str; 4] =
     ["RELAY_WHATSAPP_ENABLED", "RELAY_ALLOWED_NUMBERS", "RELAY_WHATSAPP_CONNECTOR", "RELAY_WA_DB"];
 
@@ -867,6 +884,7 @@ impl Config {
             .collect();
         json!({
             "botName": self.bot_name,
+            "orcaBotId": self.orca_bot_id,
             "stateDir": self.state_dir,
             "inboxDir": self.inbox_dir,
             "database": self.database,

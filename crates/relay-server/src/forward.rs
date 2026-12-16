@@ -284,6 +284,7 @@ impl Core {
                 if let Ok(mut last) = self.last_webhook.lock() {
                     *last = Some((now_ms(), delivered));
                 }
+                self.publish(json!({"type": "webhook", "delivered": delivered, "at": now_ms()}));
                 let mut fields = json!({"channel": channel, "delivered": delivered, "messages": items.len()});
                 if answers > 0 {
                     fields["answers"] = json!(answers);

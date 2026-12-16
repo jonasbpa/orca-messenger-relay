@@ -83,6 +83,10 @@ fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
         })
     };
     let api = &core.config.api;
+    // The session token of the discovery file opens everything (it is as private as relay.toml).
+    if matches(&Some(core.session_token.clone())) {
+        return true;
+    }
     match scope {
         Scope::Send => matches(&api.token),
         Scope::Admin => matches(&api.admin_token) || (api.admin_token.is_none() && matches(&api.token)),
@@ -475,7 +479,7 @@ async fn edit_settings(
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
-            None => bad("expected {echo?: boolean, quietMs?: number}"),
+            None => bad("expected {echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?}"),
         }
     })?;
     let _one = core.edit_lock.lock().await;

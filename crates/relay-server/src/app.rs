@@ -15,6 +15,8 @@ use crate::core::{ConnectorFactory, Core, LegacyTelegram};
 pub struct RunOptions {
     pub factory: ConnectorFactory,
     pub legacy_telegram: Option<LegacyTelegram>,
+    /// Folder of the discovery files (`discovery.rs`); `None` writes none.
+    pub discovery: Option<std::path::PathBuf>,
 }
 
 /// How a run ended.
@@ -63,6 +65,18 @@ pub async fn run(
 
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
+    let bound = listener.local_addr()?;
+    let discovery = options.discovery.as_ref().and_then(|dir| {
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let url = format!("{scheme}://{bound}");
+        match crate::discovery::write(dir, bound.port(), &crate::discovery::describe(&core, &url)) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                warn!("could not write the discovery file in {}: {e}", dir.display());
+                None
+            }
+        }
+    });
     core.start_connectors().await;
     core.replay();
     core.listen();
@@ -108,6 +122,9 @@ pub async fn run(
         }
     }
     info!("stopping");
+    if let Some(path) = &discovery {
+        crate::discovery::remove(path);
+    }
     core.shutdown().await;
     Ok(if core.restart_requested() { Exit::Restart } else { Exit::Stopped })
 }

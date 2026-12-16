@@ -209,10 +209,13 @@ async fn start_relay_full(name: &str, extra: &[(&str, &str)], fresh: bool, setti
     let m = mock.clone();
     let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let done =
-        tokio::spawn(relay_server::run(config, RunOptions { factory, legacy_telegram: None }, async move {
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory, legacy_telegram: None, discovery: None },
+        async move {
             let _ = stopped.await;
-        }));
+        },
+    ));
     let base = format!("http://127.0.0.1:{port}");
     for _ in 0..100 {
         if reqwest::get(format!("{base}/healthz")).await.is_ok() {
@@ -868,7 +871,7 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory, legacy_telegram: None },
+        RunOptions { factory, legacy_telegram: None, discovery: None },
         std::future::pending(),
     ));
     let base = format!("http://127.0.0.1:{port}");
@@ -984,4 +987,51 @@ async fn group_messages_follow_the_group_settings() {
     assert_eq!(seen, vec!["-100", "-200"]);
     assert!(!c.to_string().contains("chatter"));
     relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_discovery_file_pairs_local_tools_and_goes_away_on_stop() {
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-discovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let found = dir.join("instances");
+    let env: Env = [
+        ("RELAY_PORT", port.to_string()),
+        ("RELAY_STATE_DIR", dir.join("state").to_string_lossy().into_owned()),
+        ("RELAY_API_TOKEN", TOKEN.into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let config = relay_server::config::load(None, &env, &dir).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let options =
+        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None, discovery: Some(found.clone()) };
+    let done = tokio::spawn(relay_server::run(config, options, async move {
+        let _ = stopped.await;
+    }));
+    let file = found.join(format!("relay-{port}.json"));
+    for _ in 0..100 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let info: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(info["url"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(info["pid"], std::process::id());
+    let token = info["token"].as_str().unwrap();
+    assert_ne!(token, TOKEN);
+    // The session token opens the admin endpoints even without an admin token configured.
+    let res = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/connectors"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let _ = stop.send(());
+    done.await.unwrap().unwrap();
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

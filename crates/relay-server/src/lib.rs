@@ -7,6 +7,7 @@ pub mod app;
 pub mod audit;
 pub mod config;
 pub mod core;
+pub mod discovery;
 pub mod files;
 mod forward;
 pub mod manage;

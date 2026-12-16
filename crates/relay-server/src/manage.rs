@@ -211,6 +211,19 @@ fn find<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<&'a mut Table> {
         .find(|t| t.get("id").and_then(Item::as_str) == Some(id))
 }
 
+/// Sets `key` in a table: an existing key keeps its comments and the spacing around its value.
+fn put(t: &mut dyn toml_edit::TableLike, key: &str, mut v: toml_edit::Value) {
+    match t.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *v.decor_mut() = old.decor().clone();
+            *old = v;
+        }
+        None => {
+            t.insert(key, Item::Value(v));
+        }
+    }
+}
+
 /// Writes one setting into a connector's `settings`, which may be a `[connector.settings]`
 /// table or an inline table.
 fn set_setting(table: &mut Table, key: &str, v: toml_edit::Value) -> Result<(), EditError> {
@@ -222,7 +235,7 @@ fn set_setting(table: &mut Table, key: &str, v: toml_edit::Value) -> Result<(), 
     let settings = settings
         .as_table_like_mut()
         .ok_or_else(|| EditError::Conflict("relay.toml: this connector's settings are not a table".into()))?;
-    settings.insert(key, Item::Value(v));
+    put(settings, key, v);
     Ok(())
 }
 
@@ -292,7 +305,7 @@ pub fn apply(
     }
     let table = find(&mut doc, id).expect("present");
     if let Some(enabled) = edit.enabled {
-        table.insert("enabled", value(enabled));
+        put(table, "enabled", enabled.into());
     }
     if let Some(list) = allowed {
         set_setting(table, "allowed", toml_edit::Value::Array(string_array(&list)))?;
@@ -356,6 +369,14 @@ pub struct SettingsEdit {
     pub echo: Option<bool>,
     /// How long a chat stays quiet before its messages go to the bot (`[debounce] quiet_ms`).
     pub quiet_ms: Option<u64>,
+    /// The Orca bot this relay serves (`orca_bot_id`); `""` removes it.
+    pub orca_bot_id: Option<String>,
+    /// The name the relay's own notices use for the bot (`bot_name`).
+    pub bot_name: Option<String>,
+    /// The bot's webhook URL (`[webhook] url`), copied from its automation's card in Orca.
+    pub webhook_url: Option<String>,
+    /// The webhook's Standard Webhooks secret (`[webhook] signing_key`, `whsec_...`).
+    pub webhook_signing_key: Option<String>,
 }
 
 /// Longest quiet time the API sets (the cap, `max_wait_ms`, is raised to it when lower).
@@ -372,7 +393,7 @@ fn set_in(doc: &mut DocumentMut, table: &str, key: &str, v: toml_edit::Value) ->
         })
         .as_table_like_mut()
         .ok_or_else(|| EditError::Conflict(format!("relay.toml: `{table}` is not a table")))?;
-    t.insert(key, Item::Value(v));
+    put(t, key, v);
     Ok(())
 }
 
@@ -382,6 +403,40 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
         text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
     if let Some(echo) = edit.echo {
         set_in(&mut doc, "transcription", "echo", echo.into())?;
+    }
+    if let Some(id) = &edit.orca_bot_id {
+        let id = id.trim();
+        if id.is_empty() {
+            doc.remove("orca_bot_id");
+        } else if id.len() > 128 || id.chars().any(char::is_control) {
+            return Err(invalid("orcaBotId: 1-128 printable characters"));
+        } else {
+            // Top-level keys go before the first table.
+            put(doc.as_table_mut(), "orca_bot_id", id.into());
+        }
+    }
+    if let Some(url) = &edit.webhook_url {
+        let url = url.trim();
+        let ok = reqwest::Url::parse(url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+        if !ok {
+            return Err(invalid("webhookUrl: an http(s) URL"));
+        }
+        set_in(&mut doc, "webhook", "url", url.into())?;
+    }
+    if let Some(key) = &edit.webhook_signing_key {
+        let key = key.trim();
+        if crate::signing::SigningKey::parse(key).is_err() {
+            return Err(invalid("webhookSigningKey: a Standard Webhooks secret (whsec_...)"));
+        }
+        set_in(&mut doc, "webhook", "signing_key", key.into())?;
+    }
+    if let Some(name) = &edit.bot_name {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 64 {
+            return Err(invalid("botName: 1-64 characters"));
+        }
+        put(doc.as_table_mut(), "bot_name", name.into());
     }
     if let Some(ms) = edit.quiet_ms {
         if ms > MAX_QUIET_MS {
@@ -401,9 +456,14 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
             "this relay runs without a relay.toml; its settings come from RELAY_* variables".into(),
         )
     })?;
-    for (key, asked) in
-        [("RELAY_TRANSCRIPT_ECHO", edit.echo.is_some()), ("RELAY_DEBOUNCE_MS", edit.quiet_ms.is_some())]
-    {
+    for (key, asked) in [
+        ("RELAY_TRANSCRIPT_ECHO", edit.echo.is_some()),
+        ("RELAY_DEBOUNCE_MS", edit.quiet_ms.is_some()),
+        ("RELAY_BOT_NAME", edit.bot_name.is_some()),
+        ("RELAY_WEBHOOK_URL", edit.webhook_url.is_some()),
+        ("RELAY_WEBHOOK_SIGNING_KEY", edit.webhook_signing_key.is_some()),
+        ("RELAY_WEBHOOK_SIGNING_KEY_FILE", edit.webhook_signing_key.is_some()),
+    ] {
         if asked && config.managed_env.0.contains_key(key) {
             return Err(EditError::Conflict(format!(
                 "{key} is set in the environment or .env; change it there"
@@ -430,6 +490,9 @@ pub fn describe_settings(config: &Config) -> Value {
         "echo": config.transcription.echo,
         "quietMs": config.debounce.quiet_ms,
         "envManaged": env,
+        // Whether they are set; never their value.
+        "webhookUrl": config.webhook.url.is_some(),
+        "webhookSigned": config.webhook.signing_key.is_some(),
     })
 }
 
@@ -629,10 +692,31 @@ settings = { allowed = ["15550100"] }
 
     #[test]
     fn edits_relay_wide_settings() {
-        let out = apply_settings(FILE, &SettingsEdit { echo: Some(false), quiet_ms: Some(3000) }).unwrap();
+        let edit = SettingsEdit {
+            echo: Some(false),
+            quiet_ms: Some(3000),
+            orca_bot_id: Some("bot-1".into()),
+            bot_name: Some("Lumen".into()),
+            webhook_url: Some("https://hooks.example.invalid/abc".into()),
+            webhook_signing_key: None,
+        };
+        let out = apply_settings(FILE, &edit).unwrap();
         let parsed: toml::Table = toml::from_str(&out).unwrap();
         assert_eq!(parsed["transcription"]["echo"].as_bool(), Some(false));
         assert_eq!(parsed["debounce"]["quiet_ms"].as_integer(), Some(3000));
+        assert_eq!(parsed["orca_bot_id"].as_str(), Some("bot-1"));
+        assert_eq!(parsed["bot_name"].as_str(), Some("Lumen"));
+        assert_eq!(parsed["webhook"]["url"].as_str(), Some("https://hooks.example.invalid/abc"));
+        let bad = SettingsEdit { webhook_signing_key: Some("nope".into()), ..SettingsEdit::default() };
+        assert!(apply_settings(FILE, &bad).is_err());
+        let bad = SettingsEdit { webhook_url: Some("ftp://x".into()), ..SettingsEdit::default() };
+        assert!(apply_settings(FILE, &bad).is_err());
+        let cleared = apply_settings(
+            &out,
+            &SettingsEdit { orca_bot_id: Some(String::new()), ..SettingsEdit::default() },
+        )
+        .unwrap();
+        assert!(!cleared.contains("orca_bot_id"));
         assert!(out.contains("# My relay. Keep this comment."));
         assert!(
             apply_settings(

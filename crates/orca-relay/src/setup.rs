@@ -23,6 +23,15 @@ pub fn user_data_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "orca-relay").map(|d| d.data_dir().to_path_buf())
 }
 
+/// Where running relays write their discovery file (`ORCA_RELAY_DISCOVERY_DIR`, else
+/// `instances` in the user data folder); the Orca plugin reads the same folder.
+pub fn discovery_dir() -> Option<PathBuf> {
+    std::env::var_os("ORCA_RELAY_DISCOVERY_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| user_data_dir().map(|d| d.join("instances")))
+}
+
 /// The `.env` file to read: the one given, none with `--no-env-file`, else `<cwd>/.env` when
 /// it exists. The installed service passes this same choice explicitly.
 pub fn env_file_choice(global: &Global, cwd: &Path) -> Option<PathBuf> {

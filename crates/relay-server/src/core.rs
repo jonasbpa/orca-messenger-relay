@@ -104,6 +104,13 @@ impl Handle {
     }
 }
 
+/// 32 random bytes as hex.
+fn random_hex() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the session token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The installation id stored in the database, created on first use.
 fn installation_id(store: &Store) -> anyhow::Result<String> {
     const KEY: &str = "relay:installation";
@@ -144,6 +151,12 @@ pub struct Core {
     pub(crate) edit_lock: tokio::sync::Mutex<()>,
     /// Ends the event loop once the connectors are stopped.
     closed: tokio::sync::Notify,
+    /// A random token made at each start, accepted for every endpoint, and written only to the
+    /// private discovery file (see `discovery.rs`) so the Orca plugin on this machine and its
+    /// tools pair with the relay without anyone typing a token.
+    pub session_token: String,
+    /// What `GET /v1/events` streams: connector states, webhook results, new groups, stops.
+    pub events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
 impl Core {
@@ -193,6 +206,7 @@ impl Core {
             .build()?;
         let uploads_dir = config.state_dir.join("uploads");
         let installation = installation_id(&store)?;
+        let session_token = random_hex()?;
         let options = DebounceOptions {
             quiet: Duration::from_millis(config.debounce.quiet_ms),
             max_wait: Duration::from_millis(config.debounce.max_wait_ms),
@@ -233,8 +247,27 @@ impl Core {
                 restart: AtomicBool::new(false),
                 edit_lock: tokio::sync::Mutex::new(()),
                 closed: tokio::sync::Notify::new(),
+                session_token,
+                events_out: tokio::sync::broadcast::channel(64).0,
             }
         }))
+    }
+
+    /// Tells the `GET /v1/events` listeners (none listening is fine).
+    pub fn publish(&self, event: serde_json::Value) {
+        let _ = self.events_out.send(event);
+    }
+
+    fn publish_connector(&self, handle: &Handle) {
+        let s = handle.snapshot();
+        self.publish(json!({
+            "type": "connector",
+            "id": handle.config.id,
+            "state": s.status.state,
+            "detail": s.status.detail,
+            "pairing": s.pairing.is_some(),
+            "started": s.started,
+        }));
     }
 
     /// Asks the running relay to stop as on Ctrl+C (open batches flushed, connectors stopped).
@@ -429,6 +462,7 @@ impl Core {
                     }
                     s.status = status;
                 }
+                self.publish_connector(&handle);
             }
             Event::Ready(result) => {
                 info!(
@@ -449,6 +483,7 @@ impl Core {
                 if let Ok(mut s) = handle.state.write() {
                     s.pairing = Some(pairing);
                 }
+                self.publish_connector(&handle);
             }
             Event::Log(line) => match line.level.as_str() {
                 "error" => error!(target: "connector", "[{}] {}", handle.config.id, line.message),
@@ -534,6 +569,7 @@ impl Core {
             None => {
                 seen.insert(0, SeenGroup { id: id.to_string(), name, last_seen: now });
                 seen.truncate(SEEN_GROUPS);
+                self.publish(json!({"type": "group", "connector": handle.config.id, "id": id}));
                 true
             }
         };
@@ -597,6 +633,7 @@ impl Core {
     /// Stop: flush every open batch (one short attempt each), then stop the connectors.
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.publish(json!({"type": "stopping", "restart": self.restart_requested()}));
         let open = self.debouncer.open_keys().await.len();
         if open > 0 {
             info!("shutdown: flushing {open} open batch(es)");
