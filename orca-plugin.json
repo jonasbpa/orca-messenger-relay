@@ -16,14 +16,14 @@
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
-  "main": "src/worker.ts",
+  "main": "orca-plugin/src/worker.ts",
   "contributes": {
     "panels": [
       {
         "id": "relay",
         "title": "Messenger Relay",
         "icon": "plug",
-        "entry": "src/panel.tsx",
+        "entry": "orca-plugin/src/panel.tsx",
         "ui": "components"
       }
     ]

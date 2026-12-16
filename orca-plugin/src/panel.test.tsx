@@ -139,6 +139,50 @@ test('a second WhatsApp channel gets a free id and the channel in use is marked'
   assert.equal(edits[0].preset, 'whatsapp-rust')
 })
 
+test('lets the bot into a seen group, only when mentioned', async () => {
+  const edits: ConnectorEdit[] = []
+  const seen = [{ id: '-1001', name: 'Team', lastSeen: 1 }, { id: '-1002', name: 'Family', lastSeen: 1 }]
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView({ relay: relayInfo([telegram({ seenGroups: seen })]) }),
+      'relay.saveConnector': (edit) => {
+        edits.push(edit)
+        return linkedView({
+          relay: relayInfo([
+            telegram({ seenGroups: seen, groups: { mode: 'mentions', allowed: ['-1001', '-1003'], senders: 'allowed' } })
+          ])
+        })
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.press({ text: 'Edit' })
+  await panel.select({ label: 'Groups' }, 'mentions')
+  await panel.toggle({ label: 'Team' })
+  await panel.type({ label: 'Other group ids' }, '-1003')
+  await panel.press({ text: 'Save' })
+  assert.deepEqual(edits, [
+    {
+      botId: 'bot-1',
+      id: 'telegram',
+      allowed: ['42'],
+      groups: 'mentions',
+      allowedGroups: ['-1001', '-1003']
+    }
+  ])
+  assert.ok(shows(panel, 'Team, -1003 (when mentioned, allowed people)'))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('connectors without groups show no group settings', async () => {
+  const wa = telegram({ id: 'whatsapp', kind: 'whatsapp-rust', channel: 'whatsapp', preset: 'whatsapp-rust', groupsSupported: false })
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'relay.view': linkedView({ relay: relayInfo([wa]) }) } }) })
+  assert.ok(!shows(panel, 'Groups'))
+  await panel.press({ text: 'Edit' })
+  assert.equal(panel.find({ label: 'Groups' }), null)
+})
+
 test('channels set by the environment cannot be edited; worker errors are shown', async () => {
   const host = mockHost({
     requests: {

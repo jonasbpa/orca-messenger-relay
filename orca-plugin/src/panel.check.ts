@@ -19,7 +19,13 @@ export default defineCheck({
     requests: {
       'relay.view': linked(
         relayInfo([
-          telegram(),
+          telegram({
+            groups: { mode: 'mentions', allowed: ['-1001'], senders: 'allowed' },
+            seenGroups: [
+              { id: '-1001', name: 'Team', lastSeen: 1 },
+              { id: '-1002', name: 'Book club', lastSeen: 1 }
+            ]
+          }),
           {
             ...telegram({ id: 'whatsapp', kind: 'external', channel: 'whatsapp', preset: 'whatsmeow' }),
             allowed: ['15550100'],

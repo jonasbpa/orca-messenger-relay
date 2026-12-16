@@ -6,6 +6,12 @@ export type Bot = { id: string; name: string }
 /** A channel preset the relay can add (see the relay's docs/reference.md). */
 export type Preset = 'telegram' | 'whatsmeow' | 'whatsapp-rust'
 
+/** Whether the bot takes part in groups: never, only when mentioned or replied to, or always. */
+export type GroupMode = 'off' | 'mentions' | 'all'
+
+/** A group the relay received a message from (allowed or not). */
+export type SeenGroup = { id: string; name?: string; lastSeen: number }
+
 /** One relay connector, as `GET /v1/connectors` shows it. Secrets only say whether they are set. */
 export type Connector = {
   id: string
@@ -16,6 +22,10 @@ export type Connector = {
   allowed: string[]
   secrets: { token?: boolean }
   envManaged: boolean
+  groups: { mode: GroupMode; allowed: string[]; senders: 'allowed' | 'anyone' }
+  /** Started connectors: whether the connector can take part in groups. */
+  groupsSupported?: boolean
+  seenGroups?: SeenGroup[]
   started?: boolean
   state?: string
   detail?: string | null
@@ -48,6 +58,9 @@ export type ConnectorEdit = {
   allowed?: string[]
   /** Telegram bot token; left out keeps the saved one. */
   token?: string
+  groups?: GroupMode
+  allowedGroups?: string[]
+  groupSenders?: 'allowed' | 'anyone'
 }
 
 declare module 'orca' {

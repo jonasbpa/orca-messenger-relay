@@ -1,6 +1,6 @@
 # Messenger Relay for Orca
 
-An Orca plugin that adds a **Messenger Relay** panel to Orca's right sidebar. The panel follows the bot selected in the left sidebar and shows the channels of the `orca-relay` that serves that bot: Telegram and WhatsApp, who may talk to the bot on each, whether each is on and connected, and the relay's webhook and queue. From the panel you can add a channel, turn one on or off, change who can talk and replace the Telegram bot token.
+An Orca plugin that adds a **Messenger Relay** panel to Orca's right sidebar. The panel follows the bot selected in the left sidebar and shows the channels of the `orca-relay` that serves that bot: Telegram and WhatsApp, who may talk to the bot on each, whether each is on and connected, and the relay's webhook and queue. From the panel you can add a channel, turn one on or off, change who can talk, choose the groups the bot takes part in (every message, or only when it is mentioned or replied to, and whether anyone there may talk to it) and replace the Telegram bot token. Groups the bot got messages from are offered to tick, so you never need to look up a group id.
 
 The relay stays its own program; the plugin is only its settings screen. Without the plugin the relay works as before.
 
@@ -13,10 +13,10 @@ The relay needs an admin token, which the panel uses and the bot never gets. Add
 admin_token = "<orca-relay token>"   # a new value from `orca-relay token`
 ```
 
-Install the plugin from this repository's folder:
+Install the plugin (Orca takes the newest release):
 
 ```sh
-orca plugin install https://github.com/jonasbpa/orca-messenger-relay/tree/main/orca-plugin
+orca plugin install jonasbpa/orca-messenger-relay
 ```
 
 Orca shows the access the plugin asks for and prints the command to approve it. Then select a bot in the left sidebar, open **Messenger Relay** in the right sidebar and link the relay: its URL (`http://127.0.0.1:7780` by default) and the admin token.
@@ -38,11 +38,13 @@ The panel calls `PUT /v1/connectors/{id}` on the relay. The relay writes the cha
 
 The plugin has no build step: Orca transpiles the TypeScript when it loads.
 
+The manifest, `orca-plugin.json`, is at the repository root so Orca can install from the repository; the code is in this folder. From the repository root:
+
 ```sh
 orca plugin validate .
-orca plugin test .                                    # src/*.test.ts(x) with orca/testing
+orca plugin test orca-plugin                          # orca-plugin/src/*.test.ts(x) with orca/testing
 orca plugin check .                                   # renders each scenario of src/panel.check.ts
-orca plugin dev watch . --check --shot .orca/shots    # loads the folder into Orca and reloads on save
+orca plugin dev watch . --check --shot .orca/shots    # loads the plugin into Orca and reloads on save
 ```
 
-`src/protocol.ts` declares the requests between the panel and the worker, `src/worker.ts` answers them, `src/relay.ts` calls the relay and `src/panel.tsx` draws the panel with Orca's own components. Type-check with the typings `orca plugin types .` writes to `.orca/types/` (see `scripts/typecheck-plugin.sh` in the repository root).
+`src/protocol.ts` declares the requests between the panel and the worker, `src/worker.ts` answers them, `src/relay.ts` calls the relay and `src/panel.tsx` draws the panel with Orca's own components. Type-check with the typings `orca plugin types .` writes to `.orca/types/` (`scripts/typecheck-plugin.sh`).

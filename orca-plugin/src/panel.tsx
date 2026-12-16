@@ -4,6 +4,7 @@
 import {
   atom,
   Badge,
+  Checkbox,
   Box,
   Button,
   Callout,
@@ -28,7 +29,7 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { Bot, Connector, ConnectorEdit, Preset, RelayInfo, View } from './protocol'
+import type { Bot, Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, SeenGroup, View } from './protocol'
 import { splitList } from './relay'
 
 type Feedback = { tone: 'success' | 'danger'; text: string } | null
@@ -50,6 +51,11 @@ const editing = atom<string | null>(null)
 const formPreset = atom<Preset>('telegram')
 const formAllowed = atom('')
 const formToken = atom('')
+const formGroupMode = atom<GroupMode>('off')
+/** Group ids ticked in the form. */
+const formGroups = atom<string[]>([])
+const formMoreGroups = atom('')
+const formGroupAnyone = atom(false)
 const linkUrl = atom(DEFAULT_URL)
 const linkToken = atom('')
 
@@ -113,6 +119,10 @@ function startEdit(c: Connector | null, all: readonly Connector[] = []): void {
   set(formPreset, (free ?? PRESETS[0]).value)
   set(feedback, null)
   set(formToken, '')
+  set(formGroupMode, c?.groups.mode ?? 'off')
+  set(formGroups, c?.groups.allowed ?? [])
+  set(formMoreGroups, '')
+  set(formGroupAnyone, c?.groups.senders === 'anyone')
   if (c) {
     set(formAllowed, c.allowed.join('\n'))
     set(editing, c.id)
@@ -140,16 +150,44 @@ export function newId(base: string, taken: readonly Connector[]): string {
   return `${base}-${n}`
 }
 
+/** The group fields of the form that differ from what the connector has (a new one: groups
+ *  off), so a save writes only what the owner changed. */
+function groupEdit(c: Connector | null): Pick<ConnectorEdit, 'groups' | 'allowedGroups' | 'groupSenders'> {
+  const ids = [...read(formGroups), ...splitList(read(formMoreGroups))]
+  const allowedGroups = ids.filter((id, i) => ids.indexOf(id) === i)
+  const groups = read(formGroupMode)
+  const groupSenders = read(formGroupAnyone) ? 'anyone' : 'allowed'
+  const was = c?.groups ?? { mode: 'off', allowed: [], senders: 'allowed' }
+  return {
+    ...(groups !== was.mode ? { groups } : {}),
+    ...(allowedGroups.join('\n') !== was.allowed.join('\n') ? { allowedGroups } : {}),
+    ...(groupSenders !== was.senders ? { groupSenders } : {})
+  }
+}
+
+/** Presets whose connector can take part in groups. */
+const GROUP_PRESETS: readonly (Preset | null)[] = ['telegram', 'whatsmeow']
+
+function supportsGroups(c: Connector | null, preset: Preset | null): boolean {
+  return c?.groupsSupported ?? GROUP_PRESETS.includes(preset)
+}
+
 function saveForm(bot: Bot, c: Connector | null, all: readonly Connector[]): Promise<void> {
   const token = read(formToken).trim()
   const allowed = splitList(read(formAllowed))
   if (c) {
-    return save(bot, { id: c.id, allowed, ...(token ? { token } : {}) }, 'Saved. The relay restarted its channels.')
+    const groups = supportsGroups(c, c.preset) ? groupEdit(c) : {}
+    return save(
+      bot,
+      { id: c.id, allowed, ...groups, ...(token ? { token } : {}) },
+      'Saved. The relay restarted its channels.'
+    )
   }
   const preset = PRESETS.find((p) => p.value === read(formPreset)) ?? PRESETS[0]
+  const groups = supportsGroups(null, preset.value) ? groupEdit(null) : {}
   return save(
     bot,
-    { id: newId(preset.id, all), preset: preset.value, allowed, enabled: true, ...(token ? { token } : {}) },
+    { id: newId(preset.id, all), preset: preset.value, allowed, enabled: true, ...groups, ...(token ? { token } : {}) },
     `${preset.channel === 'telegram' ? 'Telegram' : 'WhatsApp'} added. The relay restarted its channels.`
   )
 }
@@ -197,6 +235,99 @@ function stateBadge(c: Connector) {
   }
 }
 
+const GROUP_MODES: { value: GroupMode; label: string }[] = [
+  { value: 'off', label: 'Not in groups' },
+  { value: 'mentions', label: 'Only when mentioned or replied to' },
+  { value: 'all', label: 'Every message' }
+]
+
+function groupsText(c: Connector): string {
+  const { mode, allowed, senders } = c.groups
+  if (mode === 'off') return 'Off'
+  const names = allowed.map((id) => c.seenGroups?.find((g) => g.id === id)?.name ?? id)
+  const how = mode === 'all' ? 'every message' : 'when mentioned'
+  const who = senders === 'anyone' ? 'anyone' : 'allowed people'
+  return names.length === 0 ? `No group allowed yet (${how})` : `${names.join(', ')} (${how}, ${who})`
+}
+
+/** The groups to offer: those allowed and those the bot got messages from, newest first. */
+function groupChoices(c: Connector | null): SeenGroup[] {
+  const seen = c?.seenGroups ?? []
+  const missing = (c?.groups.allowed ?? [])
+    .filter((id) => !seen.some((g) => g.id === id))
+    .map((id) => ({ id, lastSeen: 0 }))
+  return [...seen, ...missing]
+}
+
+function GroupFields({ c, telegram }: { c: Connector | null; telegram: boolean }) {
+  const disabled = read(busy)
+  const mode = read(formGroupMode)
+  const ticked = read(formGroups)
+  const choices = groupChoices(c)
+  return (
+    <Stack gap="sm">
+      <Select
+        label="Groups"
+        value={mode}
+        options={GROUP_MODES}
+        disabled={disabled}
+        onChange={(v) => set(formGroupMode, v as GroupMode)}
+      />
+      {mode !== 'off' && (
+        <Stack gap="sm">
+          {choices.length === 0 ? (
+            <Text muted size="sm">
+              Add the bot to a group and send a message there: the group then shows up here.
+            </Text>
+          ) : (
+            <Field label="Allowed groups" description="The bot reads and answers only in the groups ticked here.">
+              <Stack gap="xs">
+                {choices.map((g) => (
+                  <Checkbox
+                    key={g.id}
+                    label={g.name ?? g.id}
+                    {...(g.name ? { description: g.id } : {})}
+                    checked={ticked.includes(g.id)}
+                    disabled={disabled}
+                    onChange={(on) =>
+                      set(formGroups, on ? [...ticked, g.id] : ticked.filter((id) => id !== g.id))
+                    }
+                  />
+                ))}
+              </Stack>
+            </Field>
+          )}
+          <Field
+            label="Other group ids"
+            description={telegram ? 'One per line; Telegram group ids are negative numbers.' : 'One per line, ending in @g.us.'}
+          >
+            <Textarea
+              label="Other group ids"
+              labelHidden
+              rows={2}
+              value={read(formMoreGroups)}
+              disabled={disabled}
+              onChange={(v) => set(formMoreGroups, v)}
+            />
+          </Field>
+          <Checkbox
+            label="Anyone in these groups can talk to the bot"
+            description="Off: only the people allowed above."
+            checked={read(formGroupAnyone)}
+            disabled={disabled}
+            onChange={(on) => set(formGroupAnyone, on)}
+          />
+          {telegram && mode === 'all' && (
+            <Text muted size="sm">
+              To read every message, turn off the bot's privacy mode with /setprivacy in @BotFather.
+            </Text>
+          )}
+        </Stack>
+      )}
+    </Stack>
+  )
+}
+
 function whoText(c: Connector): string {
   if (c.allowed.length === 0) return 'Nobody yet'
   return c.allowed.join(', ')
@@ -238,6 +369,7 @@ function ConnectorEditor({ bot, connector, all }: { bot: Bot; connector: Connect
           onChange={(v) => set(formAllowed, v)}
         />
       </Field>
+      {supportsGroups(connector, preset) && <GroupFields c={connector} telegram={telegram} />}
       {telegram && (
         <Field
           label="Bot token"
@@ -307,6 +439,7 @@ function ConnectorCard({ bot, relay, c }: { bot: Bot; relay: RelayInfo; c: Conne
             <KeyValue
               items={[
                 { label: 'Who can talk', value: whoText(c) },
+                ...(supportsGroups(c, c.preset) ? [{ label: 'Groups', value: groupsText(c) }] : []),
                 ...(c.preset === 'telegram'
                   ? [{ label: 'Bot token', value: c.secrets.token ? 'Saved' : 'Missing' }]
                   : []),

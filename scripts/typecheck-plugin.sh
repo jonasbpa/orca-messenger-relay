@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Type-checks the Orca plugin (orca-plugin/) against the typings the installed Orca CLI ships and
+# Type-checks the Orca plugin (orca-plugin.json at the root, code in orca-plugin/) against the typings the installed Orca CLI ships and
 # Node's. Needs the Orca CLI (`orca`, or `orca-ide` from the Linux package: set ORCA=orca-ide) and
 # npm. TypeScript is installed into a temporary folder, never into the repository.
 set -euo pipefail
@@ -8,7 +8,7 @@ ORCA="${ORCA:-orca}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 tools="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/orca-relay-plugin-typecheck"
 
-cd "$root/orca-plugin"
+cd "$root"
 # .orca/types is not committed: the installed Orca writes the typings it ships.
 "$ORCA" plugin types . --json > /dev/null
 npm install --prefix "$tools" --no-save --no-audit --no-fund --silent typescript@5.9.3 @types/node@24.10.1

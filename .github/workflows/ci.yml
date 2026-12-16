@@ -155,11 +155,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "$RUNNER_TEMP/$deb"
 
+      # The manifest is at the repository root (so `orca plugin install <owner>/<repo>` works);
+      # the plugin's code and tests are in orca-plugin/.
       - name: Validate, test and check the plugin
-        working-directory: orca-plugin
         run: |
           orca-ide plugin validate . --json
-          orca-ide plugin test . --json
+          orca-ide plugin test orca-plugin --json
           orca-ide plugin check . --json > "$RUNNER_TEMP/check.json" || { cat "$RUNNER_TEMP/check.json"; exit 1; }
 
       - name: Type-check the plugin
