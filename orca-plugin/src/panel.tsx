@@ -108,7 +108,9 @@ function linkRelay(bot: Bot): Promise<void> {
   }, 'Relay linked.')
 }
 
-function startEdit(c: Connector | null): void {
+function startEdit(c: Connector | null, all: readonly Connector[] = []): void {
+  const free = PRESETS.find((p) => !all.some((x) => x.enabled && x.channel === p.channel))
+  set(formPreset, (free ?? PRESETS[0]).value)
   set(feedback, null)
   set(formToken, '')
   if (c) {
@@ -129,7 +131,16 @@ function save(bot: Bot, edit: Omit<ConnectorEdit, 'botId'>, done: string): Promi
   }, done)
 }
 
-function saveForm(bot: Bot, c: Connector | null): Promise<void> {
+/** The preset's usual id, or a free variant when a connector already has it. */
+export function newId(base: string, taken: readonly Connector[]): string {
+  const used = new Set(taken.map((c) => c.id.toLowerCase()))
+  if (!used.has(base)) return base
+  let n = 2
+  while (used.has(`${base}-${n}`)) n++
+  return `${base}-${n}`
+}
+
+function saveForm(bot: Bot, c: Connector | null, all: readonly Connector[]): Promise<void> {
   const token = read(formToken).trim()
   const allowed = splitList(read(formAllowed))
   if (c) {
@@ -138,7 +149,7 @@ function saveForm(bot: Bot, c: Connector | null): Promise<void> {
   const preset = PRESETS.find((p) => p.value === read(formPreset)) ?? PRESETS[0]
   return save(
     bot,
-    { id: preset.id, preset: preset.value, allowed, enabled: true, ...(token ? { token } : {}) },
+    { id: newId(preset.id, all), preset: preset.value, allowed, enabled: true, ...(token ? { token } : {}) },
     `${preset.channel === 'telegram' ? 'Telegram' : 'WhatsApp'} added. The relay restarted its channels.`
   )
 }
@@ -191,7 +202,7 @@ function whoText(c: Connector): string {
   return c.allowed.join(', ')
 }
 
-function ConnectorEditor({ bot, connector }: { bot: Bot; connector: Connector | null }) {
+function ConnectorEditor({ bot, connector, all }: { bot: Bot; connector: Connector | null; all: readonly Connector[] }) {
   const preset = connector?.preset ?? read(formPreset)
   const telegram = preset === 'telegram'
   const disabled = read(busy)
@@ -201,7 +212,11 @@ function ConnectorEditor({ bot, connector }: { bot: Bot; connector: Connector | 
         <Select
           label="Channel"
           value={read(formPreset)}
-          options={PRESETS.map((p) => ({ value: p.value, label: p.label }))}
+          options={PRESETS.map((p) => {
+            // One enabled connector per channel: turn the other one off first.
+            const busyChannel = all.some((c) => c.enabled && c.channel === p.channel)
+            return { value: p.value, label: busyChannel ? `${p.label} (already on)` : p.label, disabled: busyChannel }
+          })}
           disabled={disabled}
           onChange={(v) => set(formPreset, v as Preset)}
         />
@@ -244,7 +259,7 @@ function ConnectorEditor({ bot, connector }: { bot: Bot; connector: Connector | 
         </Field>
       )}
       <Row gap="xs">
-        <Button variant="solid" tone="accent" disabled={disabled} onPress={() => saveForm(bot, connector)}>
+        <Button variant="solid" tone="accent" disabled={disabled} onPress={() => saveForm(bot, connector, all)}>
           {connector ? 'Save' : 'Add channel'}
         </Button>
         <Button variant="ghost" disabled={disabled} onPress={() => set(editing, null)}>
@@ -286,7 +301,7 @@ function ConnectorCard({ bot, relay, c }: { bot: Bot; relay: RelayInfo; c: Conne
           </Text>
         )}
         {open ? (
-          <ConnectorEditor bot={bot} connector={c} />
+          <ConnectorEditor bot={bot} connector={c} all={relay.connectors} />
         ) : (
           <Stack gap="xs">
             <KeyValue
@@ -436,12 +451,12 @@ function LinkedView({ v }: { v: Linked }) {
           ))}
           {adding ? (
             <Card title="Add a channel">
-              <ConnectorEditor bot={bot} connector={null} />
+              <ConnectorEditor bot={bot} connector={null} all={relay.connectors} />
             </Card>
           ) : (
             relay.editable && (
               <Row>
-                <Button variant="outline" icon="add" disabled={read(busy)} onPress={() => startEdit(null)}>
+                <Button variant="outline" icon="add" disabled={read(busy)} onPress={() => startEdit(null, relay.connectors)}>
                   Add channel
                 </Button>
               </Row>

@@ -116,6 +116,29 @@ test('adds a WhatsApp channel from its preset', async () => {
   ])
 })
 
+test('a second WhatsApp channel gets a free id and the channel in use is marked', async () => {
+  const edits: ConnectorEdit[] = []
+  const whatsapp = telegram({ id: 'whatsapp', kind: 'external', channel: 'whatsapp', preset: 'whatsmeow', enabled: false })
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView({ relay: relayInfo([telegram(), whatsapp]) }),
+      'relay.saveConnector': (edit) => {
+        edits.push(edit)
+        return linkedView()
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.press({ text: 'Add channel' })
+  // Telegram is on, so the form starts on WhatsApp.
+  assert.equal(panel.valueOf({ label: 'Channel' }), 'whatsmeow')
+  assert.ok(shows(panel, 'Telegram (already on)'))
+  await panel.select({ label: 'Channel' }, 'whatsapp-rust')
+  await panel.press({ role: 'button', text: 'Add channel' })
+  assert.equal(edits[0].id, 'whatsapp-2')
+  assert.equal(edits[0].preset, 'whatsapp-rust')
+})
+
 test('channels set by the environment cannot be edited; worker errors are shown', async () => {
   const host = mockHost({
     requests: {

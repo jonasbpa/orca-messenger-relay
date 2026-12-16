@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-use crate::config::{self, Config, ConnectorConfig, Env};
+use crate::config::{self, Config, ConnectorConfig};
 
 /// A connector the API can add: what it writes to `relay.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,11 +274,13 @@ pub fn write(config: &Config, id: &str, edit: &Edit) -> Result<(), EditError> {
             "connector {id} is set by RELAY_* variables (environment or .env); change it there"
         )));
     }
+    // A linked relay.toml stays a link: its target is what gets replaced.
+    let file = &std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let text = std::fs::read_to_string(file)
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
     let next = apply(&text, id, edit, existing)?;
-    // The same checks as at start (secrets from the environment are not needed for them).
-    config::parse(&next, file, &Env::new(), &config.base_dir).map_err(|e| {
+    // The same checks as at start, with the connector variables the relay runs with.
+    config::parse(&next, file, &config.connector_env.0, &config.base_dir).map_err(|e| {
         let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
         EditError::Invalid(e)
     })?;
@@ -338,6 +340,7 @@ pub fn read_only(config: &Config) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Env;
 
     const TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
 
@@ -429,6 +432,23 @@ settings = { allowed = ["15550100"] }
             Err(EditError::Invalid("preset: needed to add a connector".into()))
         );
         assert!(apply("", "x", &Edit { preset: Some("sh".into()), ..Edit::default() }, None).is_err());
+    }
+
+    #[test]
+    fn a_new_connector_does_not_swallow_later_tables() {
+        let text = "[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n\n[transcription]\necho = false\n";
+        let edit = Edit {
+            preset: Some("whatsmeow".into()),
+            allowed: Some(vec!["15550100".into()]),
+            ..Edit::default()
+        };
+        let out = apply(text, "whatsapp", &edit, None).unwrap();
+        let parsed: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(parsed["transcription"]["echo"].as_bool(), Some(false));
+        let list = parsed["connector"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1]["settings"]["allowed"].as_array().unwrap().len(), 1);
+        assert!(list[0].get("settings").is_none());
     }
 
     #[test]
