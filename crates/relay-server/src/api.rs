@@ -449,7 +449,7 @@ async fn edit_connector(
     guard(&core, &headers, Scope::Config)?;
     // serde's message can quote a value (a token sent with the wrong type): only an unknown
     // field is named.
-    let edit: crate::manage::Edit = serde_json::from_slice(&body).map_err(|e| {
+    let edit: crate::manage::Edit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
@@ -508,7 +508,7 @@ async fn edit_settings(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    let edit: crate::manage::SettingsEdit = serde_json::from_slice(&body).map_err(|e| {
+    let edit: crate::manage::SettingsEdit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
