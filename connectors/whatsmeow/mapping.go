@@ -62,8 +62,9 @@ func mapMessage(evt *events.Message, phone string, allowed map[string]struct{}, 
 	}
 	sender := phone
 	if sender == "" {
-		// A group member whose number is not known (LID only): never in the allowlist.
-		sender = info.Sender.User
+		// A group member whose number is not known (LID only): marked so it can never match a
+		// phone number in the allowlist.
+		sender = "lid:" + info.Sender.User
 	}
 	msg := inboundMessage{
 		ID:         info.ID,

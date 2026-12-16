@@ -204,7 +204,7 @@ func TestMapGroups(t *testing.T) {
 		ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String("Q"), Participant: proto.String(ownJID.String())},
 	}})
 	m, _ = mapMessage(reply, "", allowed, own, true)
-	if !m.msg.Mentioned || m.msg.Quoted == nil || m.msg.Quoted.From != "bot" || m.msg.Sender != member.User {
+	if !m.msg.Mentioned || m.msg.Quoted == nil || m.msg.Quoted.From != "bot" || m.msg.Sender != "lid:"+member.User {
 		t.Fatalf("reply to the bot: %+v", m.msg)
 	}
 	other := groupEvent(&waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{

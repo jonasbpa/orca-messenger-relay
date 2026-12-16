@@ -22,6 +22,8 @@ command = ["whatsmeow-connector"]
 allowed = ["15551234567"]       # who may talk to the bot (digits with country code)
 # pairPhone = "15557654321"     # pair with a code instead of a QR code
 # db = "whatsapp.db"            # session file (default: <state dir>/connectors/<id>/whatsapp.db)
+# groups = "mentions"           # off (default), mentions or all: see docs/reference.md (Groups)
+# allowedGroups = ["120363000000000000@g.us"]
 ```
 
 The old `RELAY_ALLOWED_NUMBERS` and `RELAY_WA_DB` variables configure it too. Pair with `orca-relay pair whatsapp` (QR code, or the code when `pairPhone` is set).
