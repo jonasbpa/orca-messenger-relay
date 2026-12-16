@@ -1,20 +1,38 @@
 // `orca plugin check` renders the panel once per scenario, each with a stand-in worker answer.
 import { defineCheck } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
-import type { View } from './protocol'
+import type { RelayInfo, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
-const linked = (relay: View extends infer V ? (V extends { relay: infer R } ? R : never) : never, error: string | null = null): View => ({
+const setup = (over: Partial<Setup> = {}): Setup => ({
+  binary: '/home/u/.local/bin/orca-relay',
+  version: '0.3.0',
+  canInstall: true,
+  candidates: [],
+  ...over
+})
+const linked = (relay: RelayInfo | null, error: string | null = null): View => ({
   focus: 'bot',
   bot,
-  link: { url: 'http://127.0.0.1:7780' },
+  link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'service', running: relay !== null },
   relay,
-  error
+  error,
+  setup: setup()
 })
 
 export default defineCheck({
   noBot: { requests: { 'relay.view': { focus: 'none' } } },
-  notLinked: { requests: { 'relay.view': { focus: 'bot', bot, link: null } } },
+  notInstalled: { requests: { 'relay.view': { focus: 'bot', bot, link: null, setup: setup({ binary: null }) } } },
+  notLinked: {
+    requests: {
+      'relay.view': {
+        focus: 'bot',
+        bot,
+        link: null,
+        setup: setup({ candidates: [{ url: 'http://127.0.0.1:7790', botName: 'The bot', version: '0.3.0' }] })
+      }
+    }
+  },
   linked: {
     requests: {
       'relay.view': linked(
@@ -36,5 +54,5 @@ export default defineCheck({
       )
     }
   },
-  offline: { requests: { 'relay.view': linked(null, 'The relay does not answer at http://127.0.0.1:7780. Is it running?') } }
+  stopped: { requests: { 'relay.view': linked(null) } }
 })

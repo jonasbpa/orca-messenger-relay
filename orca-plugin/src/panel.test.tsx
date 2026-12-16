@@ -2,17 +2,26 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import { ADMIN, BOT_TOKEN, relayInfo, telegram } from './fake-relay'
 import * as panelModule from './panel'
-import type { ConnectorEdit, View } from './protocol'
+import type { ConnectorEdit, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
+const setup = (over: Partial<Setup> = {}): Setup => ({
+  binary: '/home/u/.local/bin/orca-relay',
+  version: '0.3.0',
+  canInstall: true,
+  candidates: [],
+  ...over
+})
 const linkedView = (over: Partial<Extract<View, { relay: unknown }>> = {}): View => ({
   focus: 'bot',
   bot,
-  link: { url: 'http://127.0.0.1:7780' },
+  link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: null, running: true },
   relay: relayInfo([telegram()]),
   error: null,
+  setup: setup(),
   ...over
 })
+const unlinked = (over: Partial<Setup> = {}): View => ({ focus: 'bot', bot, link: null, setup: setup(over) })
 
 /** Whether the drawn tree shows this text anywhere (titles and values included). */
 const shows = (p: TestPanel, text: string) => JSON.stringify(p.tree()).includes(text)
@@ -30,26 +39,130 @@ test('outside a bot it only asks to select one', async () => {
   assert.deepEqual(panel.errors, [])
 })
 
-test('links a relay and never keeps the token in the form', async () => {
-  let sent: { botId: string; url: string; token: string } | undefined
+test('a bot without a relay: install, then set up in the chosen mode', async () => {
+  const asked: unknown[] = []
+  let view = unlinked({ binary: null })
   const host = mockHost({
     requests: {
-      'relay.view': { focus: 'bot', bot, link: null },
-      'relay.link': (input) => {
-        sent = input
+      'relay.view': () => view,
+      'relay.install': (input) => {
+        asked.push(['install', input])
+        view = unlinked()
+        return view
+      },
+      'relay.create': (input) => {
+        asked.push(['create', input])
+        return linkedView({ link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'orca', running: true } })
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(shows(panel, 'Nova has no relay yet'))
+  await panel.press({ text: 'Install relay' })
+  assert.deepEqual(asked, [['install', { botId: 'bot-1' }]])
+  assert.ok(shows(panel, 'Set up a relay for Nova'))
+  assert.equal(panel.valueOf({ label: 'How it runs' }), 'service')
+  await panel.select({ label: 'How it runs' }, 'orca')
+  await panel.press({ text: 'Set up relay' })
+  assert.deepEqual(asked[1], ['create', { botId: 'bot-1', mode: 'orca' }])
+  assert.ok(shows(panel, 'Runs inside Orca.'))
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+})
+
+test('one click links a relay already running on this computer', async () => {
+  let paired: unknown
+  const host = mockHost({
+    requests: {
+      'relay.view': unlinked({ candidates: [{ url: 'http://127.0.0.1:7790', botName: 'The bot', version: '0.3.0' }] }),
+      'relay.pair': (input) => {
+        paired = input
         return linkedView()
       }
     }
   })
   panel = await mount(panelModule, { host })
-  assert.ok(shows(panel, 'No relay linked to Nova'))
+  await panel.press({ role: 'button', text: /The bot/ })
+  assert.deepEqual(paired, { botId: 'bot-1', url: 'http://127.0.0.1:7790' })
+  assert.ok(panel.find({ text: 'Relay linked to Nova.' }))
+})
+
+test('links a relay on another machine and never keeps the token in the form', async () => {
+  let sent: { botId: string; url: string; token: string } | undefined
+  const host = mockHost({
+    requests: {
+      'relay.view': unlinked(),
+      'relay.linkRemote': (input) => {
+        sent = input
+        return linkedView({ link: { url: 'https://relay.example.internal:7780', kind: 'remote', mode: null, running: true } })
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.toggle({ label: 'Relay on another machine' })
+  await panel.type({ label: 'Relay URL' }, 'https://relay.example.internal:7780', { replace: true })
   await panel.type({ label: 'Admin token' }, ADMIN)
   await panel.press({ text: 'Link relay' })
-  assert.deepEqual(sent, { botId: 'bot-1', url: 'http://127.0.0.1:7780', token: ADMIN })
-  assert.ok(panel.find({ text: 'Relay linked.' }))
+  assert.deepEqual(sent, { botId: 'bot-1', url: 'https://relay.example.internal:7780', token: ADMIN })
   assert.ok(shows(panel, 'Telegram'))
   assert.ok(!JSON.stringify(panel.tree()).includes(ADMIN))
   assert.deepEqual(panel.refusals, [])
+})
+
+test('switches how a relay set up by the panel runs, and stops it', async () => {
+  const asked: unknown[] = []
+  const managed = (mode: 'orca' | 'service', running = true) =>
+    linkedView({ link: { url: 'http://127.0.0.1:7781', kind: 'local', mode, running } })
+  const host = mockHost({
+    requests: {
+      'relay.view': managed('orca'),
+      'relay.setMode': (input) => {
+        asked.push(input)
+        return managed('service')
+      },
+      'relay.stop': (input) => {
+        asked.push(input)
+        return managed('service', false)
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.toggle({ label: 'Relay' })
+  await panel.select({ label: 'How it runs' }, 'service')
+  assert.ok(shows(panel, 'Runs at logon as a service.'))
+  await panel.press({ text: 'Stop' })
+  assert.deepEqual(asked, [{ botId: 'bot-1', mode: 'service' }, { botId: 'bot-1' }])
+})
+
+test('pastes the webhook once; it is never shown back', async () => {
+  let saved: unknown
+  const info = relayInfo([telegram()])
+  info.webhook.configured = false
+  info.settings.webhookUrl = false
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView({ relay: info }),
+      'relay.saveSettings': (input) => {
+        saved = input
+        return linkedView()
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.type({ label: 'Webhook URL' }, 'https://hooks.example.invalid/x')
+  await panel.type({ label: 'Signing secret' }, 'whsec_dGVzdA==')
+  await panel.press({ text: 'Save webhook' })
+  assert.deepEqual(saved, { botId: 'bot-1', webhookUrl: 'https://hooks.example.invalid/x', webhookSigningKey: 'whsec_dGVzdA==' })
+  assert.ok(!shows(panel, 'hooks.example.invalid'))
+})
+
+test('a change the worker reports refreshes the panel', async () => {
+  let calls = 0
+  const host = mockHost({ requests: { 'relay.view': () => (calls++, linkedView()) } })
+  panel = await mount(panelModule, { host })
+  const before = calls
+  await panel.post('relay.changed', {})
+  assert.ok(calls > before)
 })
 
 test('shows channels and edits the allowlist and token', async () => {
@@ -65,7 +178,7 @@ test('shows channels and edits the allowlist and token', async () => {
   })
   panel = await mount(panelModule, { host })
   assert.ok(panel.find({ text: 'Connected' }))
-  assert.ok(panel.find({ text: 'Relay online' }))
+  assert.ok(panel.find({ text: 'Relay running' }))
   await panel.press({ text: 'Edit' })
   await panel.type({ label: 'Telegram user ids' }, '42\n7', { replace: true })
   await panel.type({ label: 'Bot token' }, BOT_TOKEN)
@@ -217,6 +330,6 @@ test('channels set by the environment cannot be edited; worker errors are shown'
   panel = await mount(panelModule, {
     host: mockHost({ requests: { 'relay.view': linkedView({ relay: null, error: 'The relay does not answer.' }) } })
   })
-  assert.ok(panel.find({ text: 'Relay offline' }))
+  assert.ok(panel.find({ text: 'Relay not answering' }))
   assert.ok(panel.find({ text: 'The relay does not answer.' }))
 })

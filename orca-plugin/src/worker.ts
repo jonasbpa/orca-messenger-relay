@@ -1,38 +1,75 @@
-// The plugin's worker: finds the Orca bot selected in the left sidebar, keeps which relay serves
-// each bot (its URL in storage, its admin token in Orca's encrypted secrets) and talks to that
-// relay's admin API. The panel never sees the admin token or a bot token.
-import { readFile } from 'node:fs/promises'
+// The plugin's worker. It finds the Orca bot selected in the left sidebar and that bot's relay:
+// a relay on this machine says which bot it serves in its discovery file (no URL or token is
+// typed), one on another machine is linked by URL and admin token (kept in Orca's secrets). It
+// sets relays up and runs them as a logon service or inside Orca, follows their events to keep
+// the panels and the status bar current, and never hands a token to the panel.
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Bot, ConnectorEdit, SettingsEdit, View } from './protocol'
+import { follow } from './events'
 import {
-  checkToken,
-  connectors,
-  type Fetch,
-  RelayError,
-  relayUrl,
-  saveConnector,
-  saveSettings,
-  waitForRestart
-} from './relay'
+  createRelay,
+  findBinary,
+  installBinary,
+  installService,
+  instances,
+  releaseTarget,
+  startService,
+  stopRunning,
+  stopService,
+  Supervisor,
+  uninstallService,
+  type Instance,
+  type Managed
+} from './local'
+import type { Bot, ConnectorEdit, LinkInfo, SettingsEdit, Setup, View } from './protocol'
+import { checkToken, connectors, RelayError, relayUrl, saveConnector, saveSettings, waitForRestart } from './relay'
+import { pathsOf, realSys, type Sys } from './system'
 
-/** Storage: `{ [botId]: { url } }`. */
-const LINKS = 'links'
+/** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
+const REMOTE = 'links'
+/** Storage: relays the plugin set up, `{ [botId]: Managed }`. */
+const MANAGED = 'managed'
 const tokenKey = (botId: string) => `admin-token:${botId}`
+const STATUS_ITEM = 'relay'
 
-type Links = Record<string, { url: string }>
 type Focus = { kind: 'bot'; bot: Bot } | { kind: 'none' } | { kind: 'unknown'; reason: string }
+type Reach = { url: string; token: string; kind: 'local' | 'remote'; instance?: Instance }
 
 /** Test seams. */
-export const deps: { fetch: Fetch; readFile: (path: string) => Promise<string>; restartWait?: Parameters<typeof waitForRestart>[3] } = {
-  fetch: (url, init) => fetch(url, init),
-  readFile: (path) => readFile(path, 'utf8')
+export const deps: {
+  sys: Sys
+  version: string | null
+  restartWait?: Parameters<typeof waitForRestart>[3]
+  localWaitMs: number
+} = { sys: realSys(), version: null, localWaitMs: 20000 }
+
+async function record<T>(orca: OrcaWorkerApi, key: string): Promise<Record<string, T>> {
+  const value = await orca.storage.get(key)
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, T>) : {}
 }
 
-async function links(orca: OrcaWorkerApi): Promise<Links> {
-  const value = await orca.storage.get(LINKS)
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Links) : {}
+async function setRecord<T>(orca: OrcaWorkerApi, key: string, botId: string, value: T | null): Promise<void> {
+  const { [botId]: _old, ...rest } = await record<T>(orca, key)
+  await orca.storage.set(key, (value === null ? rest : { ...rest, [botId]: value }) as never)
 }
+
+/** The plugin's own version: the relay release it installs (orca-plugin.json at the root). */
+async function pluginVersion(): Promise<string> {
+  if (deps.version) return deps.version
+  let version = '0.0.0'
+  try {
+    const here = decodeURIComponent(new URL('.', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+    const manifest = JSON.parse(await deps.sys.readText(join(here, '..', '..', 'orca-plugin.json')))
+    if (typeof manifest.version === 'string') version = manifest.version
+  } catch {
+    // Keeps 0.0.0: installing then fails with a clear message.
+  }
+  deps.version = version
+  return version
+}
+
+const samePath = (a: string | null | undefined, b: string | null | undefined) =>
+  !!a && !!b && a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase()
 
 /**
  * Orca focuses a bot's home folder when the bot is selected; that folder holds bot.json. The
@@ -55,11 +92,11 @@ export async function focusedBot(orca: OrcaWorkerApi): Promise<Focus> {
     return { kind: 'unknown', reason: 'Orca did not list its workspaces.' }
   }
   const row = rows.find((r) => r.id === workspaceId)
-  if (!row) return { kind: 'unknown', reason: 'The focused workspace is not in Orca\'s list.' }
+  if (!row) return { kind: 'unknown', reason: "The focused workspace is not in Orca's list." }
   if (row.kind !== 'folder') return { kind: 'none' }
   let parsed: unknown
   try {
-    parsed = JSON.parse(await deps.readFile(join(row.path, 'bot.json')))
+    parsed = JSON.parse(await deps.sys.readText(pathsOf(deps.sys).join(row.path, 'bot.json')))
   } catch {
     // No bot.json (a project folder) or not JSON: not a bot.
     return { kind: 'none' }
@@ -71,85 +108,322 @@ export async function focusedBot(orca: OrcaWorkerApi): Promise<Focus> {
   return { kind: 'none' }
 }
 
-async function viewFor(orca: OrcaWorkerApi, bot: Bot): Promise<View> {
-  const link = (await links(orca))[bot.id]
-  if (!link) return { focus: 'bot', bot, link: null }
-  const token = await orca.secrets.get(tokenKey(bot.id))
-  if (!token) {
-    return { focus: 'bot', bot, link, relay: null, error: 'The admin token for this relay is missing. Link the relay again.' }
-  }
-  try {
-    return { focus: 'bot', bot, link, relay: await connectors(deps.fetch, link.url, token), error: null }
-  } catch (err) {
-    return { focus: 'bot', bot, link, relay: null, error: message(err) }
-  }
-}
-
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-async function view(orca: OrcaWorkerApi): Promise<View> {
-  const focus = await focusedBot(orca)
-  if (focus.kind === 'none') return { focus: 'none' }
-  if (focus.kind === 'unknown') return { focus: 'unknown', reason: focus.reason }
-  return viewFor(orca, focus.bot)
+class Relays {
+  private supervisor: Supervisor
+  private following = new Map<string, AbortController>()
+  private changed: ReturnType<typeof setTimeout> | null = null
+
+  constructor(private orca: OrcaWorkerApi) {
+    this.supervisor = new Supervisor(deps.sys, () => this.notify(), (l) => orca.log(l))
+  }
+
+  /** Tells open panels (and the status bar) that something changed, a few times a second at most. */
+  notify(): void {
+    if (this.changed) return
+    this.changed = setTimeout(() => {
+      this.changed = null
+      this.orca.panels.post('relay.changed', {})
+      void this.refreshStatus()
+    }, 300)
+  }
+
+  managed(): Promise<Record<string, Managed>> {
+    return record<Managed>(this.orca, MANAGED)
+  }
+
+  /** How to reach a bot's relay: the one on this machine that serves it, else a remote link. */
+  async reach(bot: Bot, live?: Instance[]): Promise<Reach | null> {
+    const all = live ?? (await instances(deps.sys))
+    const local = all.find((i) => i.orcaBotId === bot.id)
+    if (local) return { url: local.url, token: local.token, kind: 'local', instance: local }
+    const remote = (await record<{ url: string }>(this.orca, REMOTE))[bot.id]
+    const token = remote ? await this.orca.secrets.get(tokenKey(bot.id)) : null
+    if (remote && token) return { url: remote.url, token, kind: 'remote' }
+    return null
+  }
+
+  async setup(live: Instance[]): Promise<Setup> {
+    return {
+      binary: await findBinary(deps.sys),
+      version: await pluginVersion(),
+      canInstall: releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
+      candidates: live.filter((i) => !i.orcaBotId).map((i) => ({ url: i.url, botName: i.botName, version: i.version }))
+    }
+  }
+
+  async viewFor(bot: Bot): Promise<View> {
+    const live = await instances(deps.sys)
+    const setup = await this.setup(live)
+    const reach = await this.reach(bot, live)
+    const mine = (await this.managed())[bot.id]
+    if (!reach) {
+      if (!mine) return { focus: 'bot', bot, link: null, setup }
+      // Set up by the plugin, not running now.
+      const link: LinkInfo = { url: `http://127.0.0.1:${mine.port}`, kind: 'local', mode: mine.mode, running: false }
+      return { focus: 'bot', bot, link, relay: null, error: null, setup }
+    }
+    const ours = !!mine && reach.kind === 'local' && samePath(reach.instance?.configFile, mine.configFile)
+    const link: LinkInfo = { url: reach.url, kind: reach.kind, mode: ours ? mine.mode : null, running: true }
+    this.follow(reach)
+    try {
+      return { focus: 'bot', bot, link, relay: await connectors(deps.sys.fetch, reach.url, reach.token), error: null, setup }
+    } catch (err) {
+      return { focus: 'bot', bot, link: { ...link, running: false }, relay: null, error: message(err), setup }
+    }
+  }
+
+  async view(): Promise<View> {
+    const focus = await focusedBot(this.orca)
+    if (focus.kind === 'none') return { focus: 'none' }
+    if (focus.kind === 'unknown') return { focus: 'unknown', reason: focus.reason }
+    return this.viewFor(focus.bot)
+  }
+
+  /** The bot a request is about must be the one selected: the panel cannot act on another. */
+  async selected(botId: string): Promise<Bot> {
+    const focus = await focusedBot(this.orca)
+    if (focus.kind !== 'bot' || focus.bot.id !== botId) {
+      throw new RelayError('Another bot is selected now. Try again.', 'conflict')
+    }
+    return focus.bot
+  }
+
+  async binary(): Promise<string> {
+    const bin = await findBinary(deps.sys)
+    if (!bin) throw new RelayError('orca-relay is not installed: install it first.', 'conflict')
+    return bin
+  }
+
+  /** Follows a relay's events (once per relay) while the worker runs. */
+  follow(reach: Reach): void {
+    if (this.following.has(reach.url)) return
+    const stop = new AbortController()
+    this.following.set(reach.url, stop)
+    void follow(deps.sys.fetch, reach.url, reach.token, () => this.notify(), stop.signal, deps.sys.sleep).finally(
+      () => this.following.delete(reach.url)
+    )
+  }
+
+  /** Starts a relay the plugin set up, in its mode; one an earlier worker left running is stopped first. */
+  async start(botId: string, m: Managed): Promise<void> {
+    const bin = await this.binary()
+    if (m.mode === 'service') {
+      await startService(deps.sys, bin, m)
+      return
+    }
+    if (this.supervisor.running(botId)) return
+    const orphan = (await instances(deps.sys)).find((i) => samePath(i.configFile, m.configFile))
+    if (orphan && !(await stopRunning(deps.sys, orphan, m.port))) {
+      throw new RelayError(`Port ${m.port} is still taken by an earlier relay. Try again in a moment.`, 'conflict')
+    }
+    if (!orphan && !(await deps.sys.portFree(m.port))) {
+      throw new RelayError(`Another program uses port ${m.port}.`, 'conflict')
+    }
+    this.supervisor.start(botId, bin, m)
+  }
+
+  async stop(botId: string, m: Managed): Promise<void> {
+    if (m.mode === 'service') {
+      await stopService(deps.sys, await this.binary(), m)
+      return
+    }
+    await this.supervisor.stop(botId)
+  }
+
+  /** Relays the plugin runs inside Orca start with the worker. */
+  async startAll(): Promise<void> {
+    for (const [botId, m] of Object.entries(await this.managed())) {
+      if (m.mode !== 'orca') continue
+      try {
+        await this.start(botId, m)
+      } catch (err) {
+        this.orca.log(`could not start the relay of bot ${botId}: ${message(err)}`)
+      }
+    }
+    await this.refreshStatus()
+  }
+
+  async stopAll(): Promise<void> {
+    for (const stop of this.following.values()) stop.abort()
+    await this.supervisor.stopAll()
+  }
+
+  /** The status bar: how many bots' relays run, and whether a channel has a problem. */
+  async refreshStatus(): Promise<void> {
+    const live = (await instances(deps.sys)).filter((i) => i.orcaBotId)
+    const mine = Object.values(await this.managed())
+    const stopped = mine.filter((m) => !live.some((i) => samePath(i.configFile, m.configFile))).length
+    let problems = 0
+    const lines: string[] = []
+    for (const inst of live) {
+      try {
+        const info = await connectors(deps.sys.fetch, inst.url, inst.token)
+        const bad = info.connectors.filter((c) => c.enabled && c.state && !['connected', 'starting'].includes(c.state))
+        problems += bad.length
+        lines.push(`${info.botName}: ${bad.length ? bad.map((c) => `${c.id} ${c.state}`).join(', ') : 'all channels fine'}`)
+      } catch {
+        problems++
+        lines.push(`${inst.botName}: not answering`)
+      }
+    }
+    const tone = problems > 0 ? 'danger' : stopped > 0 ? 'warning' : live.length > 0 ? 'success' : 'neutral'
+    const text = `Relay ${live.length}${stopped ? ` · ${stopped} stopped` : ''}`
+    try {
+      await this.orca.host.call('statusBar.update', {
+        id: STATUS_ITEM,
+        text,
+        tone,
+        tooltip: lines.length ? lines.join('\n') : 'No relay serves a bot on this computer.'
+      })
+    } catch {
+      // Not in the desktop app.
+    }
+  }
+
+  /** Waits until the bot's relay wrote its discovery file (a start takes a few seconds). */
+  async waitForLocal(botId: string): Promise<void> {
+    for (let waited = 0; waited < deps.localWaitMs; waited += 500) {
+      if ((await instances(deps.sys)).some((i) => i.orcaBotId === botId)) return
+      await deps.sys.sleep(500)
+    }
+  }
+
+  /** Runs an edit on the selected bot's relay, then waits for the relay to restart. */
+  async edited(botId: string, run: (url: string, token: string) => Promise<void>): Promise<View> {
+    const bot = await this.selected(botId)
+    const reach = await this.reach(bot)
+    if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
+    await run(reach.url, reach.token)
+    await waitForRestart(deps.sys.fetch, reach.url, reach.token, deps.restartWait)
+    this.notify()
+    return this.viewFor(bot)
+  }
 }
 
-/** The bot a request is about must be the one selected: the panel cannot act on another. */
-async function selected(orca: OrcaWorkerApi, botId: string): Promise<Bot> {
-  const focus = await focusedBot(orca)
-  if (focus.kind !== 'bot' || focus.bot.id !== botId) {
-    throw new RelayError('Another bot is selected now. Try again.', 'conflict')
-  }
-  return focus.bot
-}
+let active: Relays | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
-  orca.panels.handle('relay.view', () => view(orca))
+  const relays = new Relays(orca)
+  active = relays
+  const managedOf = async (botId: string, what: string) => {
+    const m = (await relays.managed())[botId]
+    if (!m) throw new RelayError(`Only a relay this panel set up can be ${what} here.`, 'conflict')
+    return m
+  }
 
-  orca.panels.handle('relay.link', async ({ botId, url, token }) => {
-    const bot = await selected(orca, botId)
+  orca.panels.handle('relay.view', () => relays.view())
+
+  orca.panels.handle('relay.install', async ({ botId }) => {
+    const bot = await relays.selected(botId)
+    await installBinary(deps.sys, await pluginVersion())
+    return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.create', async ({ botId, mode }) => {
+    const bot = await relays.selected(botId)
+    if ((await relays.reach(bot)) || (await relays.managed())[bot.id]) {
+      throw new RelayError('This bot already has a relay.', 'conflict')
+    }
+    const bin = await relays.binary()
+    const taken = [
+      ...(await instances(deps.sys)).map((i) => Number(new URL(i.url).port)),
+      ...Object.values(await relays.managed()).map((m) => m.port)
+    ]
+    const m = await createRelay(deps.sys, bin, bot, mode, taken)
+    await setRecord(orca, MANAGED, bot.id, m)
+    if (mode === 'service') await installService(deps.sys, bin, m)
+    else await relays.start(bot.id, m)
+    await relays.waitForLocal(bot.id)
+    relays.notify()
+    return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.pair', async ({ botId, url }) => {
+    const bot = await relays.selected(botId)
+    const inst = (await instances(deps.sys)).find((i) => i.url === url)
+    if (!inst) throw new RelayError('That relay is not running any more.', 'conflict')
+    if (inst.orcaBotId && inst.orcaBotId !== bot.id) throw new RelayError('That relay serves another bot.', 'conflict')
+    await saveSettings(deps.sys.fetch, inst.url, inst.token, { orcaBotId: bot.id, botName: bot.name })
+    await relays.waitForLocal(bot.id)
+    relays.notify()
+    return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.linkRemote', async ({ botId, url, token }) => {
+    const bot = await relays.selected(botId)
     const base = relayUrl(url)
     const secret = checkToken(token)
     // Only a relay that accepts the token is linked.
-    await connectors(deps.fetch, base, secret)
+    await connectors(deps.sys.fetch, base, secret)
     await orca.secrets.set(tokenKey(bot.id), secret)
-    const all = await links(orca)
-    await orca.storage.set(LINKS, { ...all, [bot.id]: { url: base } })
-    orca.log(`linked a relay to bot ${bot.id}`)
-    return viewFor(orca, bot)
+    await setRecord(orca, REMOTE, bot.id, { url: base })
+    orca.log(`linked a remote relay to bot ${bot.id}`)
+    return relays.viewFor(bot)
   })
 
   orca.panels.handle('relay.unlink', async ({ botId }) => {
-    const bot = await selected(orca, botId)
-    const { [bot.id]: _gone, ...rest } = await links(orca)
-    await orca.storage.set(LINKS, rest)
+    const bot = await relays.selected(botId)
+    const reach = await relays.reach(bot)
+    if (reach?.kind === 'local') {
+      await saveSettings(deps.sys.fetch, reach.url, reach.token, { orcaBotId: '' })
+      await waitForRestart(deps.sys.fetch, reach.url, reach.token, deps.restartWait)
+    }
+    await setRecord(orca, REMOTE, bot.id, null)
     await orca.secrets.delete(tokenKey(bot.id))
-    return viewFor(orca, bot)
+    relays.notify()
+    return relays.viewFor(bot)
   })
 
-  /** Runs an edit on the selected bot's relay, then waits for the relay to restart. */
-  async function edited(botId: string, run: (url: string, token: string) => Promise<void>): Promise<View> {
-    const bot = await selected(orca, botId)
-    const link = (await links(orca))[bot.id]
-    const token = await orca.secrets.get(tokenKey(bot.id))
-    if (!link || !token) throw new RelayError('Link a relay to this bot first.', 'conflict')
-    await run(link.url, token)
-    const relay = await waitForRestart(deps.fetch, link.url, token, deps.restartWait)
-    if (!relay) {
-      return { focus: 'bot', bot, link, relay: null, error: 'Saved. The relay did not answer after its restart: check its log.' }
-    }
-    return { focus: 'bot', bot, link, relay, error: null }
-  }
+  orca.panels.handle('relay.setMode', async ({ botId, mode }) => {
+    const bot = await relays.selected(botId)
+    const m = await managedOf(bot.id, 'switched')
+    if (m.mode === mode) return relays.viewFor(bot)
+    const bin = await relays.binary()
+    await relays.stop(bot.id, m)
+    if (m.mode === 'service') await uninstallService(deps.sys, bin, m)
+    const next: Managed = { ...m, mode }
+    await setRecord(orca, MANAGED, bot.id, next)
+    if (mode === 'service') await installService(deps.sys, bin, next)
+    else await relays.start(bot.id, next)
+    await relays.waitForLocal(bot.id)
+    relays.notify()
+    return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.start', async ({ botId }) => {
+    const bot = await relays.selected(botId)
+    await relays.start(bot.id, await managedOf(bot.id, 'started'))
+    await relays.waitForLocal(bot.id)
+    relays.notify()
+    return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.stop', async ({ botId }) => {
+    const bot = await relays.selected(botId)
+    await relays.stop(bot.id, await managedOf(bot.id, 'stopped'))
+    relays.notify()
+    return relays.viewFor(bot)
+  })
 
   orca.panels.handle('relay.saveConnector', (edit: ConnectorEdit): Promise<View> => {
     const { botId, ...rest } = edit
-    return edited(botId, (url, token) => saveConnector(deps.fetch, url, token, rest))
+    return relays.edited(botId, (url, token) => saveConnector(deps.sys.fetch, url, token, rest))
   })
 
   orca.panels.handle('relay.saveSettings', (edit: SettingsEdit): Promise<View> => {
     const { botId, ...rest } = edit
-    return edited(botId, (url, token) => saveSettings(deps.fetch, url, token, rest))
+    return relays.edited(botId, (url, token) => saveSettings(deps.sys.fetch, url, token, rest))
   })
+
+  void relays.startAll()
+}
+
+/** Orca gives a stopping worker 2 s: relays run inside Orca stop with it. */
+export async function deactivate(): Promise<void> {
+  await active?.stopAll()
+  active = null
 }

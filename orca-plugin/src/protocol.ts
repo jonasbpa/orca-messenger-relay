@@ -45,16 +45,56 @@ export type RelayInfo = {
   pending: { buffered: number }
 }
 
-/** What the panel shows. The admin token is never part of it. */
+/** How a relay the plugin set up runs: as a logon service, or inside Orca (started by the plugin). */
+export type RelayMode = 'service' | 'orca'
+
+/** The relay of the selected bot. */
+export type LinkInfo = {
+  url: string
+  /** `local`: found on this machine (no token typed); `remote`: linked by URL and admin token. */
+  kind: 'local' | 'remote'
+  /** Set up by the plugin: how it runs (it can switch); `null` for a relay run some other way. */
+  mode: RelayMode | null
+  running: boolean
+}
+
+/** What the panel needs to set a relay up for a bot. */
+export type Setup = {
+  /** The orca-relay program the plugin found, or null. */
+  binary: string | null
+  /** The release the plugin installs (its own version). */
+  version: string
+  /** Whether a release build exists for this machine. */
+  canInstall: boolean
+  /** Relays running on this machine that serve no bot yet: one click links one. */
+  candidates: { url: string; botName: string; version: string }[]
+}
+
+/** What the panel shows. No token is ever part of it. */
 export type View =
   | { focus: 'none' }
   | { focus: 'unknown'; reason: string }
-  | { focus: 'bot'; bot: Bot; link: null }
-  | { focus: 'bot'; bot: Bot; link: { url: string }; relay: RelayInfo | null; error: string | null }
+  | { focus: 'bot'; bot: Bot; link: null; setup: Setup }
+  | { focus: 'bot'; bot: Bot; link: LinkInfo; relay: RelayInfo | null; error: string | null; setup: Setup }
 
-export type RelaySettings = { echo: boolean; quietMs: number; envManaged: string[] }
+export type RelaySettings = {
+  echo: boolean
+  quietMs: number
+  envManaged: string[]
+  /** Whether the webhook URL and its signing secret are set (never their values). */
+  webhookUrl: boolean
+  webhookSigned: boolean
+}
 
-export type SettingsEdit = { botId: string; echo?: boolean; quietMs?: number }
+export type SettingsEdit = {
+  botId: string
+  echo?: boolean
+  quietMs?: number
+  orcaBotId?: string
+  botName?: string
+  webhookUrl?: string
+  webhookSigningKey?: string
+}
 
 export type ConnectorEdit = {
   botId: string
@@ -69,17 +109,33 @@ export type ConnectorEdit = {
   groupSenders?: 'allowed' | 'anyone'
 }
 
+type BotInput = { botId: string }
+
 declare module 'orca' {
   interface PluginRequests {
-    /** The selected bot, its linked relay and the relay's channels. */
+    /** The selected bot, its relay and the relay's channels. */
     'relay.view': { output: View }
-    /** Links a relay to a bot after checking the URL and admin token against it. */
-    'relay.link': { input: { botId: string; url: string; token: string }; output: View }
-    /** Forgets a bot's relay (the relay itself is not touched). */
-    'relay.unlink': { input: { botId: string }; output: View }
+    /** Downloads orca-relay (checked against its release's SHA-256) when it is missing. */
+    'relay.install': { input: BotInput; output: View }
+    /** Sets up a new relay for the bot and starts it in the chosen mode. */
+    'relay.create': { input: BotInput & { mode: RelayMode }; output: View }
+    /** Links a relay running on this machine to the bot (no token typed). */
+    'relay.pair': { input: BotInput & { url: string }; output: View }
+    /** Links a relay on another machine by its URL and admin token. */
+    'relay.linkRemote': { input: BotInput & { url: string; token: string }; output: View }
+    /** Unlinks the bot's relay (the relay keeps running). */
+    'relay.unlink': { input: BotInput; output: View }
+    /** Switches how a relay the plugin set up runs; same relay, same configuration. */
+    'relay.setMode': { input: BotInput & { mode: RelayMode }; output: View }
+    'relay.start': { input: BotInput; output: View }
+    'relay.stop': { input: BotInput; output: View }
     /** Adds or changes a channel on the bot's relay, then waits for the relay to come back. */
     'relay.saveConnector': { input: ConnectorEdit; output: View }
     /** Changes relay-wide behavior, then waits for the relay to come back. */
     'relay.saveSettings': { input: SettingsEdit; output: View }
+  }
+  interface PluginPanelEvents {
+    /** Something about a relay changed (state, settings, a new group): ask for the view again. */
+    'relay.changed': Record<string, never>
   }
 }

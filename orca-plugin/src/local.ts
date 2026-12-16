@@ -1,0 +1,285 @@
+// Relays on this machine: the ones running (their discovery files), the orca-relay program
+// (found, or downloaded from the project's releases and checked), and the relays the plugin
+// set up itself, run either as a logon service or inside Orca by the worker.
+import type { Bot, RelayMode } from './protocol'
+import { RelayError } from './relay'
+import { pathsOf, relayPaths, type Child, type Sys } from './system'
+
+const REPO = 'jonasbpa/orca-messenger-relay'
+
+/** A relay that is running on this machine, from its discovery file. */
+export type Instance = {
+  url: string
+  token: string
+  pid: number
+  version: string
+  botName: string
+  orcaBotId: string | null
+  configFile: string | null
+}
+
+/** A relay the plugin set up for a bot. */
+export type Managed = {
+  instance: string
+  configFile: string
+  port: number
+  mode: RelayMode
+}
+
+const exe = (sys: Pick<Sys, 'platform'>, name: string) => (sys.platform === 'win32' ? `${name}.exe` : name)
+
+/** The running relays: discovery files whose relay answers. */
+export async function instances(sys: Sys): Promise<Instance[]> {
+  const { join } = pathsOf(sys)
+  const dir = relayPaths(sys).discoveryDir
+  const found: Instance[] = []
+  for (const name of await sys.list(dir)) {
+    if (!/^relay-\d+\.json$/.test(name)) continue
+    let v: Record<string, unknown>
+    try {
+      v = JSON.parse(await sys.readText(join(dir, name))) as Record<string, unknown>
+    } catch {
+      continue
+    }
+    if (typeof v.url !== 'string' || typeof v.token !== 'string') continue
+    // A file left by a crash names a relay that no longer answers.
+    try {
+      const res = await sys.fetch(`${v.url}/healthz`, { signal: AbortSignal.timeout(1500) })
+      if (!res.ok) continue
+    } catch {
+      continue
+    }
+    found.push({
+      url: v.url,
+      token: v.token,
+      pid: typeof v.pid === 'number' ? v.pid : 0,
+      version: typeof v.version === 'string' ? v.version : '',
+      botName: typeof v.botName === 'string' ? v.botName : '',
+      orcaBotId: typeof v.orcaBotId === 'string' ? v.orcaBotId : null,
+      configFile: typeof v.configFile === 'string' ? v.configFile : null
+    })
+  }
+  return found
+}
+
+/** The orca-relay program: in the folder the plugin installs to, else on PATH. */
+export async function findBinary(sys: Sys): Promise<string | null> {
+  const { join } = pathsOf(sys)
+  const own = join(relayPaths(sys).binDir, exe(sys, 'orca-relay'))
+  if (await sys.exists(own)) return own
+  const r = await sys.run(sys.platform === 'win32' ? 'where' : 'which', ['orca-relay'], 5000)
+  const line = r.code === 0 ? r.stdout.split(/\r?\n/).find((l) => l.trim()) : undefined
+  return line ? line.trim() : null
+}
+
+/** The release archive's target for this machine, or null when there is none. */
+export function releaseTarget(platform: string, arch: string): { target: string; ext: string } | null {
+  const a = arch === 'x64' ? 'x86_64' : arch === 'arm64' ? 'aarch64' : null
+  if (!a) return null
+  if (platform === 'win32') return { target: `${a}-pc-windows-msvc`, ext: 'zip' }
+  if (platform === 'darwin') return { target: `${a}-apple-darwin`, ext: 'tar.gz' }
+  if (platform === 'linux') return { target: `${a}-unknown-linux-gnu`, ext: 'tar.gz' }
+  return null
+}
+
+type ReleaseAsset = { name: string; browser_download_url: string; digest?: string | null }
+
+/**
+ * Downloads orca-relay and the whatsmeow connector from the project's release `v<version>`,
+ * checks the archive against the SHA-256 GitHub records for it, and puts both programs in the
+ * plugin's program folder (on Windows also added to the user's PATH, so Orca's agents find
+ * `orca-relay mcp` after Orca restarts).
+ */
+export async function installBinary(sys: Sys, version: string): Promise<string> {
+  const { join } = pathsOf(sys)
+  const t = releaseTarget(sys.platform, sys.arch)
+  if (!t) throw new RelayError(`No orca-relay build for ${sys.platform} ${sys.arch}.`)
+  const tag = `v${version}`
+  const res = await sys.fetch(`https://api.github.com/repos/${REPO}/releases/tags/${tag}`, {
+    headers: { accept: 'application/vnd.github+json' }
+  })
+  if (!res.ok) throw new RelayError(`Could not read the release ${tag} (HTTP ${res.status}).`)
+  const release = (await res.json()) as { assets?: ReleaseAsset[] }
+  const name = `orca-relay-${version}-${t.target}.${t.ext}`
+  const asset = release.assets?.find((a) => a.name === name)
+  const expected = asset?.digest?.startsWith('sha256:') ? asset.digest.slice('sha256:'.length) : null
+  if (!asset || !expected) throw new RelayError(`The release ${tag} has no checked ${name}.`)
+  const file = await sys.download(asset.browser_download_url)
+  try {
+    if (file.sha256.toLowerCase() !== expected.toLowerCase()) {
+      throw new RelayError('The downloaded archive does not match its SHA-256: nothing was installed.')
+    }
+    const out = await sys.tempDir()
+    try {
+      // tar reads .zip too on Windows 10 and later.
+      const x = await sys.run('tar', ['-xf', file.path, '-C', out], 120000)
+      if (x.code !== 0) throw new RelayError(`Could not unpack ${name}: ${x.stderr.trim()}`)
+      const bin = relayPaths(sys).binDir
+      const folder = name.replace(/\.(zip|tar\.gz)$/, '')
+      for (const program of ['orca-relay', 'whatsmeow-connector']) {
+        await sys.copy(join(out, folder, exe(sys, program)), join(bin, exe(sys, program)))
+      }
+      if (sys.platform === 'win32') await addToUserPath(sys, bin)
+      return join(bin, exe(sys, 'orca-relay'))
+    } finally {
+      await sys.remove(out)
+    }
+  } finally {
+    await sys.remove(file.path)
+  }
+}
+
+/** Adds a folder to the Windows user PATH (the registry value; new processes see it). */
+async function addToUserPath(sys: Sys, dir: string): Promise<void> {
+  const script =
+    `$d = '${dir.replace(/'/g, "''")}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); ` +
+    `if (-not (($p -split ';') -contains $d)) { [Environment]::SetEnvironmentVariable('Path', (@($p, $d) | Where-Object { $_ }) -join ';', 'User') }`
+  await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
+}
+
+/** A service instance name for a bot: lowercase letters, digits and -. */
+export function instanceName(bot: Bot): string {
+  const base = bot.name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24)
+  return `${base || 'bot'}-${bot.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 6) || 'x'}`
+}
+
+/** The first free port from 7781 that no running relay uses. */
+export async function freePort(sys: Sys, taken: number[]): Promise<number> {
+  for (let port = 7781; port < 7881; port++) {
+    if (!taken.includes(port) && (await sys.portFree(port))) return port
+  }
+  throw new RelayError('No free port between 7781 and 7880.')
+}
+
+async function relay(sys: Sys, bin: string, args: string[], what: string): Promise<void> {
+  const r = await sys.run(bin, args, 120000)
+  if (r.code !== 0) {
+    const why = (r.stderr || r.stdout).trim().split(/\r?\n/).slice(-1)[0] || `exit ${r.code}`
+    throw new RelayError(`${what} failed: ${why}`)
+  }
+}
+
+const withConfig = (m: Managed) => ['--config', m.configFile, '--no-env-file']
+
+/** Writes a new relay.toml for a bot (its own port, state folder and tokens). */
+export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMode, taken: number[]): Promise<Managed> {
+  const { join } = pathsOf(sys)
+  const paths = relayPaths(sys)
+  const instance = instanceName(bot)
+  const configFile = join(paths.configDir, 'bots', instance, 'relay.toml')
+  const stateDir = join(paths.dataDir, 'bots', instance)
+  const port = await freePort(sys, taken)
+  if (!(await sys.exists(configFile))) {
+    await sys.makeDir(join(configFile, '..'))
+    await relay(
+      sys,
+      bin,
+      ['init', '--path', configFile, '--state-dir', stateDir, '--bot-name', bot.name, '--orca-bot-id', bot.id, '--listen', `127.0.0.1:${port}`],
+      'Writing relay.toml'
+    )
+  }
+  return { instance, configFile, port, mode }
+}
+
+export async function installService(sys: Sys, bin: string, m: Managed): Promise<void> {
+  await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'install'], 'Installing the service')
+  await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'start'], 'Starting the service')
+}
+
+export async function stopService(sys: Sys, bin: string, m: Managed): Promise<void> {
+  await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'stop'], 'Stopping the service')
+}
+
+export async function startService(sys: Sys, bin: string, m: Managed): Promise<void> {
+  await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'start'], 'Starting the service')
+}
+
+export async function uninstallService(sys: Sys, bin: string, m: Managed): Promise<void> {
+  await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'uninstall'], 'Removing the service')
+}
+
+/** Asks a running relay to stop (open batches go out first) and waits for its port. */
+export async function stopRunning(sys: Sys, inst: Instance, port: number, waitMs = 10000): Promise<boolean> {
+  try {
+    await sys.fetch(`${inst.url}/v1/shutdown`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${inst.token}` },
+      signal: AbortSignal.timeout(3000)
+    })
+  } catch {
+    // Already gone, or it stops anyway.
+  }
+  for (let waited = 0; waited < waitMs; waited += 250) {
+    if (await sys.portFree(port)) return true
+    await sys.sleep(250)
+  }
+  return false
+}
+
+/**
+ * Relays run inside Orca: started by the worker with `--exit-with-stdin`, so they stop when
+ * the worker closes the pipe or dies; started again (a few times) when they exit on their own.
+ */
+export class Supervisor {
+  private children = new Map<string, { child: Child; stopping: boolean }>()
+  /** When each bot's relay was started again after exiting on its own. */
+  private restarts = new Map<string, number[]>()
+
+  constructor(
+    private sys: Sys,
+    private onChange: () => void,
+    private log: (line: string) => void
+  ) {}
+
+  running(botId: string): boolean {
+    return this.children.has(botId)
+  }
+
+  start(botId: string, bin: string, m: Managed): void {
+    if (this.children.has(botId)) return
+    const logFile = pathsOf(this.sys).join(relayPaths(this.sys).dataDir, 'bots', m.instance, 'logs', 'relay.log')
+    const child = this.sys.start(bin, [...withConfig(m), 'run', '--exit-with-stdin', '--log-file', logFile])
+    const entry = { child, stopping: false }
+    this.children.set(botId, entry)
+    child.onExit((code) => {
+      if (this.children.get(botId) !== entry) return
+      this.children.delete(botId)
+      this.onChange()
+      if (entry.stopping) return
+      // Not asked to stop: start it again, at most 5 times in 10 minutes.
+      const now = Date.now()
+      const recent = (this.restarts.get(botId) ?? []).filter((t) => now - t < 600000)
+      if (recent.length >= 5) {
+        this.log(`relay of bot ${botId} keeps exiting (code ${code}); not starting it again`)
+        return
+      }
+      this.restarts.set(botId, [...recent, now])
+      this.log(`relay of bot ${botId} exited (code ${code}); starting it again`)
+      void this.sys.sleep(2000).then(() => this.start(botId, bin, m))
+    })
+    this.onChange()
+  }
+
+  /** Stops one relay: closes its input (it then stops as on Ctrl+C) and kills it if it lingers. */
+  async stop(botId: string, graceMs = 1500): Promise<void> {
+    const entry = this.children.get(botId)
+    if (!entry) return
+    entry.stopping = true
+    const exited = new Promise<boolean>((resolve) => entry.child.onExit(() => resolve(true)))
+    entry.child.closeInput()
+    const done = await Promise.race([exited, this.sys.sleep(graceMs).then(() => false)])
+    if (!done) entry.child.kill()
+    this.children.delete(botId)
+    this.onChange()
+  }
+
+  /** Every relay, within Orca's 2 s for a stopping worker. */
+  async stopAll(): Promise<void> {
+    await Promise.all([...this.children.keys()].map((id) => this.stop(id, 1500)))
+  }
+}

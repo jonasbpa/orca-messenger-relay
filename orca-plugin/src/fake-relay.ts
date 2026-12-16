@@ -12,7 +12,7 @@ export function relayInfo(connectors: Connector[] = []): RelayInfo {
     editable: true,
     readOnly: null,
     connectors,
-    settings: { echo: true, quietMs: 8000, envManaged: [] },
+    settings: { echo: true, quietMs: 8000, envManaged: [], webhookUrl: true, webhookSigned: false },
     webhook: { configured: true, lastAttempt: null, lastDelivered: null },
     pending: { buffered: 0 }
   }
@@ -46,6 +46,8 @@ export type FakeRelay = {
   /** Every request: method, path, authorization header and JSON body. */
   calls: { method: string; path: string; auth: string | null; body: unknown }[]
   down: boolean
+  /** Called with each `PUT /v1/settings` body (the fake system rewrites the discovery file). */
+  onSettings?: (edit: Record<string, unknown>) => void
 }
 
 export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay {
@@ -63,6 +65,7 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
       relay.calls.push({ method, path: u.pathname, auth, body })
       const json = (status: number, value: unknown) =>
         new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+      if (u.pathname === '/healthz') return json(200, { ok: true })
       if (auth !== `Bearer ${ADMIN}`) return json(403, { ok: false, error: 'Forbidden resource' })
       if (method === 'GET' && u.pathname === '/v1/connectors') return json(200, { ok: true, ...relay.info })
       const m = /^\/v1\/connectors\/([^/]+)$/.exec(u.pathname)
@@ -84,6 +87,7 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
         const edit = body as { echo?: boolean; quietMs?: number }
         if (edit.echo !== undefined) relay.info.settings.echo = edit.echo
         if (edit.quietMs !== undefined) relay.info.settings.quietMs = edit.quietMs
+        relay.onSettings?.(body as Record<string, unknown>)
         return json(200, { ok: true, restarting: true })
       }
       return json(404, { ok: false, error: 'not found' })

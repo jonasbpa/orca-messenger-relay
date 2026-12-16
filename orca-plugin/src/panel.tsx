@@ -1,11 +1,11 @@
-// The Messenger relay panel: follows the bot selected in Orca's left sidebar and shows the
-// channels of the orca-relay linked to it. Built from Orca's own components only, so it takes
-// Orca's theme, spacing and type like the built-in panels.
+// The Messenger Relay panel: follows the bot selected in Orca's left sidebar, sets up its
+// orca-relay (as a logon service or inside Orca) and shows and edits the relay's channels.
+// Built from Orca's own components only, so it takes Orca's theme, spacing and type like the
+// built-in panels.
 import {
   atom,
   Badge,
   Checkbox,
-  Box,
   Button,
   Callout,
   Card,
@@ -15,25 +15,30 @@ import {
   Field,
   Input,
   KeyValue,
+  List,
+  ListItem,
   on,
   plugin,
   read,
   RelativeTime,
+  RadioGroup,
   Row,
   Select,
   set,
   Skeleton,
+  Spinner,
   Stack,
   Switch,
   Text,
   Textarea,
   type PanelContext
 } from 'orca'
-import type { Bot, Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, SeenGroup, View } from './protocol'
+import type { Bot, Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, RelayMode, SeenGroup, Setup, View } from './protocol'
 import { splitList } from './relay'
 
 type Feedback = { tone: 'success' | 'danger'; text: string } | null
 type Linked = Extract<View, { focus: 'bot'; link: { url: string } }>
+type Unlinked = Extract<View, { focus: 'bot'; link: null }>
 
 const DEFAULT_URL = 'http://127.0.0.1:7780'
 
@@ -58,6 +63,9 @@ const formMoreGroups = atom('')
 const formGroupAnyone = atom(false)
 const linkUrl = atom(DEFAULT_URL)
 const linkToken = atom('')
+const setupMode = atom<RelayMode>('service')
+const webhookUrl = atom('')
+const webhookKey = atom('')
 
 let request = 0
 
@@ -106,13 +114,16 @@ async function act(work: () => Promise<View>, done: string): Promise<void> {
   }
 }
 
-function linkRelay(bot: Bot): Promise<void> {
+function linkRemote(bot: Bot): Promise<void> {
   return act(async () => {
-    const next = await plugin.request('relay.link', { botId: bot.id, url: read(linkUrl), token: read(linkToken) })
+    const next = await plugin.request('relay.linkRemote', { botId: bot.id, url: read(linkUrl), token: read(linkToken) })
     set(linkToken, '')
     return next
   }, 'Relay linked.')
 }
+
+/** Starting, installing and switching wait for a relay to come up: give the worker time. */
+const SLOW = { timeoutMs: 120000 }
 
 function startEdit(c: Connector | null, all: readonly Connector[] = []): void {
   const free = PRESETS.find((p) => !all.some((x) => x.enabled && x.channel === p.channel))
@@ -194,7 +205,13 @@ function saveForm(bot: Bot, c: Connector | null, all: readonly Connector[]): Pro
 
 export function setup(ctx: PanelContext): void {
   // Orca also fires it once with the current focus; the first refresh does not wait for it.
-  ctx.subscriptions.push(on('workspace.changed', () => void refresh()))
+  ctx.subscriptions.push(
+    on('workspace.changed', () => void refresh()),
+    // The worker follows the relay's events: a channel connected, a group showed up, a restart.
+    plugin.on('relay.changed', () => {
+      if (!read(busy)) void refresh()
+    })
+  )
   void refresh()
 }
 
@@ -503,23 +520,65 @@ function Behavior({ bot, relay }: { bot: Bot; relay: RelayInfo }) {
   )
 }
 
+const MODES: { value: RelayMode; label: string; description: string }[] = [
+  {
+    value: 'service',
+    label: 'At logon, as a service',
+    description: 'Keeps receiving messages while Orca is closed.'
+  },
+  { value: 'orca', label: 'Inside Orca', description: 'Starts and stops with Orca.' }
+]
+
 function RelayStatus({ v }: { v: Linked }) {
   const relay = v.relay
+  const { link, bot } = v
+  const disabled = read(busy)
+  const online = !!relay
   return (
     <Stack gap="xs">
       <Row justify="between" align="center">
         <Row gap="xs" align="center">
-          <Badge tone={relay ? 'success' : 'danger'}>{relay ? 'Relay online' : 'Relay offline'}</Badge>
+          <Badge tone={online ? 'success' : link.running ? 'danger' : 'warning'}>
+            {online ? 'Relay running' : link.running ? 'Relay not answering' : 'Relay stopped'}
+          </Badge>
           {relay && (
             <Text muted size="sm">
               v{relay.version}
             </Text>
           )}
         </Row>
-        <Button variant="ghost" size="sm" icon="refresh" disabled={read(busy)} onPress={refresh}>
+        <Button variant="ghost" size="sm" icon="refresh" disabled={disabled} onPress={refresh}>
           Refresh
         </Button>
       </Row>
+      {link.mode && (
+        <Row gap="xs" align="center" wrap>
+          <Text muted size="sm">
+            {link.mode === 'service' ? 'Runs at logon as a service.' : 'Runs inside Orca.'}
+          </Text>
+          {online ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="stop"
+              disabled={disabled}
+              onPress={() => act(() => plugin.request('relay.stop', { botId: bot.id }, SLOW), 'Relay stopped.')}
+            >
+              Stop
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              icon="play"
+              disabled={disabled}
+              onPress={() => act(() => plugin.request('relay.start', { botId: bot.id }, SLOW), 'Relay started.')}
+            >
+              Start
+            </Button>
+          )}
+        </Row>
+      )}
       {relay && (
         <KeyValue
           items={[
@@ -529,7 +588,9 @@ function RelayStatus({ v }: { v: Linked }) {
                 ? 'Not set'
                 : relay.webhook.lastDelivered === false
                   ? 'Last call failed'
-                  : 'Set'
+                  : relay.settings.webhookSigned
+                    ? 'Set, signed'
+                    : 'Set'
             },
             { label: 'Waiting messages', value: String(relay.pending.buffered) }
           ]}
@@ -544,46 +605,240 @@ function RelayStatus({ v }: { v: Linked }) {
   )
 }
 
-function LinkForm({ bot }: { bot: Bot }) {
+/** The bot's webhook URL and signing secret: pasted once from the automation's card in Orca. */
+function Webhook({ bot, relay }: { bot: Bot; relay: RelayInfo }) {
+  const disabled = read(busy) || !relay.editable
+  const fromEnv = relay.settings.envManaged.some((k) => k.startsWith('RELAY_WEBHOOK'))
+  const url = read(webhookUrl).trim()
+  const key = read(webhookKey).trim()
+  return (
+    <Collapsible
+      title="Webhook"
+      description={relay.webhook.configured ? 'Set. Paste again to replace it.' : 'Not set: messages cannot reach the bot yet.'}
+      defaultOpen={!relay.webhook.configured}
+    >
+      <Stack gap="sm">
+        <Text muted size="sm">
+          In Orca, create the bot's webhook automation (see the setup guide), then copy its URL with Copy URL on the
+          automation's card, and its signing secret under Checks.
+        </Text>
+        <Input
+          label="Webhook URL"
+          type="password"
+          placeholder={relay.webhook.configured ? 'Saved' : 'https://...'}
+          value={read(webhookUrl)}
+          disabled={disabled || fromEnv}
+          onChange={(v) => set(webhookUrl, v)}
+        />
+        <Input
+          label="Signing secret"
+          type="password"
+          placeholder={relay.settings.webhookSigned ? 'Saved' : 'whsec_...'}
+          value={read(webhookKey)}
+          disabled={disabled || fromEnv}
+          onChange={(v) => set(webhookKey, v)}
+        />
+        <Row>
+          <Button
+            variant="solid"
+            tone="accent"
+            disabled={disabled || fromEnv || (!url && !key)}
+            onPress={() =>
+              act(async () => {
+                const next = await plugin.request(
+                  'relay.saveSettings',
+                  { botId: bot.id, ...(url ? { webhookUrl: url } : {}), ...(key ? { webhookSigningKey: key } : {}) },
+                  SLOW
+                )
+                set(webhookUrl, '')
+                set(webhookKey, '')
+                return next
+              }, 'Webhook saved.')
+            }
+          >
+            Save webhook
+          </Button>
+        </Row>
+        {fromEnv && (
+          <Text muted size="sm">
+            Set by RELAY_WEBHOOK_* variables on the relay's machine; change it there.
+          </Text>
+        )}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function RemoteLink({ bot }: { bot: Bot }) {
+  const disabled = read(busy)
+  return (
+    <Collapsible title="Relay on another machine" description="Link it by its URL and admin token.">
+      <Stack gap="sm">
+        <Input
+          label="Relay URL"
+          value={read(linkUrl)}
+          placeholder={DEFAULT_URL}
+          disabled={disabled}
+          onChange={(v) => set(linkUrl, v)}
+        />
+        <Field
+          label="Admin token"
+          description="The relay's api.admin_token. Orca keeps it in its encrypted secrets; it is never shown again."
+        >
+          <Input
+            label="Admin token"
+            labelHidden
+            type="password"
+            value={read(linkToken)}
+            disabled={disabled}
+            onChange={(v) => set(linkToken, v)}
+            onSubmit={() => linkRemote(bot)}
+          />
+        </Field>
+        <Row>
+          <Button variant="outline" icon="link" disabled={disabled} onPress={() => linkRemote(bot)}>
+            Link relay
+          </Button>
+        </Row>
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function SetupView({ v }: { v: Unlinked }) {
+  const { bot, setup } = v
   const disabled = read(busy)
   return (
     <Stack gap="md">
       <EmptyState
         icon="plug"
-        title={`No relay linked to ${bot.name}`}
-        description="Link the orca-relay that delivers this bot's Telegram and WhatsApp messages to see and change its channels here."
+        title={`${bot.name} has no relay yet`}
+        description="A relay brings this bot's Telegram and WhatsApp messages in and sends its answers out."
       />
-      <Card title="Link a relay">
+      {setup.candidates.length > 0 && (
+        <Card title="Relays on this computer" description="Running, and not serving a bot yet.">
+          <List label="Relays on this computer">
+            {setup.candidates.map((c) => (
+              <ListItem
+                key={c.url}
+                title={c.botName}
+                description={`${c.url} · v${c.version}`}
+                icon="plug"
+                disabled={disabled}
+                onPress={() =>
+                  act(() => plugin.request('relay.pair', { botId: bot.id, url: c.url }, SLOW), `Relay linked to ${bot.name}.`)
+                }
+              />
+            ))}
+          </List>
+          <Text muted size="sm">
+            Pick one to use it for {bot.name}; it then finds this bot by itself.
+          </Text>
+        </Card>
+      )}
+      <SetupCard bot={bot} setup={setup} />
+      <RemoteLink bot={bot} />
+    </Stack>
+  )
+}
+
+function SetupCard({ bot, setup }: { bot: Bot; setup: Setup }) {
+  const disabled = read(busy)
+  if (!setup.binary) {
+    return (
+      <Card title="Install orca-relay" description={`Release ${setup.version} from GitHub.`}>
         <Stack gap="sm">
-          <Input
-            label="Relay URL"
-            value={read(linkUrl)}
-            placeholder={DEFAULT_URL}
-            disabled={disabled}
-            onChange={(v) => set(linkUrl, v)}
-          />
-          <Field
-            label="Admin token"
-            description="The relay's api.admin_token. Orca keeps it in its encrypted secrets; it is never shown again."
-          >
-            <Input
-              label="Admin token"
-              labelHidden
-              type="password"
-              value={read(linkToken)}
-              disabled={disabled}
-              onChange={(v) => set(linkToken, v)}
-              onSubmit={() => linkRelay(bot)}
-            />
-          </Field>
+          <Text muted size="sm">
+            The plugin downloads the release for this computer, checks it against the SHA-256 GitHub records for it, and
+            installs orca-relay and the WhatsApp connector in your user folder (on Windows also on your user PATH, so
+            your bots get the relay tools after Orca restarts).
+          </Text>
           <Row>
-            <Button variant="solid" tone="accent" icon="link" disabled={disabled} onPress={() => linkRelay(bot)}>
-              Link relay
+            <Button
+              variant="solid"
+              tone="accent"
+              icon="download"
+              disabled={disabled || !setup.canInstall}
+              onPress={() => act(() => plugin.request('relay.install', { botId: bot.id }, SLOW), 'orca-relay installed.')}
+            >
+              Install relay
             </Button>
           </Row>
+          {!setup.canInstall && (
+            <Text tone="warning" size="sm">
+              There is no release build for this computer: build orca-relay from source.
+            </Text>
+          )}
         </Stack>
       </Card>
-    </Stack>
+    )
+  }
+  return (
+    <Card title={`Set up a relay for ${bot.name}`} description="Its own settings, port and storage.">
+      <Stack gap="sm">
+        <RadioGroup
+          label="How it runs"
+          value={read(setupMode)}
+          options={MODES.map((m) => ({ value: m.value, label: m.label, description: m.description }))}
+          disabled={disabled}
+          onChange={(v) => set(setupMode, v as RelayMode)}
+        />
+        <Row>
+          <Button
+            variant="solid"
+            tone="accent"
+            icon="play"
+            disabled={disabled}
+            onPress={() =>
+              act(() => plugin.request('relay.create', { botId: bot.id, mode: read(setupMode) }, SLOW), 'Relay set up and running.')
+            }
+          >
+            Set up relay
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function Connection({ v }: { v: Linked }) {
+  const { bot, link } = v
+  const disabled = read(busy)
+  return (
+    <Collapsible title="Relay" description={link.url}>
+      <Stack gap="sm">
+        {link.mode && (
+          <RadioGroup
+            label="How it runs"
+            value={link.mode}
+            options={MODES.map((m) => ({ value: m.value, label: m.label, description: m.description }))}
+            disabled={disabled}
+            onChange={(mode) =>
+              act(
+                () => plugin.request('relay.setMode', { botId: bot.id, mode: mode as RelayMode }, SLOW),
+                mode === 'service' ? 'The relay now runs at logon.' : 'The relay now runs inside Orca.'
+              )
+            }
+          />
+        )}
+        <Text muted size="sm">
+          {link.kind === 'remote'
+            ? 'Forgetting the relay removes its URL and admin token from Orca. The relay keeps running.'
+            : `Unlinking keeps the relay running; it stops serving ${bot.name} until you link it again.`}
+        </Text>
+        <Row>
+          <Button
+            variant="outline"
+            tone="danger"
+            size="sm"
+            disabled={disabled}
+            onPress={() => act(() => plugin.request('relay.unlink', { botId: bot.id }, SLOW), 'Relay unlinked.')}
+          >
+            {link.kind === 'remote' ? 'Forget relay' : 'Unlink relay'}
+          </Button>
+        </Row>
+      </Stack>
+    </Collapsible>
   )
 }
 
@@ -598,18 +853,12 @@ function LinkedView({ v }: { v: Linked }) {
           <Text>{v.error}</Text>
         </Callout>
       )}
-      {relay && relay.botName !== bot.name && (
-        <Callout tone="warning" icon="warning">
-          <Text>
-            This relay names its bot "{relay.botName}". Check that it is the relay of {bot.name}.
-          </Text>
-        </Callout>
-      )}
       {relay && !relay.editable && (
         <Callout tone="neutral" icon="info">
           <Text>Read only: {relay.readOnly ?? 'the relay cannot change its settings'}.</Text>
         </Callout>
       )}
+      {relay && <Webhook bot={bot} relay={relay} />}
       {relay && (
         <Stack gap="sm">
           <Text weight="semibold">Channels</Text>
@@ -637,24 +886,7 @@ function LinkedView({ v }: { v: Linked }) {
         </Stack>
       )}
       {relay && <Behavior bot={bot} relay={relay} />}
-      <Collapsible title="Relay connection" description={v.link.url}>
-        <Stack gap="sm">
-          <Text muted size="sm">
-            Forgetting the relay removes its URL and admin token from Orca. The relay keeps running.
-          </Text>
-          <Row>
-            <Button
-              variant="outline"
-              tone="danger"
-              size="sm"
-              disabled={read(busy)}
-              onPress={() => act(() => plugin.request('relay.unlink', { botId: bot.id }), 'Relay forgotten.')}
-            >
-              Forget relay
-            </Button>
-          </Row>
-        </Stack>
-      </Collapsible>
+      <Connection v={v} />
     </Stack>
   )
 }
@@ -676,18 +908,17 @@ export default function Panel() {
     return <EmptyState icon="warning" title="No bot selected" description={v.reason} />
   }
   return (
-    <Box padding="none">
-      <Stack gap="md">
-        <Text muted size="sm">
-          {v.bot.name}
-        </Text>
-        {note && (
-          <Callout tone={note.tone} icon={note.tone === 'success' ? 'check' : 'error'}>
-            <Text>{note.text}</Text>
-          </Callout>
-        )}
-        {v.link === null ? <LinkForm bot={v.bot} /> : <LinkedView v={v} />}
-      </Stack>
-    </Box>
+    <Stack gap="md">
+      <Text muted size="sm">
+        {v.bot.name}
+      </Text>
+      {read(busy) && <Spinner label="Working" />}
+      {note && (
+        <Callout tone={note.tone} icon={note.tone === 'success' ? 'check' : 'error'}>
+          <Text>{note.text}</Text>
+        </Callout>
+      )}
+      {v.link === null ? <SetupView v={v} /> : <LinkedView v={v} />}
+    </Stack>
   )
 }

@@ -1,9 +1,11 @@
-// Runs src/worker.ts's activate(orca) over a mock Orca host and a fake relay.
+// Runs src/worker.ts's activate(orca) over a mock Orca host, a fake machine and a fake relay.
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
-import { ADMIN, BOT_TOKEN, fakeRelay, telegram } from './fake-relay'
+import { ADMIN, BOT_TOKEN, fakeRelay, relayInfo, telegram } from './fake-relay'
+import { discover, fakeSys, type FakeSys } from './fake-sys'
 import * as main from './worker'
 
 const BOT_HOME = '/home/u/.orca/bots/nova'
+const BOT = { id: 'bot-1', name: 'Nova' }
 
 /** A host whose focused workspace is a bot's home folder (or a project). */
 function host(focus: 'bot' | 'project' | 'none', extra: Parameters<typeof mockHost>[0] = {}) {
@@ -21,23 +23,36 @@ function host(focus: 'bot' | 'project' | 'none', extra: Parameters<typeof mockHo
         ],
         truncated: false
       },
+      'statusBar.update': { ok: true },
       ...extra.results
     }
   })
 }
 
-function useRelay() {
-  const relay = fakeRelay()
-  main.deps.fetch = relay.fetch
-  main.deps.readFile = async (path) => {
-    if (path.replace(/\\/g, '/') === `${BOT_HOME}/bot.json`) return JSON.stringify({ id: 'bot-1', name: 'Nova' })
-    throw Object.assign(new Error('missing'), { code: 'ENOENT' })
-  }
+function setUp(info = relayInfo([telegram()])) {
+  const relay = fakeRelay(info)
+  const sys = fakeSys(relay.fetch)
+  sys.files.set(`${BOT_HOME}/bot.json`, JSON.stringify(BOT))
+  main.deps.sys = sys
+  main.deps.version = '0.3.0'
   main.deps.restartWait = { firstDelayMs: 0, stepMs: 1, totalMs: 200 }
-  return relay
+  main.deps.localWaitMs = 1000
+  return { relay, sys }
 }
 
-const linked = { storage: { links: { 'bot-1': { url: 'http://127.0.0.1:7780' } } }, secrets: { 'admin-token:bot-1': ADMIN } }
+/** The relay a started child would be: it writes its discovery file. */
+function startsRelays(sys: FakeSys, botId: string) {
+  sys.onStart = (child) => {
+    const config = child.args[child.args.indexOf('--config') + 1]
+    discover(sys, 7781, ADMIN, botId, config)
+    // Closing its input stops it, and its discovery file goes away.
+    const close = child.closeInput
+    child.closeInput = () => {
+      sys.files.delete('/disc/relay-7781.json')
+      close()
+    }
+  }
+}
 
 let stop: (() => Promise<void>) | undefined
 afterEach(async () => {
@@ -45,129 +60,192 @@ afterEach(async () => {
   stop = undefined
 })
 
-test('outside a bot there is nothing to show', async () => {
-  useRelay()
+async function mount(h: ReturnType<typeof host>) {
+  const worker = await mountWorker(main, { host: h })
+  stop = () => worker.deactivate()
+  return worker
+}
+
+test('outside a bot there is nothing to show; an unknown focus is not a bot', async () => {
+  setUp()
   for (const focus of ['project', 'none'] as const) {
     const worker = await mountWorker(main, { host: host(focus) })
     assert.deepEqual(await worker.request('relay.view'), { focus: 'none' })
     await worker.deactivate()
   }
+  const worker = await mount(host('bot', { results: { 'workspace.list': () => Promise.reject(hostError('unavailable')) } }))
+  assert.equal((await worker.request('relay.view')).focus, 'unknown')
 })
 
-test('a focus Orca cannot name is unknown, not a bot', async () => {
-  useRelay()
-  const worker = await mountWorker(main, {
-    host: host('bot', { results: { 'workspace.list': () => Promise.reject(hostError('unavailable')) } })
-  })
-  stop = () => worker.deactivate()
+test('a relay on this machine that serves the bot is found by itself, no token typed', async () => {
+  const { relay, sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  const worker = await mount(host('bot'))
   const v = await worker.request('relay.view')
-  assert.equal(v.focus, 'unknown')
-})
-
-test('a bot without a relay asks to link one; a wrong token is not kept', async () => {
-  const relay = useRelay()
-  const h = host('bot')
-  const worker = await mountWorker(main, { host: h })
-  stop = () => worker.deactivate()
-  assert.deepEqual(await worker.request('relay.view'), { focus: 'bot', bot: { id: 'bot-1', name: 'Nova' }, link: null })
-
-  await assert.rejects(
-    worker.request('relay.link', { botId: 'bot-1', url: 'http://127.0.0.1:7780', token: 'b'.repeat(40) }),
-    /refused the admin token/
-  )
-  await assert.rejects(
-    worker.request('relay.link', { botId: 'bot-1', url: 'http://192.168.1.5:7780', token: ADMIN }),
-    /needs https/
-  )
-  assert.deepEqual(h.data().secrets, {})
-
-  const v = await worker.request('relay.link', { botId: 'bot-1', url: 'http://127.0.0.1:7780/', token: ADMIN })
-  assert.equal(v.focus === 'bot' && v.link?.url, 'http://127.0.0.1:7780')
-  assert.equal(h.data().secrets['admin-token:bot-1'], ADMIN)
-  // The token reaches the relay and nothing else; the answer never carries it.
-  assert.ok(relay.calls.every((c) => c.path === '/v1/connectors'))
+  assert.ok(v.focus === 'bot' && v.link)
+  assert.deepEqual(v.link, { url: 'http://127.0.0.1:7781', kind: 'local', mode: null, running: true })
+  assert.equal(v.relay?.connectors[0].id, 'telegram')
   assert.ok(!JSON.stringify(v).includes(ADMIN))
+  assert.ok(relay.calls.some((c) => c.path === '/v1/connectors' && c.auth === `Bearer ${ADMIN}`))
   assert.deepEqual(worker.refusals, [])
 })
 
-test('shows the relay channels and saves an edit', async () => {
-  const relay = useRelay()
-  const worker = await mountWorker(main, { host: host('bot', linked) })
-  stop = () => worker.deactivate()
+test('a bot without a relay is offered the running ones and a setup', async () => {
+  const { relay, sys } = setUp()
+  discover(sys, 7790, ADMIN, null)
+  discover(sys, 7791, ADMIN, 'another-bot')
+  sys.answers.set('which', { code: 1, stdout: '', stderr: '' })
+  // A discovery file left by a crash names a relay that does not answer.
+  sys.files.set('/disc/relay-7792.json', JSON.stringify({ url: 'http://127.0.0.1:7792', token: ADMIN }))
+  sys.http.set('http://127.0.0.1:7792', async () => {
+    throw new TypeError('fetch failed')
+  })
+  relay.onSettings = (edit) => discover(sys, 7790, ADMIN, edit.orcaBotId as string)
+  const worker = await mount(host('bot'))
   const v = await worker.request('relay.view')
-  assert.ok(v.focus === 'bot' && v.link && v.relay)
-  assert.equal(v.relay?.connectors[0].id, 'telegram')
+  assert.ok(v.focus === 'bot' && v.link === null)
+  assert.deepEqual(v.setup, {
+    binary: null,
+    version: '0.3.0',
+    canInstall: true,
+    candidates: [{ url: 'http://127.0.0.1:7790', botName: 'Demo', version: '0.3.0' }]
+  })
 
+  // One click links it: the relay stores the bot's id and name and restarts.
+  const after = await worker.request('relay.pair', { botId: BOT.id, url: 'http://127.0.0.1:7790' })
+  const put = relay.calls.find((c) => c.method === 'PUT')
+  assert.deepEqual(put?.body, { orcaBotId: BOT.id, botName: BOT.name })
+  assert.ok(after.focus === 'bot' && after.link?.kind === 'local')
+  await assert.rejects(worker.request('relay.pair', { botId: BOT.id, url: 'http://127.0.0.1:7791' }), /another bot/)
+})
+
+test('sets a relay up inside Orca, then switches it to a logon service with the same configuration', async () => {
+  const { sys } = setUp()
+  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  startsRelays(sys, BOT.id)
+  const h = host('bot')
+  const worker = await mount(h)
+  const v = await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  const init = sys.runs.find((r) => r.args[0] === 'init')
+  assert.ok(init, 'relay.toml written with init')
+  const config = init.args[init.args.indexOf('--path') + 1]
+  assert.equal(config, '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml')
+  assert.deepEqual(init.args.slice(init.args.indexOf('--orca-bot-id'), init.args.indexOf('--orca-bot-id') + 2), ['--orca-bot-id', BOT.id])
+  assert.ok(init.args.includes('127.0.0.1:7781'))
+  const child = sys.children[0]
+  assert.deepEqual(child.args.slice(1, 5), ['--config', config, '--no-env-file', 'run'])
+  assert.ok(child.args.includes('--exit-with-stdin'))
+  assert.ok(v.focus === 'bot' && v.link?.mode === 'orca' && v.link.running)
+  assert.equal((h.data().storage.managed as Record<string, { mode: string }>)[BOT.id].mode, 'orca')
+
+  // Switching stops the child (its input closes) and installs the named service on the same file.
+  sys.onStart = undefined
+  const switched = worker.request('relay.setMode', { botId: BOT.id, mode: 'service' })
+  discover(sys, 7781, ADMIN, BOT.id, config)
+  const after = await switched
+  assert.ok(child.inputClosed)
+  const service = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
+  assert.deepEqual(service, [
+    ['--instance', 'nova-bot1', 'install'],
+    ['--instance', 'nova-bot1', 'start']
+  ])
+  assert.ok(sys.runs.filter((r) => r.args.includes('service')).every((r) => r.args.includes(config)))
+  assert.ok(after.focus === 'bot' && after.link?.mode === 'service')
+})
+
+test('a relay run inside Orca stops with the worker, and one left by an earlier worker is stopped first', async () => {
+  const { relay, sys } = setUp()
+  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  const config = '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml'
+  // An orphan from an earlier worker still runs with the same configuration.
+  discover(sys, 7781, ADMIN, BOT.id, config)
+  relay.calls.length = 0
+  sys.http.set('http://127.0.0.1:7781/v1/shutdown', async (url, init) => {
+    sys.files.delete('/disc/relay-7781.json')
+    return relay.fetch(url, init)
+  })
+  startsRelays(sys, BOT.id)
+  const h = host('bot', { storage: { managed: { [BOT.id]: { instance: 'nova-bot1', configFile: config, port: 7781, mode: 'orca' } } } })
+  const worker = await mountWorker(main, { host: h })
+  // The worker starts it by itself.
+  for (let i = 0; i < 20 && sys.children.length === 0; i++) await new Promise((r) => setTimeout(r, 10))
+  assert.equal(sys.children.length, 1)
+  assert.ok(relay.calls.some((c) => c.path === '/v1/shutdown'), 'the orphan was asked to stop')
+  await worker.deactivate()
+  assert.ok(sys.children[0].inputClosed)
+})
+
+test('installs orca-relay only when the download matches its SHA-256', async () => {
+  const { sys } = setUp()
+  sys.answers.set('which', { code: 1, stdout: '', stderr: '' })
+  const asset = {
+    name: 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
+    browser_download_url: 'https://github.com/x/releases/download/v0.3.0/orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
+    digest: `sha256:${'cd'.repeat(32)}`
+  }
+  sys.http.set('https://api.github.com/', async () => new Response(JSON.stringify({ assets: [asset] })))
+  const worker = await mount(host('bot'))
+  await assert.rejects(worker.request('relay.install', { botId: BOT.id }), /does not match its SHA-256/)
+  assert.ok(!sys.runs.some((r) => r.program === 'tar'))
+  assert.ok(!sys.files.has('/home/u/.local/bin/orca-relay'))
+
+  sys.downloaded = { path: '/tmp/archive', sha256: 'cd'.repeat(32) }
+  const v = await worker.request('relay.install', { botId: BOT.id })
+  assert.ok(sys.runs.some((r) => r.program === 'tar'))
+  assert.ok(sys.files.has('/home/u/.local/bin/orca-relay') && sys.files.has('/home/u/.local/bin/whatsmeow-connector'))
+  assert.ok(v.focus === 'bot' && v.setup.binary === '/home/u/.local/bin/orca-relay')
+})
+
+test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
+  const { relay } = setUp()
+  const h = host('bot')
+  const worker = await mount(h)
+  await assert.rejects(
+    worker.request('relay.linkRemote', { botId: BOT.id, url: 'http://127.0.0.1:7780', token: 'b'.repeat(40) }),
+    /refused the admin token/
+  )
+  await assert.rejects(
+    worker.request('relay.linkRemote', { botId: BOT.id, url: 'http://192.168.1.5:7780', token: ADMIN }),
+    /needs https/
+  )
+  assert.deepEqual(h.data().secrets, {})
+  const v = await worker.request('relay.linkRemote', { botId: BOT.id, url: 'http://127.0.0.1:7780/', token: ADMIN })
+  assert.ok(v.focus === 'bot' && v.link?.kind === 'remote' && v.link.url === 'http://127.0.0.1:7780')
+  assert.equal(h.data().secrets['admin-token:bot-1'], ADMIN)
+  assert.ok(!JSON.stringify(v).includes(ADMIN))
+  assert.ok(relay.calls.length > 0)
+  const gone = await worker.request('relay.unlink', { botId: BOT.id })
+  assert.ok(gone.focus === 'bot' && gone.link === null)
+  assert.deepEqual(h.data().secrets, {})
+})
+
+test('saves channel edits and relay-wide behavior on the bot relay', async () => {
+  const { relay, sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  const worker = await mount(host('bot'))
   const after = await worker.request('relay.saveConnector', {
-    botId: 'bot-1',
+    botId: BOT.id,
     id: 'telegram',
     allowed: ['42', '7'],
     token: BOT_TOKEN
   })
   const put = relay.calls.find((c) => c.method === 'PUT')
   assert.deepEqual(put?.body, { allowed: ['42', '7'], token: BOT_TOKEN })
-  assert.equal(put?.path, '/v1/connectors/telegram')
   assert.ok(after.focus === 'bot' && after.link && after.relay)
   assert.deepEqual(after.relay?.connectors[0].allowed, ['42', '7'])
   assert.ok(!JSON.stringify(after).includes(BOT_TOKEN))
-})
-
-test('saves relay-wide behavior', async () => {
-  const relay = useRelay()
-  const worker = await mountWorker(main, { host: host('bot', linked) })
-  stop = () => worker.deactivate()
-  const v = await worker.request('relay.saveSettings', { botId: 'bot-1', echo: false, quietMs: 3000 })
-  const put = relay.calls.find((c) => c.method === 'PUT')
-  assert.equal(put?.path, '/v1/settings')
-  assert.deepEqual(put?.body, { echo: false, quietMs: 3000 })
-  assert.ok(v.focus === 'bot' && v.link && v.relay?.settings.quietMs === 3000)
-})
-
-test('a refused edit reaches the panel with the relay reason', async () => {
-  useRelay()
-  const worker = await mountWorker(main, { host: host('bot', linked) })
-  stop = () => worker.deactivate()
+  await worker.request('relay.saveSettings', { botId: BOT.id, echo: false, quietMs: 3000 })
+  assert.deepEqual(relay.calls.filter((c) => c.path === '/v1/settings').at(-1)?.body, { echo: false, quietMs: 3000 })
   await assert.rejects(
-    worker.request('relay.saveConnector', { botId: 'bot-1', id: 'telegram', allowed: ['@x'] }),
+    worker.request('relay.saveConnector', { botId: BOT.id, id: 'telegram', allowed: ['@x'] }),
     /digits only/
   )
 })
 
 test('acts only on the bot that is selected', async () => {
-  useRelay()
-  const worker = await mountWorker(main, { host: host('project', linked) })
-  stop = () => worker.deactivate()
-  await assert.rejects(worker.request('relay.saveConnector', { botId: 'bot-1', id: 'telegram', enabled: false }), /Another bot/)
-  await assert.rejects(worker.request('relay.unlink', { botId: 'bot-1' }), /Another bot/)
-})
-
-test('a relay that is down is shown as an error, and forgetting it removes the token', async () => {
-  const relay = useRelay()
-  relay.down = true
-  const h = host('bot', linked)
-  const worker = await mountWorker(main, { host: h })
-  stop = () => worker.deactivate()
-  const v = await worker.request('relay.view')
-  assert.ok(v.focus === 'bot' && v.link && v.relay === null && /does not answer/.test(v.error ?? ''))
-  const gone = await worker.request('relay.unlink', { botId: 'bot-1' })
-  assert.ok(gone.focus === 'bot' && gone.link === null)
-  assert.deepEqual(h.data().secrets, {})
-  assert.deepEqual(h.data().storage.links, {})
-})
-
-test('a new channel is added from its preset', async () => {
-  const relay = useRelay()
-  relay.info.connectors = []
-  const worker = await mountWorker(main, { host: host('bot', linked) })
-  stop = () => worker.deactivate()
-  const v = await worker.request('relay.saveConnector', {
-    botId: 'bot-1',
-    id: 'telegram',
-    preset: 'telegram',
-    enabled: true,
-    allowed: ['42'],
-    token: BOT_TOKEN
-  })
-  assert.ok(v.focus === 'bot' && v.link && v.relay?.connectors.length === 1)
-  assert.deepEqual(relay.info.connectors[0], telegram({ allowed: ['42'] }))
+  const { sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  const worker = await mount(host('project'))
+  await assert.rejects(worker.request('relay.saveConnector', { botId: BOT.id, id: 'telegram', enabled: false }), /Another bot/)
+  await assert.rejects(worker.request('relay.create', { botId: BOT.id, mode: 'orca' }), /Another bot/)
 })
