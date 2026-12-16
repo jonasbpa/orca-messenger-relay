@@ -183,6 +183,26 @@ test('connectors without groups show no group settings', async () => {
   assert.equal(panel.find({ label: 'Groups' }), null)
 })
 
+test('changes relay-wide behavior', async () => {
+  const edits: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView(),
+      'relay.saveSettings': (edit) => {
+        edits.push(edit)
+        return linkedView()
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.toggle({ label: 'Reply to voice notes with their transcript' })
+  await panel.select({ label: 'Wait for more messages before sending them to the bot' }, '3000')
+  assert.deepEqual(edits, [
+    { botId: 'bot-1', echo: false },
+    { botId: 'bot-1', quietMs: 3000 }
+  ])
+})
+
 test('channels set by the environment cannot be edited; worker errors are shown', async () => {
   const host = mockHost({
     requests: {

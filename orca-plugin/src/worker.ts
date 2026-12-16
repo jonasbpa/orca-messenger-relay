@@ -4,8 +4,17 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Bot, ConnectorEdit, View } from './protocol'
-import { checkToken, connectors, type Fetch, RelayError, relayUrl, saveConnector, waitForRestart } from './relay'
+import type { Bot, ConnectorEdit, SettingsEdit, View } from './protocol'
+import {
+  checkToken,
+  connectors,
+  type Fetch,
+  RelayError,
+  relayUrl,
+  saveConnector,
+  saveSettings,
+  waitForRestart
+} from './relay'
 
 /** Storage: `{ [botId]: { url } }`. */
 const LINKS = 'links'
@@ -120,17 +129,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     return viewFor(orca, bot)
   })
 
-  orca.panels.handle('relay.saveConnector', async (edit: ConnectorEdit): Promise<View> => {
-    const bot = await selected(orca, edit.botId)
+  /** Runs an edit on the selected bot's relay, then waits for the relay to restart. */
+  async function edited(botId: string, run: (url: string, token: string) => Promise<void>): Promise<View> {
+    const bot = await selected(orca, botId)
     const link = (await links(orca))[bot.id]
     const token = await orca.secrets.get(tokenKey(bot.id))
     if (!link || !token) throw new RelayError('Link a relay to this bot first.', 'conflict')
-    const { botId: _bot, ...rest } = edit
-    await saveConnector(deps.fetch, link.url, token, rest)
+    await run(link.url, token)
     const relay = await waitForRestart(deps.fetch, link.url, token, deps.restartWait)
     if (!relay) {
       return { focus: 'bot', bot, link, relay: null, error: 'Saved. The relay did not answer after its restart: check its log.' }
     }
     return { focus: 'bot', bot, link, relay, error: null }
+  }
+
+  orca.panels.handle('relay.saveConnector', (edit: ConnectorEdit): Promise<View> => {
+    const { botId, ...rest } = edit
+    return edited(botId, (url, token) => saveConnector(deps.fetch, url, token, rest))
+  })
+
+  orca.panels.handle('relay.saveSettings', (edit: SettingsEdit): Promise<View> => {
+    const { botId, ...rest } = edit
+    return edited(botId, (url, token) => saveSettings(deps.fetch, url, token, rest))
   })
 }

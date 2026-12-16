@@ -39,6 +39,8 @@ export type RelayInfo = {
   editable: boolean
   readOnly: string | null
   connectors: Connector[]
+  /** Relay-wide behavior; `envManaged` names the RELAY_* variables that decide instead. */
+  settings: RelaySettings
   webhook: { configured: boolean; lastAttempt: string | null; lastDelivered: boolean | null }
   pending: { buffered: number }
 }
@@ -49,6 +51,10 @@ export type View =
   | { focus: 'unknown'; reason: string }
   | { focus: 'bot'; bot: Bot; link: null }
   | { focus: 'bot'; bot: Bot; link: { url: string }; relay: RelayInfo | null; error: string | null }
+
+export type RelaySettings = { echo: boolean; quietMs: number; envManaged: string[] }
+
+export type SettingsEdit = { botId: string; echo?: boolean; quietMs?: number }
 
 export type ConnectorEdit = {
   botId: string
@@ -73,5 +79,7 @@ declare module 'orca' {
     'relay.unlink': { input: { botId: string }; output: View }
     /** Adds or changes a channel on the bot's relay, then waits for the relay to come back. */
     'relay.saveConnector': { input: ConnectorEdit; output: View }
+    /** Changes relay-wide behavior, then waits for the relay to come back. */
+    'relay.saveSettings': { input: SettingsEdit; output: View }
   }
 }

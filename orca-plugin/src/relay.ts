@@ -1,5 +1,5 @@
 // The relay's admin API as the worker calls it. Pure apart from `fetch`, which tests replace.
-import type { ConnectorEdit, RelayInfo } from './protocol'
+import type { ConnectorEdit, RelayInfo, SettingsEdit } from './protocol'
 
 export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -103,6 +103,19 @@ export async function saveConnector(
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body)
+  })
+}
+
+export async function saveSettings(
+  fetchImpl: Fetch,
+  base: string,
+  token: string,
+  edit: Omit<SettingsEdit, 'botId'>
+): Promise<void> {
+  await call(fetchImpl, base, token, '/v1/settings', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(edit)
   })
 }
 

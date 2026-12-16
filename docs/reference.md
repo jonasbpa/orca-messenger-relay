@@ -146,7 +146,8 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
 | `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
-| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token? }` | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
+| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders? }` | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
+| `PUT /v1/settings` | admin token only; `{ echo?, quietMs? }` | `{ ok, restarting }`, likewise |
 | `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
 | `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
 | `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
@@ -214,6 +215,7 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
       "seenGroups": [{ "id": "-1001234567890", "name": "Team", "lastSeen": 1765190400000 }]
     }
   ],
+  "settings": { "echo": true, "quietMs": 8000, "envManaged": [] }, // relay-wide; envManaged: RELAY_* variables that decide
   "webhook": { "configured": true, "lastAttempt": null, "lastDelivered": null },
   "pending": { "buffered": 0 }
 }
@@ -226,6 +228,8 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 - `allowed`: the whole list, Telegram user ids (digits) or WhatsApp numbers (digits with the country code; spaces, `+`, `-` and brackets are dropped).
 - `token`: the Telegram bot token, which replaces the saved one.
 - `groups`, `allowedGroups` (the whole list) and `groupSenders`: see [Groups](#inbound-the-webhook).
+
+`PUT /v1/settings` changes relay-wide behavior the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript) and `quietMs` (`[debounce] quiet_ms`, up to 120000). A setting decided by `RELAY_TRANSCRIPT_ECHO` or `RELAY_DEBOUNCE_MS` is refused with `409`.
 
 The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting: true }`; then it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value, or a change the relay would refuse at start (two enabled connectors for one channel, a Telegram connector without a token), is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml` or a restart already under way is a `409`. Error messages never repeat a submitted value.
 

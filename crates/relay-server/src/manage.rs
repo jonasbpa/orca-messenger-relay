@@ -340,12 +340,97 @@ pub fn write(config: &Config, id: &str, edit: &Edit) -> Result<(), EditError> {
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
     let next = apply(&text, id, edit, existing)?;
     // The same checks as at start, with the connector variables the relay runs with.
-    config::parse(&next, file, &config.connector_env.0, &config.base_dir).map_err(|e| {
+    config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
         let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
         EditError::Invalid(e)
     })?;
     write_private(file, &next)
         .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
+}
+
+/// The body of `PUT /v1/settings`: relay-wide behavior. What is left out stays.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SettingsEdit {
+    /// Reply to each voice note with its transcript (`[transcription] echo`).
+    pub echo: Option<bool>,
+    /// How long a chat stays quiet before its messages go to the bot (`[debounce] quiet_ms`).
+    pub quiet_ms: Option<u64>,
+}
+
+/// Longest quiet time the API sets (the cap, `max_wait_ms`, is raised to it when lower).
+pub const MAX_QUIET_MS: u64 = 120_000;
+
+/// Sets a key of a top-level table, creating the table when the file has none.
+fn set_in(doc: &mut DocumentMut, table: &str, key: &str, v: toml_edit::Value) -> Result<(), EditError> {
+    let t = doc
+        .entry(table)
+        .or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(false);
+            Item::Table(t)
+        })
+        .as_table_like_mut()
+        .ok_or_else(|| EditError::Conflict(format!("relay.toml: `{table}` is not a table")))?;
+    t.insert(key, Item::Value(v));
+    Ok(())
+}
+
+/// The new text of `relay.toml` with relay-wide settings changed.
+pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditError> {
+    let mut doc: DocumentMut =
+        text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    if let Some(echo) = edit.echo {
+        set_in(&mut doc, "transcription", "echo", echo.into())?;
+    }
+    if let Some(ms) = edit.quiet_ms {
+        if ms > MAX_QUIET_MS {
+            return Err(invalid(format!("quietMs: at most {MAX_QUIET_MS}")));
+        }
+        let ms = i64::try_from(ms).unwrap_or(i64::MAX);
+        set_in(&mut doc, "debounce", "quiet_ms", ms.into())?;
+    }
+    Ok(doc.to_string())
+}
+
+/// Applies a relay-wide settings edit to `relay.toml` (refused where a `RELAY_*` variable
+/// decides), checked and written like a connector edit. The caller restarts the relay.
+pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditError> {
+    let file = config.file.as_deref().ok_or_else(|| {
+        EditError::Conflict(
+            "this relay runs without a relay.toml; its settings come from RELAY_* variables".into(),
+        )
+    })?;
+    for (key, asked) in
+        [("RELAY_TRANSCRIPT_ECHO", edit.echo.is_some()), ("RELAY_DEBOUNCE_MS", edit.quiet_ms.is_some())]
+    {
+        if asked && config.managed_env.0.contains_key(key) {
+            return Err(EditError::Conflict(format!(
+                "{key} is set in the environment or .env; change it there"
+            )));
+        }
+    }
+    let file = &std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
+    let next = apply_settings(&text, edit)?;
+    config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
+        let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
+        EditError::Invalid(e)
+    })?;
+    write_private(file, &next)
+        .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
+}
+
+/// Relay-wide settings as `GET /v1/connectors` shows them.
+pub fn describe_settings(config: &Config) -> Value {
+    let env: Vec<&str> =
+        config::BEHAVIOR_ENV.iter().copied().filter(|k| config.managed_env.0.contains_key(*k)).collect();
+    json!({
+        "echo": config.transcription.echo,
+        "quietMs": config.debounce.quiet_ms,
+        "envManaged": env,
+    })
 }
 
 /// Replaces a file through a private temporary file next to it, so a crash never leaves half a
@@ -540,6 +625,36 @@ settings = { allowed = ["15550100"] }
         assert!(bad(&tg, Edit { group_senders: Some("everyone".into()), ..Edit::default() }));
         assert!(bad(&tg, Edit { allowed_groups: Some(vec!["42".into()]), ..Edit::default() }));
         assert!(bad(&wa, Edit { allowed_groups: Some(vec!["15550100".into()]), ..Edit::default() }));
+    }
+
+    #[test]
+    fn edits_relay_wide_settings() {
+        let out = apply_settings(FILE, &SettingsEdit { echo: Some(false), quiet_ms: Some(3000) }).unwrap();
+        let parsed: toml::Table = toml::from_str(&out).unwrap();
+        assert_eq!(parsed["transcription"]["echo"].as_bool(), Some(false));
+        assert_eq!(parsed["debounce"]["quiet_ms"].as_integer(), Some(3000));
+        assert!(out.contains("# My relay. Keep this comment."));
+        assert!(
+            apply_settings(
+                FILE,
+                &SettingsEdit { quiet_ms: Some(MAX_QUIET_MS + 1), ..SettingsEdit::default() }
+            )
+            .is_err()
+        );
+
+        let dir = std::env::temp_dir().join(format!("relay-manage-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("relay.toml");
+        std::fs::write(&file, FILE.replace("111:old-secret-old-secret-old-secret", TOKEN)).unwrap();
+        let env: Env = [("RELAY_DEBOUNCE_MS".to_string(), "100".to_string())].into();
+        let config = config::load(Some(&file), &env, &dir).unwrap();
+        assert_eq!(describe_settings(&config)["envManaged"], json!(["RELAY_DEBOUNCE_MS"]));
+        let refused = write_settings(&config, &SettingsEdit { quiet_ms: Some(1), ..SettingsEdit::default() });
+        assert!(matches!(refused, Err(EditError::Conflict(_))));
+        write_settings(&config, &SettingsEdit { echo: Some(false), ..SettingsEdit::default() }).unwrap();
+        let after = config::load(Some(&file), &Env::new(), &dir).unwrap();
+        assert!(!after.transcription.echo);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

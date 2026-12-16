@@ -112,6 +112,17 @@ test('shows the relay channels and saves an edit', async () => {
   assert.ok(!JSON.stringify(after).includes(BOT_TOKEN))
 })
 
+test('saves relay-wide behavior', async () => {
+  const relay = useRelay()
+  const worker = await mountWorker(main, { host: host('bot', linked) })
+  stop = () => worker.deactivate()
+  const v = await worker.request('relay.saveSettings', { botId: 'bot-1', echo: false, quietMs: 3000 })
+  const put = relay.calls.find((c) => c.method === 'PUT')
+  assert.equal(put?.path, '/v1/settings')
+  assert.deepEqual(put?.body, { echo: false, quietMs: 3000 })
+  assert.ok(v.focus === 'bot' && v.link && v.relay?.settings.quietMs === 3000)
+})
+
 test('a refused edit reaches the panel with the relay reason', async () => {
   useRelay()
   const worker = await mountWorker(main, { host: host('bot', linked) })

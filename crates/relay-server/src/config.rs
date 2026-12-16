@@ -36,20 +36,21 @@ pub struct Config {
     /// Ids of connectors whose settings come (partly) from `RELAY_*` variables: editing them in
     /// the file would not take effect, so the API leaves them alone.
     pub env_managed: Vec<String>,
-    /// The `RELAY_*` variables that configure connectors, so an edit is checked with them.
-    pub connector_env: ConnectorEnv,
+    /// The `RELAY_*` variables of settings the API edits (connectors, transcript echo, debounce),
+    /// so an edit is checked with them and refused where a variable decides.
+    pub managed_env: ManagedEnv,
 }
 
-/// Connector variables of the environment. They can hold a bot token: the debug form shows
-/// only their names.
+/// The environment variables of settings the API edits. They can hold a bot token: the debug
+/// form shows only their names.
 #[derive(Clone, Default, PartialEq)]
-pub struct ConnectorEnv(pub Env);
+pub struct ManagedEnv(pub Env);
 
-impl std::fmt::Debug for ConnectorEnv {
+impl std::fmt::Debug for ManagedEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut keys: Vec<&String> = self.0.keys().collect();
         keys.sort();
-        f.debug_tuple("ConnectorEnv").field(&keys).finish()
+        f.debug_tuple("ManagedEnv").field(&keys).finish()
     }
 }
 
@@ -662,9 +663,13 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
         ignored,
         file: file.map(Path::to_path_buf),
         env_managed,
-        connector_env: ConnectorEnv(
+        managed_env: ManagedEnv(
             env.iter()
-                .filter(|(k, _)| TELEGRAM_ENV.contains(&k.as_str()) || WHATSAPP_ENV.contains(&k.as_str()))
+                .filter(|(k, _)| {
+                    TELEGRAM_ENV.contains(&k.as_str())
+                        || WHATSAPP_ENV.contains(&k.as_str())
+                        || BEHAVIOR_ENV.contains(&k.as_str())
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ),
@@ -678,6 +683,8 @@ const TELEGRAM_ENV: [&str; 4] = [
     "RELAY_TELEGRAM_ALLOWED_USERS",
     "RELAY_TELEGRAM_API_URL",
 ];
+/// Variables of the relay-wide settings the API edits (`PUT /v1/settings`).
+pub const BEHAVIOR_ENV: [&str; 2] = ["RELAY_TRANSCRIPT_ECHO", "RELAY_DEBOUNCE_MS"];
 const WHATSAPP_ENV: [&str; 4] =
     ["RELAY_WHATSAPP_ENABLED", "RELAY_ALLOWED_NUMBERS", "RELAY_WHATSAPP_CONNECTOR", "RELAY_WA_DB"];
 

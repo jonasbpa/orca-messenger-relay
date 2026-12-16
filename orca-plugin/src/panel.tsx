@@ -464,6 +464,45 @@ function ConnectorCard({ bot, relay, c }: { bot: Bot; relay: RelayInfo; c: Conne
   )
 }
 
+const WAITS = [0, 3000, 8000, 15000, 30000]
+
+function waitLabel(ms: number): string {
+  if (ms === 0) return 'Send each message at once'
+  return `${ms / 1000} seconds${ms === 8000 ? ' (default)' : ''}`
+}
+
+function Behavior({ bot, relay }: { bot: Bot; relay: RelayInfo }) {
+  const { echo, quietMs, envManaged } = relay.settings
+  const disabled = read(busy) || !relay.editable
+  const waits = WAITS.includes(quietMs) ? WAITS : [...WAITS, quietMs].sort((a, b) => a - b)
+  const saveSettings = (edit: { echo?: boolean; quietMs?: number }, done: string) =>
+    act(() => plugin.request('relay.saveSettings', { botId: bot.id, ...edit }, { timeoutMs: 60000 }), done)
+  return (
+    <Card title="Behavior" description="For every channel of this relay.">
+      <Stack gap="sm">
+        <Switch
+          label="Reply to voice notes with their transcript"
+          checked={echo}
+          disabled={disabled || envManaged.includes('RELAY_TRANSCRIPT_ECHO')}
+          onChange={(on) => saveSettings({ echo: on }, on ? 'Transcripts are echoed.' : 'Transcripts are no longer echoed.')}
+        />
+        <Select
+          label="Wait for more messages before sending them to the bot"
+          value={String(quietMs)}
+          options={waits.map((ms) => ({ value: String(ms), label: waitLabel(ms) }))}
+          disabled={disabled || envManaged.includes('RELAY_DEBOUNCE_MS')}
+          onChange={(v) => saveSettings({ quietMs: Number(v) }, 'Saved. The relay restarted its channels.')}
+        />
+        {envManaged.length > 0 && (
+          <Text muted size="sm">
+            Set by {envManaged.join(' and ')} on the relay's machine; change it there.
+          </Text>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
 function RelayStatus({ v }: { v: Linked }) {
   const relay = v.relay
   return (
@@ -597,6 +636,7 @@ function LinkedView({ v }: { v: Linked }) {
           )}
         </Stack>
       )}
+      {relay && <Behavior bot={bot} relay={relay} />}
       <Collapsible title="Relay connection" description={v.link.url}>
         <Stack gap="sm">
           <Text muted size="sm">

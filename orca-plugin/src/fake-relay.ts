@@ -12,6 +12,7 @@ export function relayInfo(connectors: Connector[] = []): RelayInfo {
     editable: true,
     readOnly: null,
     connectors,
+    settings: { echo: true, quietMs: 8000, envManaged: [] },
     webhook: { configured: true, lastAttempt: null, lastDelivered: null },
     pending: { buffered: 0 }
   }
@@ -77,6 +78,12 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
         if (edit.allowed) next.allowed = edit.allowed
         if (edit.token) next.secrets = { token: true }
         if (!existing) relay.info.connectors.push(next)
+        return json(200, { ok: true, restarting: true })
+      }
+      if (method === 'PUT' && u.pathname === '/v1/settings') {
+        const edit = body as { echo?: boolean; quietMs?: number }
+        if (edit.echo !== undefined) relay.info.settings.echo = edit.echo
+        if (edit.quietMs !== undefined) relay.info.settings.quietMs = edit.quietMs
         return json(200, { ok: true, restarting: true })
       }
       return json(404, { ok: false, error: 'not found' })
