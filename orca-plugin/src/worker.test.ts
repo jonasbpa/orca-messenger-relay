@@ -152,6 +152,8 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   ])
   assert.ok(sys.runs.filter((r) => r.args.includes('service')).every((r) => r.args.includes(config)))
   assert.ok(after.focus === 'bot' && after.link?.mode === 'service')
+  // A relay the panel set up is stopped, not unlinked (that would leave it running for no bot).
+  await assert.rejects(worker.request('relay.unlink', { botId: BOT.id }), /stop it instead/)
 })
 
 test('a relay run inside Orca stops with the worker, and one left by an earlier worker is stopped first', async () => {
@@ -174,6 +176,18 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   assert.ok(relay.calls.some((c) => c.path === '/v1/shutdown'), 'the orphan was asked to stop')
   await worker.deactivate()
   assert.ok(sys.children[0].inputClosed)
+})
+
+test('a relay set up again keeps the port of its relay.toml', async () => {
+  const { sys } = setUp()
+  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  sys.files.set('/home/u/.config/orca-relay/bots/nova-bot1/relay.toml', 'bot_name = "Nova"\n[api]\nlisten = "127.0.0.1:7799"\n')
+  startsRelays(sys, BOT.id)
+  const h = host('bot')
+  const worker = await mount(h)
+  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  assert.ok(!sys.runs.some((r) => r.args[0] === 'init'), 'the existing file is kept')
+  assert.equal((h.data().storage.managed as Record<string, { port: number }>)[BOT.id].port, 7799)
 })
 
 test('an orca-relay too old for the panel is offered an update, never driven', async () => {

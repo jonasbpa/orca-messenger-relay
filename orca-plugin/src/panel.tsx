@@ -829,12 +829,18 @@ function Connection({ v }: { v: Linked }) {
             }
           />
         )}
-        <Text muted size="sm">
-          {link.kind === 'remote'
-            ? 'Forgetting the relay removes its URL and admin token from Orca. The relay keeps running.'
-            : `Unlinking keeps the relay running; it stops serving ${bot.name} until you link it again.`}
-        </Text>
-        <Row>
+        {link.mode ? (
+          <Text muted size="sm">
+            This panel set this relay up for {bot.name}: stop it above, or change how it runs here.
+          </Text>
+        ) : (
+          <Text muted size="sm">
+            {link.kind === 'remote'
+              ? 'Forgetting the relay removes its URL and admin token from Orca. The relay keeps running.'
+              : `Unlinking keeps the relay running; it stops serving ${bot.name} until you link it again.`}
+          </Text>
+        )}
+        {!link.mode && <Row>
           <Button
             variant="outline"
             tone="danger"
@@ -844,7 +850,7 @@ function Connection({ v }: { v: Linked }) {
           >
             {link.kind === 'remote' ? 'Forget relay' : 'Unlink relay'}
           </Button>
-        </Row>
+        </Row>}
       </Stack>
     </Collapsible>
   )

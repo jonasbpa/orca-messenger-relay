@@ -188,6 +188,11 @@ export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMo
   const instance = instanceName(bot)
   const configFile = join(paths.configDir, 'bots', instance, 'relay.toml')
   const stateDir = join(paths.dataDir, 'bots', instance)
+  if (await sys.exists(configFile)) {
+    // Set up before (and forgotten since): keep its file, and the port written in it.
+    const listen = /^\s*listen\s*=\s*"[^"]*:(\d+)"/m.exec(await sys.readText(configFile))
+    if (listen) return { instance, configFile, port: Number(listen[1]), mode }
+  }
   const port = await freePort(sys, taken)
   if (!(await sys.exists(configFile))) {
     await sys.makeDir(join(configFile, '..'))

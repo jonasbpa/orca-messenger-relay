@@ -393,6 +393,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.unlink', async ({ botId }) => {
     const bot = await relays.selected(botId)
+    if ((await relays.managed())[bot.id]) {
+      throw new RelayError('This panel set this relay up for the bot: stop it instead.', 'conflict')
+    }
     const reach = await relays.reach(bot)
     if (reach?.kind === 'local') {
       await saveSettings(deps.sys.fetch, reach.url, reach.token, { orcaBotId: '' })
