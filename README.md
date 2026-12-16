@@ -68,6 +68,16 @@ orca-relay run
 
 The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp](docs/orca-setup.md#whatsapp), [starting at logon](docs/orca-setup.md#5-start-the-relay-at-logon-optional) and a [relay on another machine](docs/orca-setup.md#6-relay-on-another-machine-optional).
 
+## Orca plugin
+
+The **Messenger Relay** plugin adds a panel to Orca's right sidebar that follows the bot selected in the left sidebar: it shows that bot's relay, its Telegram and WhatsApp channels and their status, and lets you add a channel, turn one on or off, change who can talk and replace the Telegram bot token. Give the relay an `admin_token` under `[api]` in `relay.toml` (a new value from `orca-relay token`), restart it, then install the plugin:
+
+```sh
+orca plugin install https://github.com/jonasbpa/orca-messenger-relay/tree/main/orca-plugin
+```
+
+Select a bot, open **Messenger Relay** and link the relay with its URL and admin token. Orca keeps the token in its encrypted secrets, and no secret is shown back after it is saved. [More about the plugin](orca-plugin/README.md)
+
 ## Features
 
 - **Telegram:** private chats with allowed users, inline-button questions with a recommended option and "answer all", native polls and forced replies.

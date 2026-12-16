@@ -24,6 +24,8 @@ scripts/build-archive.sh dev x86_64-unknown-linux-gnu  # a release archive in di
 scripts/check-linux-archive.sh dist/orca-relay-dev-x86_64-unknown-linux-gnu.tar.gz  # glibc limit, starts on each supported system
 (cd connectors/whatsmeow && go vet ./... && go test ./... && go build -o whatsmeow-connector .)
 (cd connectors/baileys && corepack pnpm install && corepack pnpm test)
+(cd orca-plugin && orca plugin validate . && orca plugin test . && orca plugin check .)
+scripts/typecheck-plugin.sh                            # the plugin against Orca's typings (needs the Orca CLI and npm)
 ```
 
 `RELAY_CONFORMANCE=1 RELAY_TEST_CONNECTOR=<command> cargo test -p relay-server --test external` runs the relay against an external connector (in its fake mode).
@@ -37,6 +39,7 @@ One binary, `orca-relay` (`crates/orca-relay`), on a Rust workspace:
 - **`relay-store`**: rusqlite. `BASELINE` is the first relay's schema (user_version 1) so its `relay.db` opens as is; `MIGRATIONS` is **append-only**. The buffer keeps every accepted message until its batch is done with (replayed on start, attempts counted); connector key-value state is namespaced `connector:<id>:`.
 - **`relay-server`**: config (`config.rs`: `relay.toml` + `RELAY_*` env, the old env names mapped to connectors), the hub (`core.rs`: handles, event loop, accept/replay/shutdown), forwarding (`forward.rs`: payloads, media download through `media.download`, transcription and echo, webhook POST with retries), answers to questions (`answers.rs`), sending with capability checks (`send.rs`), the axum API (`api.rs`), the stdio host for external connectors with restarts (`stdio.rs`), transcription (`transcriber.rs`), optional TLS (`tls.rs`, feature `tls`).
 - **`relay-conformance`**: the suite every connector passes (`orca-relay conformance`).
+- **`orca-plugin`**: the Orca plugin (`trusted-worker` + components panel). The worker finds the selected bot (`bot.json` of the focused folder workspace), keeps each bot's relay URL in plugin storage and its admin token in plugin secrets, and calls `GET/PUT /v1/connectors` (`relay-server/src/manage.rs`: presets only, `relay.toml` edited in place with `toml_edit`, then an in-process restart). The panel uses Orca's own components only; no secret goes back to it.
 - **Connectors**: `connectors/telegram` (built in; frankenstein's client as transport with our own tolerant message types), `connectors/whatsapp-rust` (built in, feature `whatsapp-rust`, experimental on Windows/macOS), `connectors/whatsmeow` (Go, external, recommended) and `connectors/baileys` (Node, external example).
 
 Messages flow: connector `inbound` → `Core::accept` (allowlist re-check, buffer, ack) → `Core::process` (dedupe, debouncer) → `deliver` (merge, POST, history, buffer done, owner notice on failure). Sends: API → `Core::send` → capability checks → `Connector::call`.

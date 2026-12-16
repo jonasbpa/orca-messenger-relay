@@ -133,6 +133,8 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/history` | `channel, chatId, limit?, before?` | `{ ok, messages }` |
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
+| `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
+| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token? }` | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
 | `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
 | `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
 | `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
@@ -166,6 +168,50 @@ Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until som
   - Up to 8 questions of up to 10 options (labels up to 60 characters).
 - **`poll`**: `{ question, options: [2-10 labels], multi? }`, sent alone.
 - **`forceReply`**: `true` or `{ placeholder }` with `text`.
+
+## Connector settings (the Orca plugin)
+
+The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channels through two endpoints. They take only the admin token, and only when `api.admin_token` (`RELAY_ADMIN_TOKEN`) is set: the bot's API token can never change who may talk to it.
+
+`GET /v1/connectors` lists every connector in the configuration, disabled ones included:
+
+```jsonc
+{
+  "ok": true,
+  "version": "0.2.1",
+  "botName": "Nova",
+  "editable": true, // false when the relay runs without a relay.toml
+  "readOnly": null, // why it is not editable
+  "connectors": [
+    {
+      "id": "telegram",
+      "kind": "telegram",
+      "channel": "telegram",
+      "preset": "telegram", // "telegram", "whatsmeow", "whatsapp-rust", or null for a custom connector
+      "enabled": true,
+      "allowed": ["100001"],
+      "secrets": { "token": true }, // whether each secret is set; never its value
+      "envManaged": false, // set by RELAY_* variables: shown, not editable
+      "started": true, // the rest only for enabled connectors
+      "state": "connected", // starting, pairing, connected, disconnected, loggedOut, error
+      "detail": null,
+      "pairing": false,
+      "lastInbound": null
+    }
+  ],
+  "webhook": { "configured": true, "lastAttempt": null, "lastDelivered": null },
+  "pending": { "buffered": 0 }
+}
+```
+
+`PUT /v1/connectors/{id}` changes a connector, or adds one when no connector has that id. Every field is optional and what is left out stays:
+
+- `preset` (needed to add one): `telegram` (built in), `whatsmeow` (the external connector, command `whatsmeow-connector`) or `whatsapp-rust` (built in, experimental). A request never names a command; a connector's kind cannot change.
+- `enabled`: `true` or `false`.
+- `allowed`: the whole list, Telegram user ids (digits) or WhatsApp numbers (digits with the country code; spaces, `+`, `-` and brackets are dropped).
+- `token`: the Telegram bot token, which replaces the saved one.
+
+The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting: true }`; then it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml`, two enabled connectors for one channel or a restart already under way is a `409`. Error messages never repeat a submitted value.
 
 ## History
 

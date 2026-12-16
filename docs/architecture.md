@@ -26,6 +26,7 @@ A message is acknowledged to the platform only after it is in the buffer, and it
 | `connectors/whatsapp-rust` | Built-in WhatsApp connector (Rust, experimental) |
 | `connectors/whatsmeow` | External WhatsApp connector (Go) |
 | `connectors/baileys` | External WhatsApp connector (Node) |
+| `orca-plugin` | Orca plugin: a sidebar panel per bot that shows and edits the relay's channels through the admin API (TypeScript, no build step) |
 | `schema/v1` | Generated JSON Schema of the protocol (checked in CI) |
 | `scripts` | Windows helpers kept from the first release (send, history, Orca terminal), the release lockfile sync, and the build and Linux check of the release archives |
 | `docs` | Setup guide, reference, protocol, connectors, migration, releasing |
