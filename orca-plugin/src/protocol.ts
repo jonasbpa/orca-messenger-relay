@@ -1,0 +1,64 @@
+// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+
+/** The Orca bot selected in the left sidebar, from its home folder's bot.json. */
+export type Bot = { id: string; name: string }
+
+/** A channel preset the relay can add (see the relay's docs/reference.md). */
+export type Preset = 'telegram' | 'whatsmeow' | 'whatsapp-rust'
+
+/** One relay connector, as `GET /v1/connectors` shows it. Secrets only say whether they are set. */
+export type Connector = {
+  id: string
+  kind: string
+  channel: string
+  preset: Preset | null
+  enabled: boolean
+  allowed: string[]
+  secrets: { token?: boolean }
+  envManaged: boolean
+  started?: boolean
+  state?: string
+  detail?: string | null
+  pairing?: boolean
+  lastInbound?: string | null
+}
+
+export type RelayInfo = {
+  version: string
+  botName: string
+  editable: boolean
+  readOnly: string | null
+  connectors: Connector[]
+  webhook: { configured: boolean; lastAttempt: string | null; lastDelivered: boolean | null }
+  pending: { buffered: number }
+}
+
+/** What the panel shows. The admin token is never part of it. */
+export type View =
+  | { focus: 'none' }
+  | { focus: 'unknown'; reason: string }
+  | { focus: 'bot'; bot: Bot; link: null }
+  | { focus: 'bot'; bot: Bot; link: { url: string }; relay: RelayInfo | null; error: string | null }
+
+export type ConnectorEdit = {
+  botId: string
+  id: string
+  preset?: Preset
+  enabled?: boolean
+  allowed?: string[]
+  /** Telegram bot token; left out keeps the saved one. */
+  token?: string
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** The selected bot, its linked relay and the relay's channels. */
+    'relay.view': { output: View }
+    /** Links a relay to a bot after checking the URL and admin token against it. */
+    'relay.link': { input: { botId: string; url: string; token: string }; output: View }
+    /** Forgets a bot's relay (the relay itself is not touched). */
+    'relay.unlink': { input: { botId: string }; output: View }
+    /** Adds or changes a channel on the bot's relay, then waits for the relay to come back. */
+    'relay.saveConnector': { input: ConnectorEdit; output: View }
+  }
+}

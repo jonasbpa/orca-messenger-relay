@@ -1,0 +1,135 @@
+// The panel against a stand-in worker: what it shows per focus and what it asks the worker.
+import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { ADMIN, BOT_TOKEN, relayInfo, telegram } from './fake-relay'
+import * as panelModule from './panel'
+import type { ConnectorEdit, View } from './protocol'
+
+const bot = { id: 'bot-1', name: 'Nova' }
+const linkedView = (over: Partial<Extract<View, { relay: unknown }>> = {}): View => ({
+  focus: 'bot',
+  bot,
+  link: { url: 'http://127.0.0.1:7780' },
+  relay: relayInfo([telegram()]),
+  error: null,
+  ...over
+})
+
+/** Whether the drawn tree shows this text anywhere (titles and values included). */
+const shows = (p: TestPanel, text: string) => JSON.stringify(p.tree()).includes(text)
+
+let panel: TestPanel | undefined
+afterEach(async () => {
+  await panel?.unmount()
+  panel = undefined
+})
+
+test('outside a bot it only asks to select one', async () => {
+  panel = await mount(panelModule, { host: mockHost({ requests: { 'relay.view': { focus: 'none' } } }) })
+  assert.ok(shows(panel, 'Select a bot'))
+  assert.equal(panel.find({ text: 'Link relay' }), null)
+  assert.deepEqual(panel.errors, [])
+})
+
+test('links a relay and never keeps the token in the form', async () => {
+  let sent: { botId: string; url: string; token: string } | undefined
+  const host = mockHost({
+    requests: {
+      'relay.view': { focus: 'bot', bot, link: null },
+      'relay.link': (input) => {
+        sent = input
+        return linkedView()
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(shows(panel, 'No relay linked to Nova'))
+  await panel.type({ label: 'Admin token' }, ADMIN)
+  await panel.press({ text: 'Link relay' })
+  assert.deepEqual(sent, { botId: 'bot-1', url: 'http://127.0.0.1:7780', token: ADMIN })
+  assert.ok(panel.find({ text: 'Relay linked.' }))
+  assert.ok(shows(panel, 'Telegram'))
+  assert.ok(!JSON.stringify(panel.tree()).includes(ADMIN))
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('shows channels and edits the allowlist and token', async () => {
+  const edits: ConnectorEdit[] = []
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView(),
+      'relay.saveConnector': (edit) => {
+        edits.push(edit)
+        return linkedView({ relay: relayInfo([telegram({ allowed: ['42', '7'] })]) })
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: 'Connected' }))
+  assert.ok(panel.find({ text: 'Relay online' }))
+  await panel.press({ text: 'Edit' })
+  await panel.type({ label: 'Telegram user ids' }, '42\n7', { replace: true })
+  await panel.type({ label: 'Bot token' }, BOT_TOKEN)
+  await panel.press({ text: 'Save' })
+  assert.deepEqual(edits, [{ botId: 'bot-1', id: 'telegram', allowed: ['42', '7'], token: BOT_TOKEN }])
+  assert.ok(panel.find({ text: /Saved\./ }))
+  assert.ok(shows(panel, '42, 7'))
+  assert.ok(!JSON.stringify(panel.tree()).includes(BOT_TOKEN))
+  assert.deepEqual(panel.errors, [])
+})
+
+test('the switch turns a channel off', async () => {
+  const edits: ConnectorEdit[] = []
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView(),
+      'relay.saveConnector': (edit) => {
+        edits.push(edit)
+        return linkedView({ relay: relayInfo([telegram({ enabled: false })]) })
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.toggle({ label: 'Enabled' })
+  assert.deepEqual(edits, [{ botId: 'bot-1', id: 'telegram', enabled: false }])
+  assert.ok(panel.find({ text: 'Off' }))
+})
+
+test('adds a WhatsApp channel from its preset', async () => {
+  const edits: ConnectorEdit[] = []
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView({ relay: relayInfo([]) }),
+      'relay.saveConnector': (edit) => {
+        edits.push(edit)
+        return linkedView()
+      }
+    }
+  })
+  panel = await mount(panelModule, { host })
+  await panel.press({ text: 'Add channel' })
+  await panel.select({ label: 'Channel' }, 'whatsmeow')
+  assert.equal(panel.find({ label: 'Bot token' }), null)
+  await panel.type({ label: 'Phone numbers' }, '15550100')
+  await panel.press({ role: 'button', text: 'Add channel' })
+  assert.deepEqual(edits, [
+    { botId: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: ['15550100'], enabled: true }
+  ])
+})
+
+test('channels set by the environment cannot be edited; worker errors are shown', async () => {
+  const host = mockHost({
+    requests: {
+      'relay.view': linkedView({ relay: relayInfo([telegram({ envManaged: true })]) })
+    }
+  })
+  panel = await mount(panelModule, { host })
+  assert.equal(panel.find({ text: 'Edit' }), null)
+  assert.ok(panel.find({ text: /RELAY_\* variables/ }))
+
+  await panel.unmount()
+  panel = await mount(panelModule, {
+    host: mockHost({ requests: { 'relay.view': linkedView({ relay: null, error: 'The relay does not answer.' }) } })
+  })
+  assert.ok(panel.find({ text: 'Relay offline' }))
+  assert.ok(panel.find({ text: 'The relay does not answer.' }))
+})

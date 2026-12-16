@@ -1,0 +1,42 @@
+{
+  "manifestVersion": 2,
+  "id": "messenger-relay",
+  "name": "Messenger Relay",
+  "version": "0.2.1",
+  "description": "See and change the Telegram and WhatsApp channels of the orca-relay that serves the bot selected in Orca's sidebar.",
+  "license": "MIT",
+  "repository": "https://github.com/jonasbpa/orca-messenger-relay",
+  "homepage": "https://github.com/jonasbpa/orca-messenger-relay",
+  "author": {
+    "name": "orca-messenger-relay contributors",
+    "url": "https://github.com/jonasbpa/orca-messenger-relay"
+  },
+  "engines": {
+    "orca": ">=1.4.247"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "relay",
+        "title": "Messenger Relay",
+        "icon": "plug",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}

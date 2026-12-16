@@ -1,0 +1,505 @@
+// The Messenger relay panel: follows the bot selected in Orca's left sidebar and shows the
+// channels of the orca-relay linked to it. Built from Orca's own components only, so it takes
+// Orca's theme, spacing and type like the built-in panels.
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Card,
+  Code,
+  Collapsible,
+  EmptyState,
+  Field,
+  Input,
+  KeyValue,
+  on,
+  plugin,
+  read,
+  RelativeTime,
+  Row,
+  Select,
+  set,
+  Skeleton,
+  Stack,
+  Switch,
+  Text,
+  Textarea,
+  type PanelContext
+} from 'orca'
+import type { Bot, Connector, ConnectorEdit, Preset, RelayInfo, View } from './protocol'
+import { splitList } from './relay'
+
+type Feedback = { tone: 'success' | 'danger'; text: string } | null
+type Linked = Extract<View, { focus: 'bot'; link: { url: string } }>
+
+const DEFAULT_URL = 'http://127.0.0.1:7780'
+
+const PRESETS: { value: Preset; label: string; channel: string; id: string }[] = [
+  { value: 'telegram', label: 'Telegram', channel: 'telegram', id: 'telegram' },
+  { value: 'whatsmeow', label: 'WhatsApp (whatsmeow, recommended)', channel: 'whatsapp', id: 'whatsapp' },
+  { value: 'whatsapp-rust', label: 'WhatsApp (built in, experimental)', channel: 'whatsapp', id: 'whatsapp' }
+]
+
+const view = atom<View | null>(null)
+const busy = atom(false)
+const feedback = atom<Feedback>(null)
+/** The connector being edited, `new` for one being added, or null. */
+const editing = atom<string | null>(null)
+const formPreset = atom<Preset>('telegram')
+const formAllowed = atom('')
+const formToken = atom('')
+const linkUrl = atom(DEFAULT_URL)
+const linkToken = atom('')
+
+let request = 0
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function focusKey(v: View | null): string {
+  return v?.focus === 'bot' ? `bot:${v.bot.id}` : (v?.focus ?? '')
+}
+
+/** Shows a worker answer, unless a newer request started meanwhile. */
+function show(next: View, mine: number): void {
+  if (mine !== request) return
+  if (focusKey(read(view)) !== focusKey(next)) {
+    set(editing, null)
+    set(feedback, null)
+    set(linkToken, '')
+  }
+  set(view, next)
+}
+
+async function refresh(): Promise<void> {
+  const mine = ++request
+  try {
+    show(await plugin.request('relay.view'), mine)
+  } catch (err) {
+    if (mine === request) set(view, { focus: 'unknown', reason: errorText(err) })
+  }
+}
+
+async function act(work: () => Promise<View>, done: string): Promise<void> {
+  set(busy, true)
+  set(feedback, null)
+  const mine = ++request
+  try {
+    const next = await work()
+    show(next, mine)
+    const failed = next.focus === 'bot' && next.link !== null && next.error !== null
+    set(feedback, failed ? null : { tone: 'success', text: done })
+    return
+  } catch (err) {
+    set(feedback, { tone: 'danger', text: errorText(err) })
+  } finally {
+    set(busy, false)
+  }
+}
+
+function linkRelay(bot: Bot): Promise<void> {
+  return act(async () => {
+    const next = await plugin.request('relay.link', { botId: bot.id, url: read(linkUrl), token: read(linkToken) })
+    set(linkToken, '')
+    return next
+  }, 'Relay linked.')
+}
+
+function startEdit(c: Connector | null): void {
+  set(feedback, null)
+  set(formToken, '')
+  if (c) {
+    set(formAllowed, c.allowed.join('\n'))
+    set(editing, c.id)
+  } else {
+    set(formAllowed, '')
+    set(editing, 'new')
+  }
+}
+
+function save(bot: Bot, edit: Omit<ConnectorEdit, 'botId'>, done: string): Promise<void> {
+  return act(async () => {
+    const next = await plugin.request('relay.saveConnector', { botId: bot.id, ...edit }, { timeoutMs: 60000 })
+    set(editing, null)
+    set(formToken, '')
+    return next
+  }, done)
+}
+
+function saveForm(bot: Bot, c: Connector | null): Promise<void> {
+  const token = read(formToken).trim()
+  const allowed = splitList(read(formAllowed))
+  if (c) {
+    return save(bot, { id: c.id, allowed, ...(token ? { token } : {}) }, 'Saved. The relay restarted its channels.')
+  }
+  const preset = PRESETS.find((p) => p.value === read(formPreset)) ?? PRESETS[0]
+  return save(
+    bot,
+    { id: preset.id, preset: preset.value, allowed, enabled: true, ...(token ? { token } : {}) },
+    `${preset.channel === 'telegram' ? 'Telegram' : 'WhatsApp'} added. The relay restarted its channels.`
+  )
+}
+
+export function setup(ctx: PanelContext): void {
+  // Orca also fires it once with the current focus; the first refresh does not wait for it.
+  ctx.subscriptions.push(on('workspace.changed', () => void refresh()))
+  void refresh()
+}
+
+function channelName(c: { channel: string }): string {
+  if (c.channel === 'telegram') return 'Telegram'
+  if (c.channel === 'whatsapp') return 'WhatsApp'
+  return c.channel
+}
+
+function connectorKind(c: Connector): string {
+  switch (c.preset) {
+    case 'telegram':
+      return 'Built-in Telegram connector'
+    case 'whatsmeow':
+      return 'whatsmeow connector'
+    case 'whatsapp-rust':
+      return 'Built-in WhatsApp connector (experimental)'
+    default:
+      return `${c.kind} connector`
+  }
+}
+
+function stateBadge(c: Connector) {
+  if (!c.enabled) return <Badge tone="neutral">Off</Badge>
+  switch (c.state) {
+    case 'connected':
+      return <Badge tone="success">Connected</Badge>
+    case 'pairing':
+      return <Badge tone="warning">Waiting to pair</Badge>
+    case 'disconnected':
+      return <Badge tone="warning">Reconnecting</Badge>
+    case 'loggedOut':
+      return <Badge tone="danger">Logged out</Badge>
+    case 'error':
+      return <Badge tone="danger">Error</Badge>
+    default:
+      return <Badge tone="neutral">Starting</Badge>
+  }
+}
+
+function whoText(c: Connector): string {
+  if (c.allowed.length === 0) return 'Nobody yet'
+  return c.allowed.join(', ')
+}
+
+function ConnectorEditor({ bot, connector }: { bot: Bot; connector: Connector | null }) {
+  const preset = connector?.preset ?? read(formPreset)
+  const telegram = preset === 'telegram'
+  const disabled = read(busy)
+  return (
+    <Stack gap="sm">
+      {connector === null && (
+        <Select
+          label="Channel"
+          value={read(formPreset)}
+          options={PRESETS.map((p) => ({ value: p.value, label: p.label }))}
+          disabled={disabled}
+          onChange={(v) => set(formPreset, v as Preset)}
+        />
+      )}
+      <Field
+        label={telegram ? 'Telegram user ids' : 'Phone numbers'}
+        description={
+          telegram
+            ? 'One per line. Message the bot on Telegram and it answers with your id.'
+            : 'One per line, digits with the country code.'
+        }
+      >
+        <Textarea
+          label={telegram ? 'Telegram user ids' : 'Phone numbers'}
+          labelHidden
+          rows={3}
+          value={read(formAllowed)}
+          disabled={disabled}
+          onChange={(v) => set(formAllowed, v)}
+        />
+      </Field>
+      {telegram && (
+        <Field
+          label="Bot token"
+          description={
+            connector?.secrets.token
+              ? 'Saved and hidden. Type a new token only to replace it.'
+              : 'From @BotFather. It is stored in the relay\'s relay.toml and never shown again.'
+          }
+        >
+          <Input
+            label="Bot token"
+            labelHidden
+            type="password"
+            placeholder={connector?.secrets.token ? 'Saved' : '123456:ABC...'}
+            value={read(formToken)}
+            disabled={disabled}
+            onChange={(v) => set(formToken, v)}
+          />
+        </Field>
+      )}
+      <Row gap="xs">
+        <Button variant="solid" tone="accent" disabled={disabled} onPress={() => saveForm(bot, connector)}>
+          {connector ? 'Save' : 'Add channel'}
+        </Button>
+        <Button variant="ghost" disabled={disabled} onPress={() => set(editing, null)}>
+          Cancel
+        </Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function ConnectorCard({ bot, relay, c }: { bot: Bot; relay: RelayInfo; c: Connector }) {
+  const locked = c.envManaged || !relay.editable
+  const disabled = read(busy) || locked
+  const open = read(editing) === c.id
+  return (
+    <Card title={channelName(c)} description={connectorKind(c)}>
+      <Stack gap="sm">
+        <Row justify="between" align="center">
+          {stateBadge(c)}
+          <Switch
+            label="Enabled"
+            checked={c.enabled}
+            disabled={disabled}
+            onChange={(checked) =>
+              save(bot, { id: c.id, enabled: checked }, `${channelName(c)} turned ${checked ? 'on' : 'off'}.`)
+            }
+          />
+        </Row>
+        {c.enabled && c.state === 'pairing' && (
+          <Callout tone="warning" icon="link">
+            <Text>
+              Link the WhatsApp account: run <Code>orca-relay pair {c.id}</Code> on the relay's machine.
+            </Text>
+          </Callout>
+        )}
+        {c.enabled && c.detail && c.state !== 'connected' && c.state !== 'pairing' && (
+          <Text tone="danger" size="sm">
+            {c.detail}
+          </Text>
+        )}
+        {open ? (
+          <ConnectorEditor bot={bot} connector={c} />
+        ) : (
+          <Stack gap="xs">
+            <KeyValue
+              items={[
+                { label: 'Who can talk', value: whoText(c) },
+                ...(c.preset === 'telegram'
+                  ? [{ label: 'Bot token', value: c.secrets.token ? 'Saved' : 'Missing' }]
+                  : []),
+                ...(c.lastInbound ? [{ label: 'Last message', value: new Date(c.lastInbound).toLocaleString() }] : [])
+              ]}
+            />
+            {c.envManaged ? (
+              <Text muted size="sm">
+                Set by RELAY_* variables on the relay's machine; change it there.
+              </Text>
+            ) : (
+              <Row>
+                <Button variant="outline" size="sm" icon="edit" disabled={disabled} onPress={() => startEdit(c)}>
+                  Edit
+                </Button>
+              </Row>
+            )}
+          </Stack>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
+function RelayStatus({ v }: { v: Linked }) {
+  const relay = v.relay
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center">
+          <Badge tone={relay ? 'success' : 'danger'}>{relay ? 'Relay online' : 'Relay offline'}</Badge>
+          {relay && (
+            <Text muted size="sm">
+              v{relay.version}
+            </Text>
+          )}
+        </Row>
+        <Button variant="ghost" size="sm" icon="refresh" disabled={read(busy)} onPress={refresh}>
+          Refresh
+        </Button>
+      </Row>
+      {relay && (
+        <KeyValue
+          items={[
+            {
+              label: 'Webhook',
+              value: !relay.webhook.configured
+                ? 'Not set'
+                : relay.webhook.lastDelivered === false
+                  ? 'Last call failed'
+                  : 'Set'
+            },
+            { label: 'Waiting messages', value: String(relay.pending.buffered) }
+          ]}
+        />
+      )}
+      {relay?.webhook.lastAttempt && (
+        <Text muted size="sm">
+          Last webhook call <RelativeTime at={Date.parse(relay.webhook.lastAttempt)} />
+        </Text>
+      )}
+    </Stack>
+  )
+}
+
+function LinkForm({ bot }: { bot: Bot }) {
+  const disabled = read(busy)
+  return (
+    <Stack gap="md">
+      <EmptyState
+        icon="plug"
+        title={`No relay linked to ${bot.name}`}
+        description="Link the orca-relay that delivers this bot's Telegram and WhatsApp messages to see and change its channels here."
+      />
+      <Card title="Link a relay">
+        <Stack gap="sm">
+          <Input
+            label="Relay URL"
+            value={read(linkUrl)}
+            placeholder={DEFAULT_URL}
+            disabled={disabled}
+            onChange={(v) => set(linkUrl, v)}
+          />
+          <Field
+            label="Admin token"
+            description="The relay's api.admin_token. Orca keeps it in its encrypted secrets; it is never shown again."
+          >
+            <Input
+              label="Admin token"
+              labelHidden
+              type="password"
+              value={read(linkToken)}
+              disabled={disabled}
+              onChange={(v) => set(linkToken, v)}
+              onSubmit={() => linkRelay(bot)}
+            />
+          </Field>
+          <Row>
+            <Button variant="solid" tone="accent" icon="link" disabled={disabled} onPress={() => linkRelay(bot)}>
+              Link relay
+            </Button>
+          </Row>
+        </Stack>
+      </Card>
+    </Stack>
+  )
+}
+
+function LinkedView({ v }: { v: Linked }) {
+  const { bot, relay } = v
+  const adding = read(editing) === 'new'
+  return (
+    <Stack gap="md">
+      <RelayStatus v={v} />
+      {v.error && (
+        <Callout tone="danger" icon="error">
+          <Text>{v.error}</Text>
+        </Callout>
+      )}
+      {relay && relay.botName !== bot.name && (
+        <Callout tone="warning" icon="warning">
+          <Text>
+            This relay names its bot "{relay.botName}". Check that it is the relay of {bot.name}.
+          </Text>
+        </Callout>
+      )}
+      {relay && !relay.editable && (
+        <Callout tone="neutral" icon="info">
+          <Text>Read only: {relay.readOnly ?? 'the relay cannot change its settings'}.</Text>
+        </Callout>
+      )}
+      {relay && (
+        <Stack gap="sm">
+          <Text weight="semibold">Channels</Text>
+          {relay.connectors.length === 0 && !adding && (
+            <Text muted size="sm">
+              No channel yet. Add Telegram or WhatsApp.
+            </Text>
+          )}
+          {relay.connectors.map((c) => (
+            <ConnectorCard key={c.id} bot={bot} relay={relay} c={c} />
+          ))}
+          {adding ? (
+            <Card title="Add a channel">
+              <ConnectorEditor bot={bot} connector={null} />
+            </Card>
+          ) : (
+            relay.editable && (
+              <Row>
+                <Button variant="outline" icon="add" disabled={read(busy)} onPress={() => startEdit(null)}>
+                  Add channel
+                </Button>
+              </Row>
+            )
+          )}
+        </Stack>
+      )}
+      <Collapsible title="Relay connection" description={v.link.url}>
+        <Stack gap="sm">
+          <Text muted size="sm">
+            Forgetting the relay removes its URL and admin token from Orca. The relay keeps running.
+          </Text>
+          <Row>
+            <Button
+              variant="outline"
+              tone="danger"
+              size="sm"
+              disabled={read(busy)}
+              onPress={() => act(() => plugin.request('relay.unlink', { botId: bot.id }), 'Relay forgotten.')}
+            >
+              Forget relay
+            </Button>
+          </Row>
+        </Stack>
+      </Collapsible>
+    </Stack>
+  )
+}
+
+export default function Panel() {
+  const v = read(view)
+  const note = read(feedback)
+  if (v === null) return <Skeleton lines={4} label="Loading" />
+  if (v.focus === 'none') {
+    return (
+      <EmptyState
+        icon="bot"
+        title="Select a bot"
+        description="Pick a bot in the left sidebar to see the messenger channels its relay serves."
+      />
+    )
+  }
+  if (v.focus === 'unknown') {
+    return <EmptyState icon="warning" title="No bot selected" description={v.reason} />
+  }
+  return (
+    <Box padding="none">
+      <Stack gap="md">
+        <Text muted size="sm">
+          {v.bot.name}
+        </Text>
+        {note && (
+          <Callout tone={note.tone} icon={note.tone === 'success' ? 'check' : 'error'}>
+            <Text>{note.text}</Text>
+          </Callout>
+        )}
+        {v.link === null ? <LinkForm bot={v.bot} /> : <LinkedView v={v} />}
+      </Stack>
+    </Box>
+  )
+}

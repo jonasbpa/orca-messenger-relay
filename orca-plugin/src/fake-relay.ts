@@ -1,0 +1,83 @@
+// A stand-in for orca-relay's admin API, for the tests: it answers `fetch` like the relay does.
+import type { Connector, RelayInfo } from './protocol'
+import type { Fetch } from './relay'
+
+export const ADMIN = 'a'.repeat(40)
+export const BOT_TOKEN = '123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345'
+
+export function relayInfo(connectors: Connector[] = []): RelayInfo {
+  return {
+    version: '0.2.1',
+    botName: 'Nova',
+    editable: true,
+    readOnly: null,
+    connectors,
+    webhook: { configured: true, lastAttempt: null, lastDelivered: null },
+    pending: { buffered: 0 }
+  }
+}
+
+export function telegram(over: Partial<Connector> = {}): Connector {
+  return {
+    id: 'telegram',
+    kind: 'telegram',
+    channel: 'telegram',
+    preset: 'telegram',
+    enabled: true,
+    allowed: ['42'],
+    secrets: { token: true },
+    envManaged: false,
+    started: true,
+    state: 'connected',
+    detail: null,
+    pairing: false,
+    lastInbound: null,
+    ...over
+  }
+}
+
+export type FakeRelay = {
+  fetch: Fetch
+  info: RelayInfo
+  /** Every request: method, path, authorization header and JSON body. */
+  calls: { method: string; path: string; auth: string | null; body: unknown }[]
+  down: boolean
+}
+
+export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay {
+  const relay: FakeRelay = {
+    info,
+    calls: [],
+    down: false,
+    fetch: async (url, init = {}) => {
+      if (relay.down) throw new TypeError('fetch failed')
+      const u = new URL(url)
+      const method = init.method ?? 'GET'
+      const headers = (init.headers ?? {}) as Record<string, string>
+      const auth = headers.authorization ?? null
+      const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
+      relay.calls.push({ method, path: u.pathname, auth, body })
+      const json = (status: number, value: unknown) =>
+        new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
+      if (auth !== `Bearer ${ADMIN}`) return json(403, { ok: false, error: 'Forbidden resource' })
+      if (method === 'GET' && u.pathname === '/v1/connectors') return json(200, { ok: true, ...relay.info })
+      const m = /^\/v1\/connectors\/([^/]+)$/.exec(u.pathname)
+      if (method === 'PUT' && m) {
+        const id = decodeURIComponent(m[1])
+        const edit = body as { preset?: string; enabled?: boolean; allowed?: string[]; token?: string }
+        if (edit.allowed?.some((a) => !/^\d+$/.test(a))) {
+          return json(400, { ok: false, error: 'allowed: Telegram user ids are digits only' })
+        }
+        const existing = relay.info.connectors.find((c) => c.id === id)
+        const next = existing ?? telegram({ id, allowed: [], secrets: { token: false } })
+        if (edit.enabled !== undefined) next.enabled = edit.enabled
+        if (edit.allowed) next.allowed = edit.allowed
+        if (edit.token) next.secrets = { token: true }
+        if (!existing) relay.info.connectors.push(next)
+        return json(200, { ok: true, restarting: true })
+      }
+      return json(404, { ok: false, error: 'not found' })
+    }
+  }
+  return relay
+}
