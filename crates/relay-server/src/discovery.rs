@@ -15,6 +15,16 @@ pub fn file_for(dir: &Path, port: u16) -> PathBuf {
     dir.join(format!("relay-{port}.json"))
 }
 
+/// A path as people write it: Windows' canonical form starts with `\\?\`, which other
+/// programs (the Orca plugin) do not expect.
+fn plain(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => s.into_owned(),
+    }
+}
+
 /// What the file holds.
 pub fn describe(core: &Core, url: &str) -> Value {
     let c = &core.config;
@@ -25,7 +35,7 @@ pub fn describe(core: &Core, url: &str) -> Value {
         "token": core.session_token,
         "botName": c.bot_name,
         "orcaBotId": c.orca_bot_id,
-        "configFile": c.file.as_ref().map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())),
+        "configFile": c.file.as_ref().map(|f| plain(&std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()))),
         "stateDir": c.state_dir,
         "startedAt": relay_core::time::iso_ms(relay_core::time::now_ms()),
     })

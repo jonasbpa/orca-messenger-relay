@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { follow } from './events'
 import {
+  binaryVersion,
   createRelay,
   findBinary,
   installBinary,
@@ -68,8 +69,8 @@ async function pluginVersion(): Promise<string> {
   return version
 }
 
-const samePath = (a: string | null | undefined, b: string | null | undefined) =>
-  !!a && !!b && a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase()
+const plainPath = (p: string) => p.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').toLowerCase()
+const samePath = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && plainPath(a) === plainPath(b)
 
 /**
  * Orca focuses a bot's home folder when the bot is selected; that folder holds bot.json. The
@@ -147,8 +148,10 @@ class Relays {
   }
 
   async setup(live: Instance[]): Promise<Setup> {
+    const binary = await findBinary(deps.sys)
     return {
-      binary: await findBinary(deps.sys),
+      binary,
+      binaryVersion: binary ? await binaryVersion(deps.sys, binary) : null,
       version: await pluginVersion(),
       canInstall: releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
       candidates: live.filter((i) => !i.orcaBotId).map((i) => ({ url: i.url, botName: i.botName, version: i.version }))
@@ -195,6 +198,9 @@ class Relays {
   async binary(): Promise<string> {
     const bin = await findBinary(deps.sys)
     if (!bin) throw new RelayError('orca-relay is not installed: install it first.', 'conflict')
+    if (!(await binaryVersion(deps.sys, bin))) {
+      throw new RelayError(`${bin} is too old for this panel: update it first.`, 'conflict')
+    }
     return bin
   }
 

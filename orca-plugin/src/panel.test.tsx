@@ -7,6 +7,7 @@ import type { ConnectorEdit, Setup, View } from './protocol'
 const bot = { id: 'bot-1', name: 'Nova' }
 const setup = (over: Partial<Setup> = {}): Setup => ({
   binary: '/home/u/.local/bin/orca-relay',
+  binaryVersion: '0.3.0',
   version: '0.3.0',
   canInstall: true,
   candidates: [],

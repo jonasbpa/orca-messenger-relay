@@ -744,9 +744,15 @@ function SetupView({ v }: { v: Unlinked }) {
 
 function SetupCard({ bot, setup }: { bot: Bot; setup: Setup }) {
   const disabled = read(busy)
-  if (!setup.binary) {
+  if (!setup.binary || !setup.binaryVersion) {
+    const update = !!setup.binary
     return (
-      <Card title="Install orca-relay" description={`Release ${setup.version} from GitHub.`}>
+      <Card
+        title={update ? 'Update orca-relay' : 'Install orca-relay'}
+        description={
+          update ? `The installed orca-relay is too old for this panel. Release ${setup.version} from GitHub.` : `Release ${setup.version} from GitHub.`
+        }
+      >
         <Stack gap="sm">
           <Text muted size="sm">
             The plugin downloads the release for this computer, checks it against the SHA-256 GitHub records for it, and
@@ -759,9 +765,11 @@ function SetupCard({ bot, setup }: { bot: Bot; setup: Setup }) {
               tone="accent"
               icon="download"
               disabled={disabled || !setup.canInstall}
-              onPress={() => act(() => plugin.request('relay.install', { botId: bot.id }, SLOW), 'orca-relay installed.')}
+              onPress={() =>
+                act(() => plugin.request('relay.install', { botId: bot.id }, SLOW), update ? 'orca-relay updated.' : 'orca-relay installed.')
+              }
             >
-              Install relay
+              {update ? 'Update relay' : 'Install relay'}
             </Button>
           </Row>
           {!setup.canInstall && (

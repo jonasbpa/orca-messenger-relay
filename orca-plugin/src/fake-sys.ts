@@ -53,7 +53,8 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     run: async (program, args) => {
       sys.runs.push({ program, args })
       const key = args.includes('service') ? `service ${args[args.indexOf('--instance') + 2]}` : (args[0] ?? program)
-      return sys.answers.get(key) ?? sys.answers.get(program) ?? { code: 0, stdout: '', stderr: '' }
+      const fallback = args[0] === 'paths' ? JSON.stringify({ version: '0.3.0' }) : ''
+      return sys.answers.get(key) ?? sys.answers.get(program) ?? { code: 0, stdout: fallback, stderr: '' }
     },
     start: (program, args) => {
       const exits: ((code: number | null) => void)[] = []

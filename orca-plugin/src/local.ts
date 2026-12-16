@@ -62,6 +62,21 @@ export async function instances(sys: Sys): Promise<Instance[]> {
   return found
 }
 
+/**
+ * The orca-relay version a program reports (`orca-relay paths`), or null for one too old to
+ * have it: the plugin needs the discovery file, named services and `init --orca-bot-id`.
+ */
+export async function binaryVersion(sys: Sys, bin: string): Promise<string | null> {
+  const r = await sys.run(bin, ['paths'], 10000)
+  if (r.code !== 0) return null
+  try {
+    const v = JSON.parse(r.stdout) as { version?: unknown }
+    return typeof v.version === 'string' ? v.version : null
+  } catch {
+    return null
+  }
+}
+
 /** The orca-relay program: in the folder the plugin installs to, else on PATH. */
 export async function findBinary(sys: Sys): Promise<string | null> {
   const { join } = pathsOf(sys)

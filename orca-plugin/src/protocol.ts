@@ -62,6 +62,8 @@ export type LinkInfo = {
 export type Setup = {
   /** The orca-relay program the plugin found, or null. */
   binary: string | null
+  /** Its version; null when it is too old for the plugin (then it offers to update it). */
+  binaryVersion: string | null
   /** The release the plugin installs (its own version). */
   version: string
   /** Whether a release build exists for this machine. */

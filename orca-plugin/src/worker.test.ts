@@ -106,6 +106,7 @@ test('a bot without a relay is offered the running ones and a setup', async () =
   assert.ok(v.focus === 'bot' && v.link === null)
   assert.deepEqual(v.setup, {
     binary: null,
+    binaryVersion: null,
     version: '0.3.0',
     canInstall: true,
     candidates: [{ url: 'http://127.0.0.1:7790', botName: 'Demo', version: '0.3.0' }]
@@ -173,6 +174,17 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   assert.ok(relay.calls.some((c) => c.path === '/v1/shutdown'), 'the orphan was asked to stop')
   await worker.deactivate()
   assert.ok(sys.children[0].inputClosed)
+})
+
+test('an orca-relay too old for the panel is offered an update, never driven', async () => {
+  const { sys } = setUp()
+  sys.files.set('/home/u/.local/bin/orca-relay', 'binary')
+  sys.answers.set('paths', { code: 2, stdout: '', stderr: "error: unrecognized subcommand 'paths'" })
+  const worker = await mount(host('bot'))
+  const v = await worker.request('relay.view')
+  assert.ok(v.focus === 'bot' && v.setup.binary && v.setup.binaryVersion === null)
+  await assert.rejects(worker.request('relay.create', { botId: BOT.id, mode: 'orca' }), /too old/)
+  assert.ok(!sys.runs.some((r) => r.args[0] === 'init'))
 })
 
 test('installs orca-relay only when the download matches its SHA-256', async () => {
