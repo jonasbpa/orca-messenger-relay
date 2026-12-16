@@ -169,6 +169,11 @@ async fn start_relay_with(name: &str, extra: &[(&str, &str)]) -> Relay {
 
 /// `fresh: false` keeps the state folder of an earlier relay of the same name (a restart).
 async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Relay {
+    start_relay_full(name, extra, fresh, json!({"allowed": ["42"]})).await
+}
+
+/// `settings` are the scripted connector's.
+async fn start_relay_full(name: &str, extra: &[(&str, &str)], fresh: bool, settings: Value) -> Relay {
     let (url, hook) = start_hook().await;
     let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-{name}-{}", std::process::id()));
@@ -197,7 +202,7 @@ async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Rela
         kind: "telegram".into(),
         channel: "telegram".into(),
         command: vec![],
-        settings: json!({"allowed": ["42"]}),
+        settings,
         enabled: true,
     });
     let mock = Arc::new(Mock::default());
@@ -930,4 +935,53 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "7"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn group_message(id: &str, sender: &str, group: &str, text: &str, mentioned: bool) -> Inbound {
+    let mut m = Inbound::new(id, group, sender, 1_700_000_000);
+    m.text = text.into();
+    m.kind = MessageKind::Text;
+    m.group = Some(relay_connector::Group::named(Some("Team".into())));
+    m.mentioned = mentioned;
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_messages_follow_the_group_settings() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let settings = json!({"allowed": ["42"], "groups": "mentions", "allowedGroups": ["-100"]});
+    let relay = start_relay_full("groups", &[("RELAY_ADMIN_TOKEN", ADMIN)], true, settings).await;
+    let sink = relay.mock.sink();
+    // Not mentioned, a stranger, a group that is not allowed: none reaches the bot.
+    let quiet = sink.inbound(group_message("g1", "42", "-100", "chatter", false)).await.unwrap();
+    assert!(!quiet.accepted);
+    sink.inbound(group_message("g2", "7", "-100", "@bot hi from a stranger", true)).await.unwrap();
+    sink.inbound(group_message("g3", "42", "-200", "@bot elsewhere", true)).await.unwrap();
+    // An allowed sender mentioning the bot in an allowed group does.
+    let ok = sink.inbound(group_message("g4", "42", "-100", "@bot please look", true)).await.unwrap();
+    assert!(ok.accepted);
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls.len(), 1);
+    let body = &calls[0].1;
+    assert_eq!(body["chatId"], "-100");
+    assert_eq!(body["from"], "42");
+    assert_eq!(body["group"]["name"], "Team");
+    assert_eq!(body["mentioned"], true);
+
+    // Both groups are offered to the owner, without their messages.
+    let res = reqwest::Client::new()
+        .get(format!("{}/v1/connectors", relay.base))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    let list: Value = res.json().await.unwrap();
+    let c = &list["connectors"][0];
+    assert_eq!(c["groups"]["mode"], "mentions");
+    assert_eq!(c["groups"]["allowed"], json!(["-100"]));
+    let seen: Vec<&str> =
+        c["seenGroups"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap()).collect();
+    assert_eq!(seen, vec!["-100", "-200"]);
+    assert!(!c.to_string().contains("chatter"));
+    relay.stop().await;
 }

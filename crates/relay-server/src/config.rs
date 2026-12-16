@@ -118,7 +118,75 @@ pub struct ConnectorConfig {
     pub enabled: bool,
 }
 
+/// Whether the bot takes part in group chats, and how (`settings.groups`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupMode {
+    /// Group messages are dropped (the default, as before groups existed).
+    #[default]
+    Off,
+    /// Only messages that mention the bot or reply to it.
+    Mentions,
+    /// Every message of an allowed group.
+    All,
+}
+
+impl GroupMode {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "off" => Some(Self::Off),
+            "mentions" => Some(Self::Mentions),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Mentions => "mentions",
+            Self::All => "all",
+        }
+    }
+}
+
+/// A connector's group settings: `groups`, `allowedGroups` and `groupSenders`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupPolicy {
+    pub mode: GroupMode,
+    /// Group chat ids the bot takes part in; others are never forwarded.
+    pub allowed: Vec<String>,
+    /// `groupSenders = "anyone"`: every member of an allowed group may talk to the bot, not only
+    /// the senders in `allowed`.
+    pub anyone: bool,
+}
+
+/// A list setting given as an array or a comma-separated string.
+fn setting_list(v: Option<&Value>) -> Vec<String> {
+    let list: Vec<String> = match v {
+        Some(Value::String(s)) => s.split(',').map(|s| s.trim().to_string()).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.trim().to_string(),
+                other => other.to_string(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    list.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
 impl ConnectorConfig {
+    /// The group settings (invalid values were refused when the configuration loaded).
+    pub fn groups(&self) -> GroupPolicy {
+        let s = &self.settings;
+        GroupPolicy {
+            mode: s.get("groups").and_then(Value::as_str).and_then(GroupMode::parse).unwrap_or_default(),
+            allowed: setting_list(s.get("allowedGroups")),
+            anyone: s.get("groupSenders").and_then(Value::as_str) == Some("anyone"),
+        }
+    }
+
     /// Sender ids the relay accepts from this connector (checked again after the connector).
     pub fn allowed(&self) -> Vec<String> {
         let digits_only = self.channel == "whatsapp";
@@ -515,6 +583,16 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
         }
         let settings =
             c.settings.map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).unwrap_or_else(|| json!({}));
+        if let Some(g) = settings.get("groups")
+            && g.as_str().and_then(GroupMode::parse).is_none()
+        {
+            errors.add(&format!("{at}.settings.groups"), "must be off, mentions or all");
+        }
+        if let Some(g) = settings.get("groupSenders")
+            && !matches!(g.as_str(), Some("allowed" | "anyone"))
+        {
+            errors.add(&format!("{at}.settings.groupSenders"), "must be allowed or anyone");
+        }
         connectors.push(ConnectorConfig {
             channel: c.channel.unwrap_or_else(|| default_channel(&c.kind, &c.id)),
             id: c.id,

@@ -68,6 +68,13 @@ pub struct Edit {
     pub allowed: Option<Vec<String>>,
     /// Telegram only: the bot token from @BotFather.
     pub token: Option<String>,
+    /// Group chats: `off`, `mentions` (only messages that mention the bot or reply to it) or
+    /// `all`.
+    pub groups: Option<String>,
+    /// Group chat ids the bot takes part in.
+    pub allowed_groups: Option<Vec<String>>,
+    /// Who may talk in those groups: `allowed` (the senders in `allowed`) or `anyone`.
+    pub group_senders: Option<String>,
 }
 
 /// Why an edit was refused: a bad request (400) or a conflict with how the relay is set up (409).
@@ -126,6 +133,43 @@ fn allowed_list(channel: &str, list: &[String]) -> Result<Vec<String>, EditError
         };
         if !out.contains(&normalized) {
             out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+const MAX_GROUPS: usize = 100;
+
+/// Checks and normalizes a list of group chat ids for a channel.
+fn group_list(channel: &str, list: &[String]) -> Result<Vec<String>, EditError> {
+    if list.len() > MAX_GROUPS {
+        return Err(invalid(format!("allowedGroups: at most {MAX_GROUPS} groups")));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for raw in list {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let ok = match channel {
+            // Group and supergroup ids are negative.
+            "telegram" => id
+                .strip_prefix('-')
+                .is_some_and(|d| !d.is_empty() && d.len() <= 20 && d.bytes().all(|b| b.is_ascii_digit())),
+            "whatsapp" => id.strip_suffix("@g.us").is_some_and(|u| {
+                !u.is_empty() && u.len() <= 40 && u.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            }),
+            _ => id.chars().count() <= 128 && !id.chars().any(char::is_control),
+        };
+        if !ok {
+            return Err(invalid(match channel {
+                "telegram" => "allowedGroups: Telegram group ids are negative numbers",
+                "whatsapp" => "allowedGroups: WhatsApp group ids end in @g.us",
+                _ => "allowedGroups: ids are 1-128 printable characters",
+            }));
+        }
+        if !out.iter().any(|g| g == id) {
+            out.push(id.to_string());
         }
     }
     Ok(out)
@@ -216,6 +260,13 @@ pub fn apply(
     }
     let allowed = edit.allowed.as_deref().map(|l| allowed_list(&channel, l)).transpose()?;
     let token = edit.token.as_deref().map(telegram_token).transpose()?;
+    if edit.groups.as_deref().is_some_and(|g| config::GroupMode::parse(g).is_none()) {
+        return Err(invalid("groups: off, mentions or all"));
+    }
+    if edit.group_senders.as_deref().is_some_and(|g| !matches!(g, "allowed" | "anyone")) {
+        return Err(invalid("groupSenders: allowed or anyone"));
+    }
+    let allowed_groups = edit.allowed_groups.as_deref().map(|l| group_list(&channel, l)).transpose()?;
 
     if find(&mut doc, id).is_none() {
         if existing.is_some() {
@@ -250,6 +301,15 @@ pub fn apply(
     }
     if let Some(t) = token {
         set_setting(table, "token", t.into())?;
+    }
+    if let Some(g) = &edit.groups {
+        set_setting(table, "groups", g.as_str().into())?;
+    }
+    if let Some(list) = allowed_groups {
+        set_setting(table, "allowedGroups", toml_edit::Value::Array(string_array(&list)))?;
+    }
+    if let Some(g) = &edit.group_senders {
+        set_setting(table, "groupSenders", g.as_str().into())?;
     }
     Ok(doc.to_string())
 }
@@ -320,6 +380,7 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
             ((*k).to_string(), json!(set))
         })
         .collect();
+    let groups = c.groups();
     json!({
         "id": c.id,
         "kind": c.kind,
@@ -329,6 +390,11 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
         "allowed": c.allowed(),
         "secrets": secrets,
         "envManaged": config.env_managed.contains(&c.id),
+        "groups": {
+            "mode": groups.mode.as_str(),
+            "allowed": groups.allowed,
+            "senders": if groups.anyone { "anyone" } else { "allowed" },
+        },
     })
 }
 
@@ -449,6 +515,31 @@ settings = { allowed = ["15550100"] }
         assert_eq!(list.len(), 2);
         assert_eq!(list[1]["settings"]["allowed"].as_array().unwrap().len(), 1);
         assert!(list[0].get("settings").is_none());
+    }
+
+    #[test]
+    fn edits_group_settings() {
+        let tg = conn("telegram", "telegram", "telegram", &[]);
+        let edit = Edit {
+            groups: Some("mentions".into()),
+            allowed_groups: Some(vec!["-1001234567890".into(), " -42 ".into()]),
+            group_senders: Some("anyone".into()),
+            ..Edit::default()
+        };
+        let out = apply(FILE, "telegram", &edit, Some(&tg)).unwrap();
+        assert!(out.contains(r#"groups = "mentions""#), "{out}");
+        assert!(out.contains(r#"allowedGroups = ["-1001234567890", "-42"]"#), "{out}");
+        assert!(out.contains(r#"groupSenders = "anyone""#), "{out}");
+
+        let wa = conn("whatsapp", "external", "whatsapp", &["whatsmeow-connector"]);
+        let edit = Edit { allowed_groups: Some(vec!["120363000000000000@g.us".into()]), ..Edit::default() };
+        assert!(apply(FILE, "whatsapp", &edit, Some(&wa)).is_ok());
+
+        let bad = |c: &ConnectorConfig, e: Edit| apply(FILE, &c.id, &e, Some(c)).is_err();
+        assert!(bad(&tg, Edit { groups: Some("sometimes".into()), ..Edit::default() }));
+        assert!(bad(&tg, Edit { group_senders: Some("everyone".into()), ..Edit::default() }));
+        assert!(bad(&tg, Edit { allowed_groups: Some(vec!["42".into()]), ..Edit::default() }));
+        assert!(bad(&wa, Edit { allowed_groups: Some(vec!["15550100".into()]), ..Edit::default() }));
     }
 
     #[test]

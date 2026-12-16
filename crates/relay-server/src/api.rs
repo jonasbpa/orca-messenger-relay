@@ -405,6 +405,9 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
                 v["detail"] = json!(s.status.detail);
                 v["pairing"] = json!(s.pairing.is_some());
                 v["lastInbound"] = json!(s.last_inbound.map(relay_core::time::iso_ms));
+                v["groupsSupported"] = json!(s.caps.groups == Some(true));
+                let seen = h.seen_groups.lock().map(|g| g.clone()).unwrap_or_default();
+                v["seenGroups"] = json!(seen);
             }
             v
         })

@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::audit::Audit;
-use crate::config::{Config, ConnectorConfig};
+use crate::config::{Config, ConnectorConfig, GroupMode, GroupPolicy};
 use crate::forward::Item;
 use crate::transcriber::Transcriber;
 
@@ -52,12 +52,33 @@ pub struct HandleState {
     pub started: bool,
 }
 
+/// A group the bot received a message from: what the panel offers to allow.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenGroup {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Epoch milliseconds of the last message seen.
+    pub last_seen: i64,
+}
+
+/// Groups kept per connector (the most recent ones).
+const SEEN_GROUPS: usize = 50;
+
 /// One configured connector.
 pub struct Handle {
     pub config: ConnectorConfig,
     pub connector: Arc<dyn Connector>,
     pub allowed: Vec<String>,
+    pub groups: GroupPolicy,
     pub state: RwLock<HandleState>,
+    /// Groups messages came from (also ones not allowed), newest first; kept in the database.
+    pub seen_groups: Mutex<Vec<SeenGroup>>,
+}
+
+fn seen_groups_key(id: &str) -> String {
+    format!("relay:groups:{id}")
 }
 
 impl Handle {
@@ -147,11 +168,19 @@ impl Core {
                     )
                 })?
             };
+            let seen = store
+                .get_kv(&seen_groups_key(&c.id))
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_default();
             handles.push(Arc::new(Handle {
                 allowed: c.allowed(),
+                groups: c.groups(),
                 config: c.clone(),
                 connector,
                 state: RwLock::new(HandleState::default()),
+                seen_groups: Mutex::new(seen),
             }));
         }
         let audit = Audit::new(&config.state_dir);
@@ -324,6 +353,14 @@ impl Core {
                             c.id, result.connector.platform, c.channel
                         );
                     }
+                    if handle.groups.mode != GroupMode::Off && result.capabilities.groups != Some(true) {
+                        warn!(
+                            "connector {} has groups = \"{}\" but {} does not support groups: group messages stay dropped",
+                            c.id,
+                            handle.groups.mode.as_str(),
+                            result.connector.kind
+                        );
+                    }
                     if let Ok(mut s) = handle.state.write() {
                         s.info = Some(result.connector);
                         s.caps = result.capabilities;
@@ -436,9 +473,14 @@ impl Core {
         message: Inbound,
     ) -> Result<InboundResult, ConnectorError> {
         let channel = handle.config.channel.clone();
-        // The connector already filters senders; check again so a connector bug cannot open the
-        // relay up.
-        if !handle.allowed.iter().any(|a| a == &message.sender) {
+        if message.group.is_some() {
+            if !self.group_message_allowed(handle, &message) {
+                // Group chatter the bot does not take part in: nothing to forward, no error.
+                return Ok(InboundResult::default());
+            }
+        } else if !handle.allowed.iter().any(|a| a == &message.sender) {
+            // The connector already filters senders; check again so a connector bug cannot open
+            // the relay up.
             self.audit.write("inbound-refused", json!({"channel": channel}));
             warn!("refused a {channel} message from a sender that is not allowed");
             return Err(ConnectorError::invalid("sender is not allowed"));
@@ -459,6 +501,45 @@ impl Core {
             self.start_processing(channel, message);
         }
         Ok(result)
+    }
+
+    /// Whether a group message goes to the bot: groups are on, the group is allowed, the sender
+    /// may talk there and, with `mentions`, the bot was mentioned or replied to. Every group is
+    /// remembered, so the owner can allow it from the panel.
+    fn group_message_allowed(&self, handle: &Handle, message: &Inbound) -> bool {
+        let name = message.group.as_ref().and_then(|g| g.name.clone());
+        self.remember_group(handle, &message.chat, name);
+        let policy = &handle.groups;
+        let ok = policy.mode != GroupMode::Off
+            && policy.allowed.iter().any(|g| g == &message.chat)
+            && (policy.anyone || handle.allowed.iter().any(|a| a == &message.sender))
+            && (policy.mode == GroupMode::All || message.mentioned);
+        if !ok {
+            debug!("connector {}: a group message was not for the bot", handle.config.id);
+        }
+        ok
+    }
+
+    fn remember_group(&self, handle: &Handle, id: &str, name: Option<String>) {
+        let Ok(mut seen) = handle.seen_groups.lock() else { return };
+        let now = relay_core::time::now_ms();
+        let changed = match seen.iter().position(|g| g.id == id) {
+            // Written again only when the name changed or an hour went by.
+            Some(i) => {
+                let g = seen.remove(i);
+                let changed = (name.is_some() && name != g.name) || now - g.last_seen > 3_600_000;
+                seen.insert(0, SeenGroup { name: name.or(g.name), last_seen: now, ..g });
+                changed
+            }
+            None => {
+                seen.insert(0, SeenGroup { id: id.to_string(), name, last_seen: now });
+                seen.truncate(SEEN_GROUPS);
+                true
+            }
+        };
+        if changed && let Ok(v) = serde_json::to_string(&*seen) {
+            let _ = self.store.set_kv(&seen_groups_key(&handle.config.id), &v);
+        }
     }
 
     /// Counts an attempt and processes a buffered message (or gives up on it).
