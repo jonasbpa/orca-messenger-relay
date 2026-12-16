@@ -244,6 +244,8 @@ export class Supervisor {
   private children = new Map<string, { child: Child; stopping: boolean }>()
   /** When each bot's relay was started again after exiting on its own. */
   private restarts = new Map<string, number[]>()
+  /** Set when the worker stops: no relay starts after that. */
+  private closed = false
 
   constructor(
     private sys: Sys,
@@ -256,7 +258,7 @@ export class Supervisor {
   }
 
   start(botId: string, bin: string, m: Managed): void {
-    if (this.children.has(botId)) return
+    if (this.closed || this.children.has(botId)) return
     const logFile = pathsOf(this.sys).join(relayPaths(this.sys).dataDir, 'bots', m.instance, 'logs', 'relay.log')
     const child = this.sys.start(bin, [...withConfig(m), 'run', '--exit-with-stdin', '--log-file', logFile])
     const entry = { child, stopping: false }
@@ -295,6 +297,7 @@ export class Supervisor {
 
   /** Every relay, within Orca's 2 s for a stopping worker. */
   async stopAll(): Promise<void> {
+    this.closed = true
     await Promise.all([...this.children.keys()].map((id) => this.stop(id, 1500)))
   }
 }

@@ -33,11 +33,11 @@ export async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (e: 
   }
 }
 
-/** Follows one relay until `signal` aborts. */
+/** Follows one relay until `signal` aborts. `target` is asked again before each connection: a
+ *  local relay gets a new session token at each start. */
 export async function follow(
   fetchImpl: Fetch,
-  url: string,
-  token: string,
+  target: () => Promise<{ url: string; token: string } | null>,
   onEvent: (e: RelayEvent) => void,
   signal: AbortSignal,
   sleep: (ms: number) => Promise<void>
@@ -45,8 +45,10 @@ export async function follow(
   let pause = 1000
   while (!signal.aborted) {
     try {
-      const res = await fetchImpl(`${url}/v1/events`, {
-        headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' },
+      const t = await target()
+      if (!t) return
+      const res = await fetchImpl(`${t.url}/v1/events`, {
+        headers: { authorization: `Bearer ${t.token}`, accept: 'text/event-stream' },
         signal
       })
       if (res.ok && res.body) {

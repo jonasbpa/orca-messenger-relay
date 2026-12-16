@@ -209,8 +209,14 @@ class Relays {
     if (this.following.has(reach.url)) return
     const stop = new AbortController()
     this.following.set(reach.url, stop)
-    void follow(deps.sys.fetch, reach.url, reach.token, () => this.notify(), stop.signal, deps.sys.sleep).finally(
-      () => this.following.delete(reach.url)
+    const target = async () => {
+      if (reach.kind === 'remote') return reach
+      // A local relay gets a new session token at each start: read its discovery file again.
+      const now = (await instances(deps.sys)).find((i) => i.url === reach.url)
+      return now ? { url: now.url, token: now.token } : null
+    }
+    void follow(deps.sys.fetch, target, () => this.notify(), stop.signal, deps.sys.sleep).finally(() =>
+      this.following.delete(reach.url)
     )
   }
 
@@ -298,13 +304,27 @@ class Relays {
     }
   }
 
+  /** Waits for a relay to answer again after an edit restarted it. */
+  async restarted(reach: Reach): Promise<void> {
+    if (reach.kind === 'remote') {
+      await waitForRestart(deps.sys.fetch, reach.url, reach.token, deps.restartWait)
+      return
+    }
+    // A local relay comes back with a new session token in a new discovery file.
+    for (let waited = 0; waited < deps.localWaitMs; waited += 250) {
+      await deps.sys.sleep(250)
+      const now = (await instances(deps.sys)).find((i) => i.url === reach.url)
+      if (now && now.token !== reach.token) return
+    }
+  }
+
   /** Runs an edit on the selected bot's relay, then waits for the relay to restart. */
   async edited(botId: string, run: (url: string, token: string) => Promise<void>): Promise<View> {
     const bot = await this.selected(botId)
     const reach = await this.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
     await run(reach.url, reach.token)
-    await waitForRestart(deps.sys.fetch, reach.url, reach.token, deps.restartWait)
+    await this.restarted(reach)
     this.notify()
     return this.viewFor(bot)
   }
@@ -376,7 +396,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reach = await relays.reach(bot)
     if (reach?.kind === 'local') {
       await saveSettings(deps.sys.fetch, reach.url, reach.token, { orcaBotId: '' })
-      await waitForRestart(deps.sys.fetch, reach.url, reach.token, deps.restartWait)
+      await relays.restarted(reach)
     }
     await setRecord(orca, REMOTE, bot.id, null)
     await orca.secrets.delete(tokenKey(bot.id))

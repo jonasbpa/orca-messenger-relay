@@ -232,7 +232,7 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 
 `PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set). A setting decided by a `RELAY_*` variable is refused with `409`.
 
-`GET /v1/events` streams what changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line: `{"type":"connector","id","state","detail","pairing","started"}`, `{"type":"webhook","delivered","at"}`, `{"type":"group","connector","id"}` (a group the relay had not seen) and `{"type":"stopping","restart"}`. A comment line every 15 s keeps the connection open.
+`GET /v1/events` streams what changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line: `{"type":"connector","id","state","detail","pairing","started"}`, `{"type":"webhook","delivered","at"}`, `{"type":"group","connector","id"}` (a group the relay had not seen), `{"type":"lagged","missed"}` (the client read too slowly and missed events) and `{"type":"stopping","restart"}`, after which the stream ends (a client reconnects; a local relay has a new session token after a restart). A comment line every 15 s keeps the connection open.
 
 ### The discovery file
 

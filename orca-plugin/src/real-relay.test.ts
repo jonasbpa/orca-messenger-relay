@@ -10,7 +10,9 @@ import * as main from './worker'
 
 const bin = process.env.RELAY_PLUGIN_E2E_BIN
 
-test('sets up, edits and stops a real relay inside Orca', { skip: !bin }, async () => {
+test('sets up, edits and stops a real relay inside Orca', async () => {
+  // Opt-in: runs only with RELAY_PLUGIN_E2E_BIN.
+  if (!bin) return
   const root = await mkdtemp(join(tmpdir(), 'relay-plugin-e2e-'))
   const sys = realSys()
   const env = {
@@ -50,10 +52,11 @@ test('sets up, edits and stops a real relay inside Orca', { skip: !bin }, async 
   const worker = await mountWorker(main, { host })
   try {
     const v = await worker.request('relay.create', { botId: 'e2e-bot', mode: 'orca' }, { timeoutMs: 60000 } as never)
-    assert.ok(v.focus === 'bot' && v.link?.kind === 'local' && v.link.mode === 'orca' && v.relay, JSON.stringify(v))
+    assert.ok(v.focus === 'bot' && v.link?.kind === 'local' && v.link.mode === 'orca' && 'relay' in v, JSON.stringify(v))
     assert.equal(v.relay?.botName, 'Nova')
     const edited = await worker.request('relay.saveSettings', { botId: 'e2e-bot', echo: false, quietMs: 3000 })
-    assert.ok(edited.focus === 'bot' && edited.relay?.settings.quietMs === 3000 && !edited.relay.settings.echo)
+    assert.ok(edited.focus === 'bot' && 'relay' in edited && edited.relay?.settings.quietMs === 3000)
+    assert.equal(edited.relay?.settings.echo, false)
     assert.ok((await readdir(env.ORCA_RELAY_DISCOVERY_DIR)).some((f) => f.startsWith('relay-')))
   } finally {
     await worker.deactivate()
