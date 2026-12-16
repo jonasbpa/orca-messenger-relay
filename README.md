@@ -70,16 +70,17 @@ The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp
 
 ## Orca plugin
 
-The **Messenger Relay** plugin adds a panel to Orca's right sidebar that follows the bot selected in the left sidebar: it shows that bot's relay, its Telegram and WhatsApp channels and their status, and lets you add a channel, turn one on or off, change who can talk and replace the Telegram bot token. Give the relay an `admin_token` under `[api]` in `relay.toml` (a new value from `orca-relay token`), restart it, then install the plugin:
+The **Messenger Relay** plugin adds a panel to Orca's right sidebar that follows the bot selected in the left sidebar: it shows that bot's relay, its Telegram and WhatsApp channels and their status, and lets you add a channel, turn one on or off, change who can talk, choose the groups the bot takes part in (on every message or only when mentioned) and replace the Telegram bot token. Give the relay an `admin_token` under `[api]` in `relay.toml` (a new value from `orca-relay token`), restart it, then install the plugin:
 
 ```sh
-orca plugin install https://github.com/jonasbpa/orca-messenger-relay/tree/main/orca-plugin
+orca plugin install jonasbpa/orca-messenger-relay
 ```
 
 Select a bot, open **Messenger Relay** and link the relay with its URL and admin token. Orca keeps the token in its encrypted secrets, and no secret is shown back after it is saved. [More about the plugin](orca-plugin/README.md)
 
 ## Features
 
+- **Groups:** optional, per channel: the bot takes part in the groups you allow, on every message or only when mentioned or replied to (Telegram and the whatsmeow connector).
 - **Telegram:** private chats with allowed users, inline-button questions with a recommended option and "answer all", native polls and forced replies.
 - **WhatsApp:** a linked secondary number, paired with a QR code or a pairing code from `orca-relay pair`.
 - **Files and more:** photos, documents, audio, stickers, locations, contacts, replies, reactions, typing, edits and deletes, where the platform allows. Anything a connector cannot do fails with a clear `unsupported` error. [What each channel supports](docs/reference.md#outbound-the-api)
@@ -100,7 +101,7 @@ Select a bot, open **Messenger Relay** and link the relay with its URL and admin
 
 ## Security
 
-- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats. The connector checks the sender and the relay checks it again. Groups, broadcasts and statuses are dropped. Unknown Telegram users only get their own user id back.
+- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats, plus the groups you allow (`allowedGroups`, off by default). The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped. Unknown Telegram users only get their own user id back.
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
 - **Files out.** On a local setup `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
 - **Messages are data.** The relay never acts on message content; it only forwards it.

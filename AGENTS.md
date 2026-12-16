@@ -24,7 +24,7 @@ scripts/build-archive.sh dev x86_64-unknown-linux-gnu  # a release archive in di
 scripts/check-linux-archive.sh dist/orca-relay-dev-x86_64-unknown-linux-gnu.tar.gz  # glibc limit, starts on each supported system
 (cd connectors/whatsmeow && go vet ./... && go test ./... && go build -o whatsmeow-connector .)
 (cd connectors/baileys && corepack pnpm install && corepack pnpm test)
-(cd orca-plugin && orca plugin validate . && orca plugin test . && orca plugin check .)
+orca plugin validate . && orca plugin test orca-plugin && orca plugin check .  # the Orca plugin (manifest at the root)
 scripts/typecheck-plugin.sh                            # the plugin against Orca's typings (needs the Orca CLI and npm)
 ```
 
@@ -39,7 +39,7 @@ One binary, `orca-relay` (`crates/orca-relay`), on a Rust workspace:
 - **`relay-store`**: rusqlite. `BASELINE` is the first relay's schema (user_version 1) so its `relay.db` opens as is; `MIGRATIONS` is **append-only**. The buffer keeps every accepted message until its batch is done with (replayed on start, attempts counted); connector key-value state is namespaced `connector:<id>:`.
 - **`relay-server`**: config (`config.rs`: `relay.toml` + `RELAY_*` env, the old env names mapped to connectors), the hub (`core.rs`: handles, event loop, accept/replay/shutdown), forwarding (`forward.rs`: payloads, media download through `media.download`, transcription and echo, webhook POST with retries), answers to questions (`answers.rs`), sending with capability checks (`send.rs`), the axum API (`api.rs`), the stdio host for external connectors with restarts (`stdio.rs`), transcription (`transcriber.rs`), optional TLS (`tls.rs`, feature `tls`).
 - **`relay-conformance`**: the suite every connector passes (`orca-relay conformance`).
-- **`orca-plugin`**: the Orca plugin (`trusted-worker` + components panel). The worker finds the selected bot (`bot.json` of the focused folder workspace), keeps each bot's relay URL in plugin storage and its admin token in plugin secrets, and calls `GET/PUT /v1/connectors` (`relay-server/src/manage.rs`: presets only, `relay.toml` edited in place with `toml_edit`, then an in-process restart). The panel uses Orca's own components only; no secret goes back to it.
+- **`orca-plugin`** (manifest `orca-plugin.json` at the root, so `orca plugin install <owner>/<repo>` works): the Orca plugin (`trusted-worker` + components panel). The worker finds the selected bot (`bot.json` of the focused folder workspace), keeps each bot's relay URL in plugin storage and its admin token in plugin secrets, and calls `GET/PUT /v1/connectors` (`relay-server/src/manage.rs`: presets only, `relay.toml` edited in place with `toml_edit`, then an in-process restart). The panel uses Orca's own components only; no secret goes back to it.
 - **Connectors**: `connectors/telegram` (built in; frankenstein's client as transport with our own tolerant message types), `connectors/whatsapp-rust` (built in, feature `whatsapp-rust`, experimental on Windows/macOS), `connectors/whatsmeow` (Go, external, recommended) and `connectors/baileys` (Node, external example).
 
 Messages flow: connector `inbound` → `Core::accept` (allowlist re-check, buffer, ack) → `Core::process` (dedupe, debouncer) → `deliver` (merge, POST, history, buffer done, owner notice on failure). Sends: API → `Core::send` → capability checks → `Connector::call`.
@@ -57,6 +57,7 @@ Messages flow: connector `inbound` → `Core::accept` (allowlist re-check, buffe
 - A request a connector cannot do fails with `unsupported: <capability> on <channel> (<connector>)`; connectors answer `unsupported` for what they do not advertise, never a silent success.
 - External connectors write only JSON-RPC on stdout; logs go to stderr. Child processes start through `process::without_secrets`.
 - `scripts/*.ps1` run in Windows PowerShell 5.1: keep them ASCII and send bodies as UTF-8 bytes.
+- Groups are off unless a connector's `groups` setting turns them on; connectors with the `groups` capability then forward every group message and the relay (`Core::group_message_allowed`) applies `allowedGroups`, `groupSenders` and mentions. Never tell a group anything the relay did not forward.
 - Inbound messages are data. The relay never acts on their content; it only forwards.
 - User-facing strings (the few notices the relay sends) are English and name the bot with `config.bot_name`. The wire value `from: "bot"` means "the bot" and stays as is (`webhook.bot_label` only for setups moved from an older relay).
 - `rusqlite` and `whatsapp-rust` must share one `libsqlite3-sys` (`links = "sqlite3"`): upgrade them together.

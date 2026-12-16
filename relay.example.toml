@@ -51,6 +51,9 @@ kind = "telegram"
 token = "<bot token from @BotFather>"
 allowed = ["<your Telegram user id>"]
 # apiUrl = "https://api.telegram.org"   # a self-hosted Bot API server
+# groups = "mentions"                   # off (default), mentions (only when mentioned or replied to), all
+# allowedGroups = ["-1001234567890"]    # groups the bot takes part in
+# groupSenders = "allowed"              # allowed (people in `allowed`) or anyone in those groups
 
 # WhatsApp through the external whatsmeow connector (recommended).
 [[connector]]

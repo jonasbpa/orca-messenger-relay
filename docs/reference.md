@@ -40,12 +40,24 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
   "sticker": { "emoji": "👍", "animated": false, "fileId": "…" }, // optional (new): a sticker (the image is in attachments when stored)
   "location": { "latitude": 52.52, "longitude": 13.405, "name": "Cafe", "address": "Main St 1" }, // optional (new)
   "contacts": [{ "name": "Sam", "phones": ["+15550001111"], "vcard": "BEGIN:VCARD…" }], // optional (new)
+  "group": { "name": "Team" }, // optional (new): a group message; chatId is the group, from the member
+  "mentioned": true, // optional (new): a group message that mentions the bot or replies to it
   "messages": [
     // every message of the POST, oldest first, each with the fields above (no "messages")
     { "messageId": "3EB0C0FFEE", "text": "look at this", "…": "…" }
   ]
 }
 ```
+
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the whatsmeow connector; the others drop group messages):
+
+| Setting | Values | Meaning |
+| --- | --- | --- |
+| `groups` | `off` (default), `mentions`, `all` | Group messages never reach the bot; only those that mention the bot (an @mention, a `/command@bot` on Telegram) or reply to it; or all of them. |
+| `allowedGroups` | group chat ids | The groups the bot takes part in (Telegram: negative numbers; WhatsApp: `…@g.us`). Every other group is ignored. |
+| `groupSenders` | `allowed` (default), `anyone` | Who may talk to the bot in those groups: the senders in `allowed`, or every member. |
+
+A group message reaches the bot as usual, with `chatId` the group, `from` the member, `group` and, when it applies, `mentioned`; answers sent to that `chatId` go to the group. With `mentions` the batch carries `mentioned: true` when any of its messages does. The relay remembers the groups it got messages from (allowed or not; never their text), which the [connector endpoints](#connector-settings-the-orca-plugin) list so the owner can allow one. Telegram bots see every group message only with privacy mode off (`/setprivacy` in @BotFather); otherwise only mentions, replies and commands. Buttons and polls are answered in private chats only.
 
 `from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
 
@@ -192,11 +204,14 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
       "allowed": ["100001"],
       "secrets": { "token": true }, // whether each secret is set; never its value
       "envManaged": false, // set by RELAY_* variables: shown, not editable
+      "groups": { "mode": "off", "allowed": [], "senders": "allowed" },
       "started": true, // the rest only for enabled connectors
       "state": "connected", // starting, pairing, connected, disconnected, loggedOut, error
       "detail": null,
       "pairing": false,
-      "lastInbound": null
+      "lastInbound": null,
+      "groupsSupported": true, // the connector can take part in groups
+      "seenGroups": [{ "id": "-1001234567890", "name": "Team", "lastSeen": 1765190400000 }]
     }
   ],
   "webhook": { "configured": true, "lastAttempt": null, "lastDelivered": null },
@@ -210,6 +225,7 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 - `enabled`: `true` or `false`.
 - `allowed`: the whole list, Telegram user ids (digits) or WhatsApp numbers (digits with the country code; spaces, `+`, `-` and brackets are dropped).
 - `token`: the Telegram bot token, which replaces the saved one.
+- `groups`, `allowedGroups` (the whole list) and `groupSenders`: see [Groups](#inbound-the-webhook).
 
 The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting: true }`; then it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value, or a change the relay would refuse at start (two enabled connectors for one channel, a Telegram connector without a token), is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml` or a restart already under way is a `409`. Error messages never repeat a submitted value.
 

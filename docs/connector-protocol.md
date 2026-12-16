@@ -26,7 +26,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 ```jsonc
 // relay → connector
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-  "protocol":"1.0",
+  "protocol":"1.1",
   "relay":{"version":"2.0.0"},
   "instance":"whatsapp",                         // connector id from the config
   "stateDir":"/abs/data/connectors/whatsapp",    // the connector's own files (session keys)
@@ -37,7 +37,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 
 // connector → relay
 {"jsonrpc":"2.0","id":1,"result":{
-  "protocol":"1.0",
+  "protocol":"1.1",
   "connector":{"kind":"whatsmeow","platform":"whatsapp","version":"0.1.0"},
   "capabilities":{ /* see Capabilities */ }}}
 ```
@@ -63,7 +63,8 @@ Every field is optional; a missing capability means unsupported. The relay refus
   "contacts": {"out": true, "in": true},
   "questions": {"buttons": false, "polls": {"maxOptions": 10, "multi": true}, "forceReply": false},
   "pairing": ["qr", "code"],
-  "readReceipts": true
+  "readReceipts": true,
+  "groups": true              // 1.1: forwards group messages when settings.groups is on
 }
 ```
 
@@ -91,12 +92,16 @@ An allowed message from the owner. The connector answers nothing to the platform
   "location":{"latitude":52.52,"longitude":13.405,"name":"Cafe","address":"Main St 1"},
   "contacts":[{"name":"Sam","phones":["+15550001111"],"vcard":"BEGIN:VCARD..."}],
   "edited":false,                 // true: the owner edited message `id`; text is the new text
-  "deleted":false}}               // true: the owner deleted message `id`
+  "deleted":false,                // true: the owner deleted message `id`
+  "group":{"name":"Team"},        // 1.1, groups only: `chat` is the group, `sender` the member
+  "mentioned":true}}              // 1.1, groups only: the bot was mentioned or replied to
 ```
 
 Media: either `path` (already written inside `inboxDir`), or `ref` (the relay calls `media.download` while the message waits in its batch), or `error` (why it could not be stored, e.g. `file is too large`, `video is not supported`). The relay forwards only paths inside the inbox.
 
-Only private chats with allowed senders are sent. Groups, broadcasts, statuses, the connector's own echoes and other bots are dropped by the connector; the relay checks the allowlist again.
+Only private chats with allowed senders are sent. Broadcasts, statuses, the connector's own echoes and other bots are dropped by the connector; the relay checks the allowlist again.
+
+**Groups (1.1).** A connector that advertises `groups` and has `settings.groups` set to `mentions` or `all` sends the messages of every group it is in, whoever wrote them, with `group` and `mentioned`: the relay applies `allowedGroups` and `groupSenders`, keeps a list of the groups it saw for the owner, and answers `{"accepted":false}` for what it does not forward (not an error: tell the group nothing). `mentioned` is true when the message names the bot (an @mention, or a reply to one of the bot's messages). Media of group messages the relay cannot forward need not be downloaded: a connector may skip it for groups outside `allowedGroups`, and, with `mentions`, for messages that do not mention the bot. A connector without `groups`, or with `settings.groups` off or missing, drops group messages as before.
 
 ### `answer` (request)
 
@@ -166,7 +171,7 @@ With `"conformance": true` in `initialize` (and `RELAY_CONFORMANCE=1` in the env
 - `status` goes to `connected` right after `initialized`;
 - it answers `test.simulateInbound {fixture}` by running a platform-native fixture through its own mapping code and sending the resulting `inbound`/`answer` requests (or nothing, for a fixture that must be dropped), then answers `{"emitted": n}` after the relay answered them.
 
-Fixtures every connector implements: `text`, `quote`, `voice`, `photo`, `document`, `unsupported` (a video), `notAllowed` (sender not in `settings.allowed`), `group`, and, for each advertised capability, `sticker`, `location`, `contact`, `edit`, `delete`, `buttonTap`, `pollVote`. A connector answers `unsupported` for a fixture its platform cannot produce. Fixture media is a few placeholder bytes written into `inboxDir`.
+Fixtures every connector implements: `text`, `quote`, `voice`, `photo`, `document`, `unsupported` (a video), `notAllowed` (sender not in `settings.allowed`), `group` (dropped; with `groups` advertised, the suite also starts the connector with `settings.groups = "all"` and expects it forwarded with `group`), and, for each advertised capability, `sticker`, `location`, `contact`, `edit`, `delete`, `buttonTap`, `pollVote`. A connector answers `unsupported` for a fixture its platform cannot produce. Fixture media is a few placeholder bytes written into `inboxDir`.
 
 `orca-relay conformance --allowed <sender id> -- <command> [args...]` (or `--builtin <kind>` instead of the command) runs the suite: handshake and version negotiation, capability honesty (every advertised command succeeds, every other one answers `unsupported`), schema validation of every message, the fixtures above, file rules (inbox paths, `notFound`), idempotent `inbound`, `inbound` acknowledged only after the relay's answer, `shutdown` within 5 s, exit on EOF, and no non-JSON line on stdout.
 
