@@ -118,6 +118,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/connectors", get(connectors))
         .route("/v1/connectors/{id}", axum::routing::put(edit_connector))
         .route("/v1/settings", axum::routing::put(edit_settings))
+        .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
         .route("/v1/files/{id}", get(file))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
@@ -466,6 +467,38 @@ async fn edit_connector(
     core.audit.write("connector-edited", json!({"connector": id}));
     core.request_restart();
     Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
+/// What changes, as server-sent events (`data:` lines of JSON), until the client goes or the
+/// relay stops. A client that falls behind skips what it missed and gets a `lagged` event.
+async fn events(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+) -> Result<
+    axum::response::sse::Sse<
+        impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio::sync::broadcast::error::RecvError;
+    guard(&core, &headers, Scope::Config)?;
+    let rx = core.events_out.subscribe();
+    let stream = futures_util::stream::unfold((rx, false), |(mut rx, done)| async move {
+        if done {
+            return None;
+        }
+        let (value, done) = match rx.recv().await {
+            Ok(v) => {
+                let stopping = v.get("type").and_then(Value::as_str) == Some("stopping");
+                (v, stopping)
+            }
+            Err(RecvError::Lagged(n)) => (json!({"type": "lagged", "missed": n}), false),
+            Err(RecvError::Closed) => return None,
+        };
+        Some((Ok(Event::default().data(value.to_string())), (rx, done)))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))))
 }
 
 /// Changes relay-wide behavior (`echo`, `quietMs`), writes `relay.toml` and restarts the relay.

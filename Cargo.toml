@@ -35,6 +35,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
+# Stream type for the server-sent events of GET /v1/events.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 frankenstein = { version = "0.54", default-features = false, features = ["client-reqwest"] }
 getrandom = "0.4"
 hmac = "0.13"

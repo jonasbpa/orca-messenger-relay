@@ -104,6 +104,8 @@ pub async fn run(
                 info!("stop requested through the API");
             },
         }
+        // Event streams end on this event; the server's graceful stop waits for them.
+        asked.publish(serde_json::json!({"type": "stopping", "restart": asked.restart_requested()}));
         let _ = stop_tx.send(true);
     });
     let mut stop = stop_rx.clone();

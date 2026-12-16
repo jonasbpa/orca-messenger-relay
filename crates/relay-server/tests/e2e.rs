@@ -1035,3 +1035,39 @@ async fn the_discovery_file_pairs_local_tools_and_goes_away_on_stop() {
     assert!(!file.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_stream_what_changes_and_end_when_the_relay_restarts() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let relay = start_relay_with("events", &[("RELAY_ADMIN_TOKEN", ADMIN)]).await;
+    let client = reqwest::Client::new();
+    // The bot's own token does not get the events.
+    let res = client.get(format!("{}/v1/events", relay.base)).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let mut res = client.get(format!("{}/v1/events", relay.base)).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    relay
+        .mock
+        .sink()
+        .status(relay_connector::Status::new(relay_connector::ConnectorState::Connected, None))
+        .await;
+    let mut text = String::new();
+    while !text.contains("\"type\":\"connector\"") {
+        let chunk =
+            tokio::time::timeout(Duration::from_secs(10), res.chunk()).await.unwrap().unwrap().unwrap();
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(text.contains("data: {"), "{text}");
+    assert!(text.contains("\"state\":\"connected\""), "{text}");
+    // A stop tells the stream and ends it, so the relay's graceful stop does not wait on it.
+    let mut relay = relay;
+    let _ = relay.stop.take().unwrap().send(());
+    tokio::time::timeout(Duration::from_secs(20), &mut relay.done).await.unwrap().unwrap().unwrap();
+    let mut rest = String::new();
+    while let Ok(Some(chunk)) = res.chunk().await {
+        rest.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(rest.contains("\"type\":\"stopping\""), "{rest}");
+    let _ = std::fs::remove_dir_all(&relay.dir);
+}

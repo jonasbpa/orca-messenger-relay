@@ -633,7 +633,6 @@ impl Core {
     /// Stop: flush every open batch (one short attempt each), then stop the connectors.
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        self.publish(json!({"type": "stopping", "restart": self.restart_requested()}));
         let open = self.debouncer.open_keys().await.len();
         if open > 0 {
             info!("shutdown: flushing {open} open batch(es)");
