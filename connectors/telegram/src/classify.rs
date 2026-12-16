@@ -2,7 +2,7 @@
 //! is for the bot and what it contains. Kept small and tolerant on purpose: unknown fields are
 //! ignored, so new Bot API versions never break the poller.
 
-use relay_connector::{Contact, Inbound, Location, Media, MessageKind, Quoted, Sticker};
+use relay_connector::{Contact, Group, Inbound, Location, Media, MessageKind, Quoted, Sticker};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -20,6 +20,29 @@ pub struct TgChat {
     pub id: i64,
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// Groups: the group's name.
+    pub title: Option<String>,
+}
+
+/// A marked part of a text: mentions are what the connector reads.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TgEntity {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// In UTF-16 code units, as the Bot API counts.
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub length: usize,
+    /// `text_mention`: the user mentioned (people without a username).
+    pub user: Option<TgUser>,
+}
+
+/// The bot itself (`getMe`), to tell when a group message mentions it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotIdentity {
+    pub id: i64,
+    pub username: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -105,6 +128,8 @@ pub struct TgMessage {
     pub venue: Option<TgVenue>,
     pub contact: Option<TgContact>,
     pub reply_to_message: Option<TgReply>,
+    pub entities: Option<Vec<TgEntity>>,
+    pub caption_entities: Option<Vec<TgEntity>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -198,17 +223,67 @@ fn media(file: &TgFile, default_mime: &str) -> Media {
     m
 }
 
-/// Decides whether a Telegram message is for the bot and maps it to an inbound message.
-pub fn classify(msg: &TgMessage, allowed: &[String], edited: bool) -> Result<Inbound, Reject> {
-    if msg.chat.kind != "private" {
-        return Err(Reject::NotPrivate);
+/// Whether a group message mentions the bot (`@name`, a text mention, `/command@name`) or
+/// replies to one of its messages.
+pub fn mentions(msg: &TgMessage, me: &BotIdentity) -> bool {
+    if msg
+        .reply_to_message
+        .as_ref()
+        .and_then(|r| r.from.as_ref())
+        .is_some_and(|f| f.id == me.id && me.id != 0)
+    {
+        return true;
     }
+    let (text, entities) = match (&msg.text, &msg.caption) {
+        (Some(t), _) => (t, msg.entities.as_deref()),
+        (None, Some(c)) => (c, msg.caption_entities.as_deref()),
+        (None, None) => return false,
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let name = me.username.as_deref().map(|n| format!("@{}", n.to_ascii_lowercase()));
+    entities.unwrap_or_default().iter().any(|e| match e.kind.as_str() {
+        "text_mention" => e.user.as_ref().is_some_and(|u| u.id == me.id && me.id != 0),
+        "mention" | "bot_command" => {
+            let Some(name) = &name else { return false };
+            let part = units.get(e.offset..e.offset.saturating_add(e.length)).map(String::from_utf16_lossy);
+            part.is_some_and(|p| {
+                let p = p.to_ascii_lowercase();
+                if e.kind == "mention" { p == *name } else { p.ends_with(name.as_str()) }
+            })
+        }
+        _ => false,
+    })
+}
+
+/// Decides whether a Telegram message is for the bot and maps it to an inbound message
+/// (private chats only).
+pub fn classify(msg: &TgMessage, allowed: &[String], edited: bool) -> Result<Inbound, Reject> {
+    classify_with(msg, allowed, edited, None)
+}
+
+/// [`classify`], and with `groups` (the bot, when groups are on) messages of groups too: those
+/// are forwarded whoever wrote them, with `group` and `mentioned`, and the relay decides.
+pub fn classify_with(
+    msg: &TgMessage,
+    allowed: &[String],
+    edited: bool,
+    groups: Option<&BotIdentity>,
+) -> Result<Inbound, Reject> {
+    let group = match (msg.chat.kind.as_str(), groups) {
+        ("private", _) => None,
+        ("group" | "supergroup", Some(me)) => Some(me),
+        _ => return Err(Reject::NotPrivate),
+    };
     let Some(user) = msg.from.as_ref().filter(|u| !u.is_bot) else { return Err(Reject::Bot) };
-    if !allowed.iter().any(|a| a == &user.id.to_string()) {
+    if group.is_none() && !allowed.iter().any(|a| a == &user.id.to_string()) {
         return Err(Reject::UnknownUser(user.id));
     }
     let mut m =
         Inbound::new(msg.message_id.to_string(), msg.chat.id.to_string(), user.id.to_string(), msg.date);
+    if let Some(me) = group {
+        m.group = Some(Group::named(msg.chat.title.clone().filter(|t| !t.is_empty())));
+        m.mentioned = mentions(msg, me);
+    }
     let name = display_name(user);
     m.sender_name = (!name.is_empty()).then_some(name);
     m.text = strip_bot_name(msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or(""));
@@ -225,7 +300,7 @@ pub fn classify(msg: &TgMessage, allowed: &[String], edited: bool) -> Result<Inb
             .or_else(|| reply.poll.as_ref().map(|p| p.question.clone()));
         q.from = Some(match &reply.from {
             None => "unknown".into(),
-            Some(f) if f.is_bot => "bot".into(),
+            Some(f) if f.is_bot && group.is_none_or(|me| me.id == 0 || f.id == me.id) => "bot".into(),
             Some(f) if f.id == user.id => "owner".into(),
             Some(f) => Some(display_name(f)).filter(|n| !n.is_empty()).unwrap_or_else(|| "unknown".into()),
         });
@@ -359,6 +434,54 @@ mod tests {
         assert_eq!(m.text, "/start now");
         assert_eq!(m.kind, MessageKind::Text);
         assert_eq!(m.ts, 1_700_000_000);
+    }
+
+    fn group_msg(v: serde_json::Value) -> TgMessage {
+        let mut m = msg(v);
+        m.chat = TgChat { id: -100, kind: "supergroup".into(), title: Some("Team".into()) };
+        m.from = Some(TgUser { id: 7, first_name: Some("Sam".into()), ..TgUser::default() });
+        m
+    }
+
+    #[test]
+    fn groups_are_forwarded_only_when_on_with_mentions_marked() {
+        let me = BotIdentity { id: 555, username: Some("NovaBot".into()) };
+        let plain = group_msg(json!({"text": "hello all"}));
+        assert_eq!(classify(&plain, &allowed(), false), Err(Reject::NotPrivate));
+        let m = classify_with(&plain, &allowed(), false, Some(&me)).unwrap();
+        assert_eq!((m.chat.as_str(), m.sender.as_str()), ("-100", "7"));
+        assert_eq!(m.group.and_then(|g| g.name).as_deref(), Some("Team"));
+        assert!(!m.mentioned);
+
+        // UTF-16 offsets: the emoji counts as two units.
+        let named = group_msg(
+            json!({"text": "😀 @novabot look", "entities": [{"type": "mention", "offset": 3, "length": 8}]}),
+        );
+        assert!(classify_with(&named, &allowed(), false, Some(&me)).unwrap().mentioned);
+        let other = group_msg(
+            json!({"text": "@otherbot", "entities": [{"type": "mention", "offset": 0, "length": 9}]}),
+        );
+        assert!(!classify_with(&other, &allowed(), false, Some(&me)).unwrap().mentioned);
+        let command = group_msg(
+            json!({"text": "/status@NovaBot", "entities": [{"type": "bot_command", "offset": 0, "length": 15}]}),
+        );
+        assert!(classify_with(&command, &allowed(), false, Some(&me)).unwrap().mentioned);
+        let reply = group_msg(
+            json!({"text": "yes", "reply_to_message": {"message_id": 3, "from": {"id": 555, "is_bot": true}}}),
+        );
+        let m = classify_with(&reply, &allowed(), false, Some(&me)).unwrap();
+        assert!(m.mentioned);
+        assert_eq!(m.quoted.unwrap().from.as_deref(), Some("bot"));
+        let other_bot = group_msg(
+            json!({"text": "x", "reply_to_message": {"message_id": 4, "from": {"id": 9, "is_bot": true, "first_name": "Helper"}}}),
+        );
+        let m = classify_with(&other_bot, &allowed(), false, Some(&me)).unwrap();
+        assert!(!m.mentioned);
+        assert_eq!(m.quoted.unwrap().from.as_deref(), Some("Helper"));
+        // Channels are never forwarded.
+        let mut channel = plain.clone();
+        channel.chat.kind = "channel".into();
+        assert_eq!(classify_with(&channel, &allowed(), false, Some(&me)), Err(Reject::NotPrivate));
     }
 
     #[test]

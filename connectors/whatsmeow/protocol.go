@@ -41,6 +41,13 @@ type inboundMessage struct {
 	Contacts   []contact     `json:"contacts,omitempty"`
 	Edited     bool          `json:"edited,omitempty"`
 	Deleted    bool          `json:"deleted,omitempty"`
+	// Group messages (protocol 1.1): the group, and whether the bot was mentioned or replied to.
+	Group     *groupInfo `json:"group,omitempty"`
+	Mentioned bool       `json:"mentioned,omitempty"`
+}
+
+type groupInfo struct {
+	Name string `json:"name,omitempty"`
 }
 
 type quoted struct {

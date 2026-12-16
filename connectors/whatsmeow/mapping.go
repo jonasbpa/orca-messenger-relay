@@ -43,28 +43,40 @@ type mapped struct {
 }
 
 // mapMessage turns a WhatsApp message into an inbound message, or says why it is dropped.
-// phone is the sender's resolved phone number (LID addressing already followed).
-func mapMessage(evt *events.Message, phone string, allowed map[string]struct{}, own []types.JID) (mapped, dropReason) {
+// phone is the sender's resolved phone number (LID addressing already followed). With groups on,
+// group messages are forwarded whoever wrote them, with Group and Mentioned set: the relay
+// applies the group settings.
+func mapMessage(evt *events.Message, phone string, allowed map[string]struct{}, own []types.JID, groups bool) (mapped, dropReason) {
 	info := evt.Info
+	group := info.IsGroup || info.Chat.Server == types.GroupServer
 	switch {
 	case info.IsFromMe:
 		return mapped{}, dropOwn
-	case info.IsGroup || info.Chat.Server == types.GroupServer:
+	case group && !groups:
 		return mapped{}, dropGroup
 	case info.Chat.Server == types.BroadcastServer || info.Chat.Server == types.NewsletterServer:
 		return mapped{}, dropBroadcast
 	}
-	if _, ok := allowed[phone]; !ok || phone == "" {
+	if _, ok := allowed[phone]; !group && (!ok || phone == "") {
 		return mapped{}, dropNotAllowed
+	}
+	sender := phone
+	if sender == "" {
+		// A group member whose number is not known (LID only): never in the allowlist.
+		sender = info.Sender.User
 	}
 	msg := inboundMessage{
 		ID:         info.ID,
 		Chat:       info.Chat.String(),
-		Sender:     phone,
+		Sender:     sender,
 		SenderName: info.PushName,
 		TS:         info.Timestamp.Unix(),
 	}
 	m := evt.Message
+	if group {
+		msg.Group = &groupInfo{}
+		msg.Mentioned = mentionsOwn(m, own)
+	}
 
 	// Edits and deletes come as protocol messages about an earlier message.
 	if pm := m.GetProtocolMessage(); pm != nil {
@@ -93,6 +105,10 @@ func mapMessage(evt *events.Message, phone string, allowed map[string]struct{}, 
 	}
 	if ci := quotedContext(m); ci != nil {
 		q := &quoted{ID: ci.GetStanzaID(), From: quotedFrom(ci, own...)}
+		if group && q.From != "bot" {
+			// In a group the quoted member is not necessarily the one writing.
+			q.From = "unknown"
+		}
 		q.Text, _ = extractText(ci.GetQuotedMessage())
 		msg.Quoted = q
 	}
@@ -150,10 +166,20 @@ func extractText(m *waE2E.Message) (text, kind string) {
 
 // quotedContext is the context of the message this one quotes, or nil.
 func quotedContext(m *waE2E.Message) *waE2E.ContextInfo {
+	for _, ci := range contexts(m) {
+		if ci.GetStanzaID() != "" {
+			return ci
+		}
+	}
+	return nil
+}
+
+// contexts are the context infos a message may carry (mentions, quotes).
+func contexts(m *waE2E.Message) []*waE2E.ContextInfo {
 	if m == nil {
 		return nil
 	}
-	for _, ci := range []*waE2E.ContextInfo{
+	return []*waE2E.ContextInfo{
 		m.GetExtendedTextMessage().GetContextInfo(),
 		m.GetImageMessage().GetContextInfo(),
 		m.GetAudioMessage().GetContextInfo(),
@@ -162,12 +188,38 @@ func quotedContext(m *waE2E.Message) *waE2E.ContextInfo {
 		m.GetStickerMessage().GetContextInfo(),
 		m.GetLocationMessage().GetContextInfo(),
 		m.GetContactMessage().GetContextInfo(),
-	} {
-		if ci.GetStanzaID() != "" {
-			return ci
+	}
+}
+
+// mentionsOwn says whether a message mentions this linked number (phone or LID) or quotes one
+// of its messages.
+func mentionsOwn(m *waE2E.Message, own []types.JID) bool {
+	isOwn := func(raw string) bool {
+		jid, err := types.ParseJID(raw)
+		if err != nil || jid.User == "" {
+			return false
+		}
+		for _, o := range own {
+			if o.User != "" && o.User == jid.User {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ci := range contexts(m) {
+		if ci == nil {
+			continue
+		}
+		for _, jid := range ci.GetMentionedJID() {
+			if isOwn(jid) {
+				return true
+			}
+		}
+		if ci.GetStanzaID() != "" && isOwn(ci.GetParticipant()) {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 // quotedFrom says who wrote a quoted message in a direct chat: "bot" when the quoted participant

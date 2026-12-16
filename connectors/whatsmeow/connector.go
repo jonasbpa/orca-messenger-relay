@@ -37,15 +37,22 @@ type platform interface {
 	// phoneOf resolves a sender to a phone number (following LID addressing).
 	phoneOf(ctx context.Context, info types.MessageInfo) string
 	ownJIDs() []types.JID
+	// groupName is a group's subject ("" when unknown); looked up once per group.
+	groupName(ctx context.Context, chat types.JID) string
 }
 
 type connector struct {
-	relay    *peer
-	init     initializeParams
-	allowed  map[string]struct{}
-	platform platform
-	queue    chan *events.Message
-	wg       sync.WaitGroup
+	relay   *peer
+	init    initializeParams
+	allowed map[string]struct{}
+	groups  bool // settings.groups is mentions or all
+	// Media of group messages is downloaded only for allowedGroups (with "mentions", only
+	// when the bot is mentioned); the relay decides what to forward.
+	everyGroupMessage bool
+	allowedGroups     map[string]struct{}
+	platform          platform
+	queue             chan *events.Message
+	wg                sync.WaitGroup
 }
 
 func capabilities() map[string]any {
@@ -63,7 +70,43 @@ func capabilities() map[string]any {
 		"contacts":     map[string]any{"out": true, "in": true},
 		"pairing":      []string{"qr", "code"},
 		"readReceipts": true,
+		"groups":       true,
 	}
+}
+
+// listFrom reads a list setting: an array or a comma-separated string.
+func listFrom(settings map[string]any, key string) map[string]struct{} {
+	out := map[string]struct{}{}
+	add := func(s string) {
+		if s = strings.TrimSpace(s); s != "" {
+			out[s] = struct{}{}
+		}
+	}
+	switch v := settings[key].(type) {
+	case string:
+		for _, s := range strings.Split(v, ",") {
+			add(s)
+		}
+	case []any:
+		for _, s := range v {
+			if s, ok := s.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return out
+}
+
+// wantsMedia says whether to download a message's media: always in private chats, and in
+// groups only for messages the relay can forward.
+func (c *connector) wantsMedia(m inboundMessage) bool {
+	if m.Group == nil {
+		return true
+	}
+	if _, ok := c.allowedGroups[m.Chat]; !ok {
+		return false
+	}
+	return c.everyGroupMessage || m.Mentioned
 }
 
 // allowedFrom reads settings.allowed: a list or a comma-separated string of phone numbers.
@@ -254,6 +297,13 @@ func (c *connector) initialize(raw json.RawMessage) (any, error) {
 		c.init.BotName = "The bot"
 	}
 	c.allowed = allowedFrom(c.init.Settings)
+	switch settingString(c.init.Settings, "groups") {
+	case "all":
+		c.groups, c.everyGroupMessage = true, true
+	case "mentions":
+		c.groups = true
+	}
+	c.allowedGroups = listFrom(c.init.Settings, "allowedGroups")
 	if c.init.Conformance || os.Getenv("RELAY_CONFORMANCE") == "1" {
 		c.init.Conformance = true
 		c.platform = newFakePlatform()
@@ -321,7 +371,7 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	phone := c.platform.phoneOf(ctx, evt.Info)
-	m, drop := mapMessage(evt, phone, c.allowed, c.platform.ownJIDs())
+	m, drop := mapMessage(evt, phone, c.allowed, c.platform.ownJIDs(), c.groups)
 	switch drop {
 	case dropNone:
 	case dropNotAllowed:
@@ -331,7 +381,10 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 	default:
 		return false, nil
 	}
-	if m.download != nil {
+	if m.msg.Group != nil {
+		m.msg.Group.Name = c.platform.groupName(ctx, evt.Info.Chat)
+	}
+	if m.download != nil && c.wantsMedia(m.msg) {
 		c.store(ctx, &m)
 	}
 	var res acceptResult
@@ -339,6 +392,13 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 	if err == nil && res.Accepted {
 		c.platform.markRead(ctx, evt.Info.ID, evt.Info.Chat, evt.Info.Sender)
 		return true, nil
+	}
+	if m.msg.Group != nil {
+		// Group chatter the relay does not forward is no failure: nothing to tell the group.
+		if err != nil {
+			logf("error", "deliver to the relay failed: %v", err)
+		}
+		return err == nil && res.Accepted, err
 	}
 	if err == nil {
 		err = errors.New("relay did not accept the message")

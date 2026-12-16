@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -21,6 +22,9 @@ type whatsApp struct {
 	dbPath    string
 	pairPhone string
 	client    *whatsmeow.Client
+	// Group subjects already looked up (also "" for one that could not be).
+	names   map[types.JID]string
+	namesMu sync.Mutex
 }
 
 func newWhatsApp(dbPath, pairPhone string) *whatsApp {
@@ -168,6 +172,27 @@ func (w *whatsApp) phoneOf(ctx context.Context, info types.MessageInfo) string {
 		}
 	}
 	return ""
+}
+
+func (w *whatsApp) groupName(ctx context.Context, chat types.JID) string {
+	w.namesMu.Lock()
+	name, ok := w.names[chat]
+	w.namesMu.Unlock()
+	if ok || w.client == nil {
+		return name
+	}
+	if info, err := w.client.GetGroupInfo(ctx, chat); err == nil {
+		name = info.Name
+	} else {
+		logf("warn", "could not read a group's name: %v", err)
+	}
+	w.namesMu.Lock()
+	if w.names == nil {
+		w.names = map[types.JID]string{}
+	}
+	w.names[chat] = name
+	w.namesMu.Unlock()
+	return name
 }
 
 func (w *whatsApp) ownJIDs() []types.JID {

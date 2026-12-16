@@ -1,9 +1,11 @@
 //! Built-in Telegram connector: long polling (no public URL needed), private chats with allowed
-//! users only, media downloaded on demand into the inbox, inline-button questions, native polls,
-//! force reply, reactions, typing, edits, deletes, stickers, locations and contacts.
+//! users (and groups when `groups` is on), media downloaded on demand into the inbox,
+//! inline-button questions, native polls, force reply, reactions, typing, edits, deletes,
+//! stickers, locations and contacts.
 //!
 //! Settings (`[connector.settings]` or `RELAY_TELEGRAM_*`): `token`, `allowed` (user ids),
-//! `apiUrl` (a self-hosted Bot API server, or tests).
+//! `apiUrl` (a self-hosted Bot API server, or tests), `groups` (`off`, `mentions`, `all`: group
+//! messages are then forwarded with `group` and `mentioned`, and the relay applies the rest).
 
 mod api;
 mod classify;
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub use api::{FakeApi, RealApi, TgApi, TgError};
 use async_trait::async_trait;
-pub use classify::{Reject, TgMessage, classify, display_name};
+pub use classify::{BotIdentity, Reject, TgMessage, classify, classify_with, display_name};
 use classify::{TgCallbackQuery, TgPollAnswer, TgUpdate, extension_for};
 pub use format::to_telegram_html;
 use relay_connector::{
@@ -60,7 +62,13 @@ pub fn capabilities() -> Capabilities {
     q.polls = Some(PollCaps::new(10, true));
     q.force_reply = Some(true);
     c.questions = Some(q);
+    c.groups = Some(true);
     c
+}
+
+/// Whether `settings.groups` asks for group messages.
+fn groups_on(settings: &Value) -> bool {
+    matches!(setting(settings, "groups"), Some("mentions" | "all"))
 }
 
 #[derive(Default)]
@@ -68,6 +76,10 @@ struct Inner {
     api: OnceLock<Arc<dyn TgApi>>,
     ctx: OnceLock<ConnectorContext>,
     allowed: OnceLock<Vec<String>>,
+    /// Groups are on (`settings.groups`).
+    groups: AtomicBool,
+    /// The bot itself, from `getMe` (asked once groups are on).
+    me: OnceLock<BotIdentity>,
     stopped: AtomicBool,
     connected: AtomicBool,
     typing: Mutex<HashMap<String, JoinHandle<()>>>,
@@ -229,9 +241,36 @@ impl TelegramConnector {
         }
     }
 
+    /// The bot's id and username, asked once; unknown until `getMe` answers.
+    async fn me(&self) -> BotIdentity {
+        if let Some(me) = self.inner.me.get() {
+            return me.clone();
+        }
+        let Ok(api) = self.api() else { return BotIdentity::default() };
+        match api.call("getMe", json!({})).await {
+            Ok(v) => {
+                let me = BotIdentity {
+                    id: v.get("id").and_then(Value::as_i64).unwrap_or_default(),
+                    username: v.get("username").and_then(Value::as_str).map(String::from),
+                };
+                let _ = self.inner.me.set(me.clone());
+                me
+            }
+            Err(e) => {
+                warn!("telegram: getMe failed, mentions in groups are not recognized yet: {e}");
+                BotIdentity::default()
+            }
+        }
+    }
+
     async fn handle_message(&self, msg: &TgMessage, edited: bool) -> Result<bool, ConnectorError> {
         let ctx = self.ctx()?;
-        match classify(msg, self.allowed(), edited) {
+        let me = if self.inner.groups.load(Ordering::SeqCst) && msg.chat.kind != "private" {
+            Some(self.me().await)
+        } else {
+            None
+        };
+        match classify_with(msg, self.allowed(), edited, me.as_ref()) {
             Ok(inbound) => {
                 ctx.events.inbound(inbound).await?;
                 Ok(true)
@@ -602,6 +641,7 @@ impl Connector for TelegramConnector {
         }
         let _ = self.inner.api.set(api);
         let _ = self.inner.allowed.set(allowed);
+        self.inner.groups.store(groups_on(settings), Ordering::SeqCst);
         let conformance = ctx.params.conformance;
         let _ = self.inner.ctx.set(ctx.clone());
         if conformance {
