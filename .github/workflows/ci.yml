@@ -127,6 +127,46 @@ jobs:
           RELAY_TEST_CONNECTOR="$PWD/connectors/whatsmeow/whatsmeow-connector" cargo test -p relay-server --test external
           RELAY_TEST_CONNECTOR="node $PWD/connectors/baileys/src/main.js" cargo test -p relay-server --test external
 
+  plugin:
+    name: Orca plugin (validate, test, check, types)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # The Orca CLI brings `orca plugin test/check` (with orca/testing) and the plugin typings.
+      # The package is checked against its SHA-256 before it is installed.
+      ORCA_VERSION: 1.4.311
+      ORCA_DEB_SHA256: 77e741ad296d25e89b801be918ee94ebe2ad1e17fa462aa0993ae2998325bb54
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Install the Orca CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deb="orca-ide_${ORCA_VERSION}_amd64.deb"
+          gh release download "v$ORCA_VERSION" --repo stablyai/orca --pattern "$deb" --dir "$RUNNER_TEMP"
+          echo "$ORCA_DEB_SHA256  $RUNNER_TEMP/$deb" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y "$RUNNER_TEMP/$deb"
+
+      - name: Validate, test and check the plugin
+        working-directory: orca-plugin
+        run: |
+          orca-ide plugin validate . --json
+          orca-ide plugin test . --json
+          orca-ide plugin check . --json > "$RUNNER_TEMP/check.json" || { cat "$RUNNER_TEMP/check.json"; exit 1; }
+
+      - name: Type-check the plugin
+        env:
+          ORCA: orca-ide
+        run: bash scripts/typecheck-plugin.sh
+
   build:
     name: Build and test ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
