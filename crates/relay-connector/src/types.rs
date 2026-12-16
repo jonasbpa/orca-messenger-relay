@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol version this crate speaks.
-pub const PROTOCOL_VERSION: &str = "1.0";
+pub const PROTOCOL_VERSION: &str = "1.1";
 
 /// Answer to `initialize` for a relay offering `offered`: `Some(version)` when the major
 /// matches ours, `None` otherwise.
@@ -126,6 +126,10 @@ pub struct Capabilities {
     pub pairing: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_receipts: Option<bool>,
+    /// (1.1) Forwards group messages when `settings.groups` is `mentions` or `all`, with
+    /// `group` and `mentioned` set. Without it, group messages are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -437,6 +441,28 @@ pub struct Inbound {
     /// The owner deleted message `id`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+    /// (1.1) A message in a group chat: `chat` is the group and `sender` the member who wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Group>,
+    /// (1.1) Group messages: the bot was mentioned in it, or it replies to the bot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mentioned: bool,
+}
+
+/// The group a message was written in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Group {
+    /// The group's name, when the platform gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Group {
+    pub fn named(name: Option<String>) -> Self {
+        Self { name }
+    }
 }
 
 impl Inbound {

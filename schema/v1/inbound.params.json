@@ -24,6 +24,19 @@
       ],
       "type": "object"
     },
+    "Group": {
+      "description": "The group a message was written in.",
+      "properties": {
+        "name": {
+          "description": "The group's name, when the platform gives it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "Location": {
       "properties": {
         "address": {
@@ -194,6 +207,17 @@
       "description": "The owner edited message `id`; `text` is the new text.",
       "type": "boolean"
     },
+    "group": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Group"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "(1.1) A message in a group chat: `chat` is the group and `sender` the member who wrote."
+    },
     "id": {
       "description": "Platform message id, as the bot will see it.",
       "type": "string"
@@ -221,6 +245,10 @@
           "type": "null"
         }
       ]
+    },
+    "mentioned": {
+      "description": "(1.1) Group messages: the bot was mentioned in it, or it replies to the bot.",
+      "type": "boolean"
     },
     "quoted": {
       "anyOf": [

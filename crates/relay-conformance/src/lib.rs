@@ -675,6 +675,38 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     );
     let (clean, detail) = stop_verdict(&driver.shutdown().await);
     report.check("shuts down within 5 s", clean, detail);
+
+    // 10. Groups (1.1): a connector that advertises them forwards a group message once
+    // `settings.groups` is on, marked with `group`.
+    if caps.groups == Some(true) {
+        let relay = Relay::default();
+        match new_driver(&target, relay.clone()).await {
+            Ok(mut d) => {
+                let mut params = init_params(&dir, PROTOCOL_VERSION, allowed.clone());
+                params.settings["groups"] = json!("all");
+                let started = d.initialize(params).await;
+                let result = d.request("test.simulateInbound", json!({"fixture": "group"})).await;
+                let got = relay.take();
+                let inbound: Vec<&Received> = got.iter().filter(|r| r.method == "inbound").collect();
+                let ok = started.is_ok()
+                    && result.is_ok()
+                    && inbound.len() == 1
+                    && inbound[0].params.get("group").is_some_and(Value::is_object);
+                report.check(
+                    "with groups on, a group message is forwarded with `group`",
+                    ok,
+                    format!("{} inbound event(s)", inbound.len()),
+                );
+                if let Some(m) = inbound.first()
+                    && let Err(e) = validate(params_schema("inbound"), &m.params)
+                {
+                    report.check("group inbound matches the schema", false, e);
+                }
+                let _ = d.shutdown().await;
+            }
+            Err(e) => report.check("connector starts with groups on", false, e),
+        }
+    }
     if let Target::Command(cmd) = &target
         && let Ok(mut d) = StdioDriver::spawn(cmd, Relay::default()).await
     {

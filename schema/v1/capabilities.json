@@ -154,6 +154,13 @@
         }
       ]
     },
+    "groups": {
+      "description": "(1.1) Forwards group messages when `settings.groups` is `mentions` or `all`, with\n`group` and `mentioned` set. Without it, group messages are dropped.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "location": {
       "anyOf": [
         {

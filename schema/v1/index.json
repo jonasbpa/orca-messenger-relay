@@ -29,5 +29,5 @@
     "test.simulateInbound.params.json",
     "test.simulateInbound.result.json"
   ],
-  "protocol": "1.0"
+  "protocol": "1.1"
 }
