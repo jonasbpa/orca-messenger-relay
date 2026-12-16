@@ -30,6 +30,12 @@ pub struct Config {
     pub connectors: Vec<ConnectorConfig>,
     /// Settings that are no longer used (logged at start).
     pub ignored: Vec<String>,
+    /// The `relay.toml` this configuration was read from (none: environment only). The
+    /// connector endpoints of the API write it.
+    pub file: Option<PathBuf>,
+    /// Ids of connectors whose settings come (partly) from `RELAY_*` variables: editing them in
+    /// the file would not take effect, so the API leaves them alone.
+    pub env_managed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -312,15 +318,24 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
 /// Reads `relay.toml` (if given) and the environment into a validated configuration. Relative
 /// paths resolve against `cwd`. Errors name every invalid setting.
 pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
-    let fc: FileConfig = match file {
+    match file {
         Some(path) => {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            toml::from_str(&text)
-                .map_err(|e| format!("invalid {}: {}", path.display(), toml_error(&text, &e)))?
+            parse(&text, path, env, cwd)
         }
-        None => FileConfig::default(),
-    };
+        None => build(FileConfig::default(), None, env, cwd),
+    }
+}
+
+/// [`load`] for the text of `file` (the API checks an edit before it writes it).
+pub fn parse(text: &str, file: &Path, env: &Env, cwd: &Path) -> Result<Config, String> {
+    let fc: FileConfig =
+        toml::from_str(text).map_err(|e| format!("invalid {}: {}", file.display(), toml_error(text, &e)))?;
+    build(fc, Some(file), env, cwd)
+}
+
+fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
     let mut errors = Errors(Vec::new());
     let mut ignored = Vec::new();
 
@@ -497,6 +512,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
 
     apply_telegram_env(env, cwd, &mut connectors, &mut errors);
     apply_whatsapp_env(env, &mut connectors, &mut errors);
+    let env_managed = env_managed(env, &connectors);
 
     let mut seen = std::collections::HashSet::new();
     for c in connectors.iter().filter(|c| c.enabled) {
@@ -551,7 +567,31 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         all_label,
         connectors,
         ignored,
+        file: file.map(Path::to_path_buf),
+        env_managed,
     })
+}
+
+/// Variables that configure the Telegram connector, and the WhatsApp one.
+const TELEGRAM_ENV: [&str; 4] = [
+    "RELAY_TELEGRAM_BOT_TOKEN",
+    "RELAY_TELEGRAM_BOT_TOKEN_FILE",
+    "RELAY_TELEGRAM_ALLOWED_USERS",
+    "RELAY_TELEGRAM_API_URL",
+];
+const WHATSAPP_ENV: [&str; 4] =
+    ["RELAY_WHATSAPP_ENABLED", "RELAY_ALLOWED_NUMBERS", "RELAY_WHATSAPP_CONNECTOR", "RELAY_WA_DB"];
+
+/// Connectors the environment configures (see `Config::env_managed`).
+fn env_managed(env: &Env, connectors: &[ConnectorConfig]) -> Vec<String> {
+    let set = |keys: &[&str]| keys.iter().any(|k| env_str(env, k).is_some());
+    let telegram = set(&TELEGRAM_ENV);
+    let whatsapp = set(&WHATSAPP_ENV);
+    connectors
+        .iter()
+        .filter(|c| (telegram && c.kind == "telegram") || (whatsapp && c.channel == "whatsapp"))
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 fn default_channel(kind: &str, id: &str) -> String {

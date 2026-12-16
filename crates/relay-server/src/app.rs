@@ -17,12 +17,22 @@ pub struct RunOptions {
     pub legacy_telegram: Option<LegacyTelegram>,
 }
 
-/// Runs until `shutdown` resolves.
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// A stop signal or `POST /v1/shutdown`.
+    Stopped,
+    /// A connector edit through the API rewrote `relay.toml`: load it and run again.
+    Restart,
+}
+
+/// Runs until `shutdown` resolves, the API asks for a stop, or a connector edit asks for a
+/// restart.
 pub async fn run(
     config: Config,
     options: RunOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Exit> {
     #[cfg(not(feature = "tls"))]
     if config.api.tls_cert.is_some() {
         anyhow::bail!("TLS is configured but this build has no `tls` feature");
@@ -74,7 +84,11 @@ pub async fn run(
     tokio::spawn(async move {
         tokio::select! {
             () = shutdown => {}
-            () = asked.stop_requested() => info!("stop requested through the API"),
+            () = asked.stop_requested() => if asked.restart_requested() {
+                info!("restarting with the edited configuration");
+            } else {
+                info!("stop requested through the API");
+            },
         }
         let _ = stop_tx.send(true);
     });
@@ -95,7 +109,7 @@ pub async fn run(
     }
     info!("stopping");
     core.shutdown().await;
-    Ok(())
+    Ok(if core.restart_requested() { Exit::Restart } else { Exit::Stopped })
 }
 
 /// Opens the store and builds the hub without serving (tests, tools).

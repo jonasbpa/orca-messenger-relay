@@ -68,6 +68,9 @@ impl From<SendError> for ApiError {
 enum Scope {
     Send,
     Admin,
+    /// Reading and editing connectors: only the admin token, and only when one is set, so the
+    /// bot's own token can never change who may talk to it.
+    Config,
 }
 
 /// Constant-time check of `Authorization: Bearer <token>`. No token configured, no access.
@@ -83,6 +86,7 @@ fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
     match scope {
         Scope::Send => matches(&api.token),
         Scope::Admin => matches(&api.admin_token) || (api.admin_token.is_none() && matches(&api.token)),
+        Scope::Config => matches(&api.admin_token),
     }
 }
 
@@ -107,6 +111,8 @@ pub fn router(core: Arc<Core>) -> Router {
     }
     app.route("/v1/status", get(status))
         .route("/v1/shutdown", post(shutdown))
+        .route("/v1/connectors", get(connectors))
+        .route("/v1/connectors/{id}", axum::routing::put(edit_connector))
         .route("/v1/connectors/{id}/pairing", get(pairing))
         .route("/v1/files/{id}", get(file))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
@@ -380,6 +386,77 @@ async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json
         "history": {"messages": history},
         "transcription": {"ready": core.transcriber.unavailable().is_none(), "problem": core.transcriber.unavailable()},
     })))
+}
+
+/// The relay's connectors as configured, disabled ones included, with their state. No secret
+/// goes out: `secrets` only says which are set.
+async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let list: Vec<Value> = core
+        .config
+        .connectors
+        .iter()
+        .map(|c| {
+            let mut v = crate::manage::describe(&core.config, c);
+            if let Some(h) = core.by_id(&c.id) {
+                let s = h.snapshot();
+                v["started"] = json!(s.started);
+                v["state"] = json!(s.status.state);
+                v["detail"] = json!(s.status.detail);
+                v["pairing"] = json!(s.pairing.is_some());
+                v["lastInbound"] = json!(s.last_inbound.map(relay_core::time::iso_ms));
+            }
+            v
+        })
+        .collect();
+    let last = core.last_webhook.lock().ok().and_then(|l| *l);
+    let (buffered, _) = core.store.counts().unwrap_or((0, 0));
+    let read_only = crate::manage::read_only(&core.config);
+    Ok(Json(json!({
+        "ok": true,
+        "version": VERSION,
+        "botName": core.config.bot_name,
+        "editable": read_only.is_none(),
+        "readOnly": read_only,
+        "connectors": list,
+        "webhook": {
+            "configured": core.config.webhook.url.is_some(),
+            "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
+            "lastDelivered": last.map(|(_, ok)| ok),
+        },
+        "pending": {"buffered": buffered},
+    })))
+}
+
+/// Adds a connector from a preset or changes one (`enabled`, `allowed`, the Telegram token),
+/// writes `relay.toml` and restarts the relay with it. The answer goes out before the restart.
+async fn edit_connector(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    // serde's message can quote a value (a token sent with the wrong type): only an unknown
+    // field is named.
+    let edit: crate::manage::Edit = serde_json::from_slice(&body).map_err(|e| {
+        let e = e.to_string();
+        match e.strip_prefix("unknown field ") {
+            Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
+            None => bad("expected {preset?, enabled?, allowed?: [string], token?: string}"),
+        }
+    })?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::write(&core.config, &id, &edit).map_err(|e| match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    })?;
+    core.audit.write("connector-edited", json!({"connector": id}));
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
 }
 
 async fn pairing(

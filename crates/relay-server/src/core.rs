@@ -117,6 +117,12 @@ pub struct Core {
     pending_events: Mutex<Option<mpsc::Receiver<SourcedEvent>>>,
     /// A stop asked for through the API (`POST /v1/shutdown`).
     stop_request: tokio::sync::Notify,
+    /// The stop was asked for to start again with an edited `relay.toml`.
+    restart: AtomicBool,
+    /// One connector edit at a time.
+    pub(crate) edit_lock: tokio::sync::Mutex<()>,
+    /// Ends the event loop once the connectors are stopped.
+    closed: tokio::sync::Notify,
 }
 
 impl Core {
@@ -195,6 +201,9 @@ impl Core {
                 events: Mutex::default(),
                 pending_events: Mutex::default(),
                 stop_request: tokio::sync::Notify::new(),
+                restart: AtomicBool::new(false),
+                edit_lock: tokio::sync::Mutex::new(()),
+                closed: tokio::sync::Notify::new(),
             }
         }))
     }
@@ -202,6 +211,17 @@ impl Core {
     /// Asks the running relay to stop as on Ctrl+C (open batches flushed, connectors stopped).
     pub fn request_stop(&self) {
         self.stop_request.notify_one();
+    }
+
+    /// Asks the running relay to stop as on Ctrl+C and start again (its configuration changed).
+    pub fn request_restart(&self) {
+        self.restart.store(true, Ordering::SeqCst);
+        self.stop_request.notify_one();
+    }
+
+    /// Whether the relay stops to start again.
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::SeqCst)
     }
 
     /// Resolves once `request_stop` was called (also when it was called before).
@@ -325,8 +345,16 @@ impl Core {
         let Some(mut rx) = self.pending_events.lock().ok().and_then(|mut r| r.take()) else { return };
         let core = self.clone();
         tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                core.on_event(ev).await;
+            loop {
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Some(ev) => core.on_event(ev).await,
+                        None => break,
+                    },
+                    // Connectors keep their event senders: without this the loop (and the hub
+                    // it holds) would outlive a restart.
+                    () = core.closed.notified() => break,
+                }
             }
         });
     }
@@ -502,6 +530,7 @@ impl Core {
         if let Ok(mut slot) = self.events.lock() {
             slot.take();
         }
+        self.closed.notify_one();
     }
 
     /// Sends a short notice to the owner (best effort).

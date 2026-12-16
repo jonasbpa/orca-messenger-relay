@@ -9,6 +9,7 @@ pub mod config;
 pub mod core;
 pub mod files;
 mod forward;
+pub mod manage;
 pub mod process;
 mod send;
 pub mod signing;
@@ -17,7 +18,7 @@ pub mod stdio;
 mod tls;
 pub mod transcriber;
 
-pub use app::{RunOptions, build, run};
+pub use app::{Exit, RunOptions, build, run};
 pub use config::Config;
 pub use core::{ConnectorFactory, Core, LegacyTelegram, VERSION};
 pub use send::SendError;

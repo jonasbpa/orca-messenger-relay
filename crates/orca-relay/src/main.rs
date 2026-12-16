@@ -191,12 +191,21 @@ async fn run(global: &Global, args: RunArgs) -> anyhow::Result<()> {
     if let Some(path) = &loaded.file {
         tracing::info!("configuration: {}", path.display());
     }
-    relay_server::run(
-        loaded.config,
-        RunOptions { factory: factory(), legacy_telegram: legacy_telegram() },
-        shutdown_signal(),
-    )
-    .await
+    let mut config = loaded.config;
+    loop {
+        let options = RunOptions { factory: factory(), legacy_telegram: legacy_telegram() };
+        match relay_server::run(config.clone(), options, shutdown_signal()).await? {
+            relay_server::Exit::Stopped => return Ok(()),
+            // A connector edit through the API rewrote relay.toml (it was checked before it was
+            // written). Should the environment make it fail now, keep the settings that ran.
+            relay_server::Exit::Restart => match setup::load(global) {
+                Ok(loaded) => config = loaded.config,
+                Err(e) => {
+                    tracing::error!("the edited configuration does not load, keeping the last one: {e}")
+                }
+            },
+        }
+    }
 }
 
 async fn conformance(args: ConformanceArgs) -> anyhow::Result<bool> {

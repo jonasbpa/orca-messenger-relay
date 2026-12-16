@@ -54,6 +54,8 @@ time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
 toml = "1"
+# Edits relay.toml in place (the connector endpoints), keeping comments and layout.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 whatsapp-rust = { version = "0.8", default-features = false }

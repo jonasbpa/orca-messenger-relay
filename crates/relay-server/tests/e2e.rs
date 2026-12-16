@@ -155,7 +155,7 @@ struct Relay {
     mock: Arc<Mock>,
     hook: Hook,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    done: tokio::task::JoinHandle<anyhow::Result<()>>,
+    done: tokio::task::JoinHandle<anyhow::Result<relay_server::Exit>>,
     dir: std::path::PathBuf,
 }
 
@@ -839,4 +839,95 @@ async fn a_shutdown_request_stops_the_relay_like_ctrl_c() {
     assert_eq!(calls.last().unwrap().1["text"], "before the stop");
     assert!(reqwest::get(format!("{}/healthz", relay.base)).await.is_err());
     let _ = std::fs::remove_dir_all(&relay.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-connectors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("relay.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "# kept comment\nstate_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:{port}\"\ntoken = \"{TOKEN}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n[connector.settings]\ntoken = \"{BOT_TOKEN}\"\nallowed = [\"42\"]\n"
+        ),
+    )
+    .unwrap();
+    let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let mock = Arc::new(Mock::default());
+    let m = mock.clone();
+    let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory, legacy_telegram: None },
+        std::future::pending(),
+    ));
+    let base = format!("http://127.0.0.1:{port}");
+    for _ in 0..100 {
+        if reqwest::get(format!("{base}/healthz")).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let client = reqwest::Client::new();
+
+    // The bot's own token can neither read nor change connectors.
+    let res = client.get(format!("{base}/v1/connectors")).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"allowed": ["7"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+
+    let res = client.get(format!("{base}/v1/connectors")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let text = res.text().await.unwrap();
+    assert!(!text.contains(BOT_TOKEN), "a secret went out");
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list["editable"], true);
+    let tg = &list["connectors"][0];
+    assert_eq!(tg["preset"], "telegram");
+    assert_eq!(tg["allowed"], json!(["42"]));
+    assert_eq!(tg["secrets"]["token"], true);
+    assert_eq!(tg["started"], true);
+
+    // A bad edit is refused without echoing the value, and the file stays as it was.
+    let before = std::fs::read_to_string(&file).unwrap();
+    for body in [json!({"allowed": ["@someone"]}), json!({"token": 12345}), json!({"command": ["sh"]})] {
+        let res = client
+            .put(format!("{base}/v1/connectors/telegram"))
+            .bearer_auth(ADMIN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 400, "{body}");
+        assert!(!res.text().await.unwrap().contains("12345"));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"allowed": ["42", "7"], "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Restart);
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with("# kept comment"));
+    assert!(after.contains(BOT_TOKEN));
+    let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "7"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
