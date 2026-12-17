@@ -1,7 +1,7 @@
 // The panel's pure rules: which tab a connector is on, input checks, the webhook paste box.
 import { assert, test } from 'orca/testing'
 import { telegram } from './fake-relay'
-import { changes, checkGroup, checkId, checkPerson, checklist, classifyPaste, dirty, draftOf, health, newId, splitCommand, tabOf } from './panel/logic'
+import { problemText, changes, checkGroup, checkId, checkPerson, checklist, classifyPaste, dirty, draftOf, health, newId, splitCommand, tabOf } from './panel/logic'
 import type { Connector } from './protocol'
 
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
@@ -77,4 +77,10 @@ test('the setup checklist follows the relay', () => {
       [true, 'whatsapp']
     ]
   )
+})
+
+test('a connector problem is told without repeating its id', () => {
+  assert.equal(problemText(wa({ state: 'error', detail: 'connector whatsapp: handshake failed: connector exited' })), 'handshake failed: connector exited')
+  assert.equal(problemText(wa({ state: 'error', detail: 'bad token' })), 'bad token')
+  assert.equal(problemText(wa({ state: 'error', detail: null })), 'Error')
 })

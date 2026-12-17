@@ -9,6 +9,7 @@ import {
   dirty,
   groupsSupported,
   health,
+  problemText,
   tabHealth,
   TABS,
   type Linked,
@@ -315,7 +316,7 @@ function Home({ v }: { v: Linked }) {
       ? {
           tone: 'bad',
           title: `${problems.length} channel${problems.length > 1 ? 's need' : ' needs'} attention`,
-          text: problems.map((c) => `${c.id}: ${c.detail ?? health(c).label}`).join(' · ')
+          text: problems.map((c) => `${c.id}: ${problemText(c)}`).join(' · ')
         }
       : relay.webhook.lastDelivered === false
         ? { tone: 'bad', title: 'The last webhook call failed', text: 'Check the webhook URL and that its automation is on.' }
@@ -651,7 +652,7 @@ function Locks({ c, relay }: { c: Connector; relay: RelayInfo }) {
 }
 
 const Problem = ({ c, skip }: { c: Connector; skip?: string }) =>
-  c.enabled && c.detail && c.state !== 'connected' && c.state !== skip ? <Note tone="danger">{c.detail}</Note> : null
+  c.enabled && c.detail && c.state !== 'connected' && c.state !== skip ? <Note tone="danger">{problemText(c)}</Note> : null
 
 // --- WhatsApp ---------------------------------------------------------------------------------
 
@@ -1136,7 +1137,8 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
             <Secret v={v} relay={relay} hookName={hookName} />
             <Step n={3} done={urlSet} title="Paste the webhook URL" />
             <p class="muted small">
-              In Orca: <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, on "{hookName}" press <strong>Copy URL</strong>, then paste it here.
+              Press <strong>Copy URL</strong> on the "{hookName}" card in {v.bot.name}'s chat (it shows there once {v.bot.name} makes the webhook), or
+              in Orca under <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, then paste it here.
             </p>
             <div class={`paste${s.state.busy === 'webhook' ? ' is-busy' : ''}${n?.tone === 'danger' ? ' has-error' : ''}`}>
               <Icon name="paste" size={18} />

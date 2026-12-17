@@ -47,6 +47,14 @@ export function health(c: Connector): Health {
   }
 }
 
+/** A connector's problem, without the relay's "connector <id>: " prefix (the panel names it). */
+export function problemText(c: Connector): string {
+  const detail = (c.detail ?? '').trim()
+  const prefix = `connector ${c.id}:`
+  const text = detail.toLowerCase().startsWith(prefix.toLowerCase()) ? detail.slice(prefix.length).trim() : detail
+  return text || health(c).label
+}
+
 /** The worst health of a tab's connectors, or null when it has none. */
 export function tabHealth(relay: RelayInfo | null, tab: TabId): Health | null {
   const list = connectorsOn(relay, tab)

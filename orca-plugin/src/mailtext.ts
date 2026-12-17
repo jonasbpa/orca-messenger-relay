@@ -99,7 +99,7 @@ export function webhookRequestMail(botName: string): { subject: string; body: st
     command,
     '',
     'Then tell your owner, step by step:',
-    `1. In Orca open Settings > Bots > ${botName} > Webhooks, find "${INBOX_NAME}" and press Copy URL.`,
+    `1. Press Copy URL on the "${INBOX_NAME}" card that shows in this chat once you made it (or in Orca: Settings > Bots > ${botName} > Webhooks).`,
     '2. In the Messenger Relay panel (right sidebar), Settings tab, paste the URL into the paste box. The panel saves it and the relay switches to the webhook.',
     `3. Recommended: in the panel press Make a signing secret and Copy, then on the "${INBOX_NAME}" webhook in Orca choose Signing secret > Change... > Standard Webhooks and paste it.`,
     '',
