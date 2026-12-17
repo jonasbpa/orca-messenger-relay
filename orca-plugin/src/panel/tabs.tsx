@@ -657,7 +657,7 @@ const Problem = ({ c, skip }: { c: Connector; skip?: string }) =>
 
 const WA_PRESETS: { value: Preset; title: string; text: string; badge?: string }[] = [
   { value: 'whatsmeow', title: 'whatsmeow', text: 'A small separate program that comes with orca-relay. Takes part in groups.', badge: 'Recommended' },
-  { value: 'whatsapp-rust', title: 'Built in', text: 'Inside orca-relay itself. Experimental on Windows and macOS; no groups.' }
+  { value: 'whatsapp-rust', title: 'whatsapp-rust', text: 'Built into orca-relay itself, no separate program. Takes part in groups. Experimental on Windows and macOS.' }
 ]
 
 function WhatsApp({ v }: { v: Linked }) {
@@ -739,7 +739,7 @@ function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
   const locked = c.envManaged || !relay.editable
   return (
     <div class="stack-lg">
-      <ConnectorHead relay={relay} c={c} title="WhatsApp" kind={c.preset === 'whatsmeow' ? 'whatsmeow connector' : 'Built-in connector (experimental)'} />
+      <ConnectorHead relay={relay} c={c} title="WhatsApp" kind={c.preset === 'whatsmeow' ? 'whatsmeow connector' : 'whatsapp-rust connector (built in, experimental)'} />
       <Locks c={c} relay={relay} />
       <Pairing c={c} />
       <Problem c={c} skip="pairing" />

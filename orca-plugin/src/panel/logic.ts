@@ -204,7 +204,7 @@ export function dirty(c: Connector, d: Draft | undefined): boolean {
   return !!d && Object.keys(changes(c, d)).length > 0
 }
 
-const GROUP_PRESETS: readonly (Preset | null)[] = ['telegram', 'whatsmeow']
+const GROUP_PRESETS: readonly (Preset | null)[] = ['telegram', 'whatsmeow', 'whatsapp-rust']
 
 export function groupsSupported(c: Connector): boolean {
   return c.groupsSupported ?? GROUP_PRESETS.includes(c.preset)

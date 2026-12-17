@@ -22,7 +22,11 @@
       {
         "id": "relay",
         "title": "Messenger Relay",
-        "icon": "plug",
+        "icon": {
+          "path": "M10.586 5.414 L5.414 10.586 M18.586 13.414 L13.414 18.586 M6 12 H18 M10 20 a2 2 0 1 0 4 0 a2 2 0 1 0 -4 0 M10 4 a2 2 0 1 0 4 0 a2 2 0 1 0 -4 0 M18 12 a2 2 0 1 0 4 0 a2 2 0 1 0 -4 0 M2 12 a2 2 0 1 0 4 0 a2 2 0 1 0 -4 0",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
         "entry": "orca-plugin/panel/index.html"
       }
     ],
@@ -30,7 +34,7 @@
       {
         "id": "relay",
         "text": "Relay",
-        "icon": "plug",
+        "icon": "gauge",
         "tone": "neutral",
         "tooltip": "orca-relay: the relays that serve your bots"
       }
