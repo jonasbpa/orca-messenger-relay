@@ -240,7 +240,7 @@ export function checklist(v: Linked): { id: string; label: string; done: boolean
   const channels = relay?.connectors.filter((c) => c.enabled) ?? []
   return [
     { id: 'relay', label: 'Relay running', done: !!relay, tab: 'service' },
-    { id: 'webhook', label: 'Webhook to the bot', done: !!relay?.webhook.configured, tab: 'settings' },
+    { id: 'webhook', label: 'Webhook connected (required)', done: !!relay?.webhook.configured, tab: 'settings' },
     { id: 'channel', label: 'A channel connected', done: channels.some((c) => c.state === 'connected'), tab: firstChannelTab(channels) },
     { id: 'people', label: 'Someone allowed to talk', done: channels.some((c) => c.allowed.length > 0), tab: firstChannelTab(channels) }
   ]

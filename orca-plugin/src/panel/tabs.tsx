@@ -209,7 +209,8 @@ function SetupHome({ v }: { v: Unlinked }) {
         steps={[
           { done: ready, title: setup.binary ? 'orca-relay installed' : 'Install orca-relay' },
           { done: false, title: 'Set up the relay' },
-          { done: false, title: 'Connect WhatsApp and the webhook' }
+          { done: false, title: 'Connect a channel' },
+          { done: false, title: 'Connect the webhook (required)' }
         ]}
       />
       <InstallCard v={v} />
@@ -320,7 +321,15 @@ function Home({ v }: { v: Linked }) {
         }
       : relay.webhook.lastDelivered === false
         ? { tone: 'bad', title: 'The last webhook call failed', text: 'Check the webhook URL and that its automation is on.' }
-        : left.length
+        : !relay.webhook.configured
+          ? {
+              tone: 'warn',
+              title: `Messages are not reaching ${v.bot.name}`,
+              text: `${relay.pending.buffered} waiting. The relay keeps them until the webhook is set: connect it below.`
+            }
+          : !hasChannel(relay)
+            ? { tone: 'warn', title: 'No channel connected', text: `${v.bot.name} has no channel to hear from yet: connect one below.` }
+            : left.length
           ? { tone: 'warn', title: `${left.length} step${left.length > 1 ? 's' : ''} left`, text: 'Finish the setup below and the bot can talk on your phone.' }
           : { tone: 'ok', title: 'All good', text: 'Messages reach the bot and its answers go out.' }
   const custom = connectorsOn(relay, 'custom')
@@ -340,6 +349,8 @@ function Home({ v }: { v: Linked }) {
           </Button>
         ) : null}
       </div>
+      {relay && !relay.webhook.configured ? <FinishWebhook v={v} /> : null}
+      {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
       <InstallCard v={v} />
       {relay && left.length ? (
         <Card title="Setup" icon="check">
@@ -410,6 +421,80 @@ function Home({ v }: { v: Linked }) {
         </Card>
       ) : null}
     </div>
+  )
+}
+
+/** A channel the bot can hear from: enabled, and connected (or still starting). */
+function hasChannel(relay: RelayInfo): boolean {
+  return relay.connectors.some((c) => c.enabled && (c.state === 'connected' || c.state === 'starting'))
+}
+
+/** The required step while the webhook is missing, first on Home. */
+function FinishWebhook({ v }: { v: Linked }) {
+  const s = useStore()
+  return (
+    <section class="card card-warn">
+      <header class="card-head">
+        <h3>
+          <Icon name="webhook" />
+          Finish setup: connect the webhook
+        </h3>
+        <Pill tone="warn">Required</Pill>
+      </header>
+      <div class="stack">
+        <ol class="howto">
+          <li>Copy the prompt and paste it into {v.bot.name}'s chat: it makes the webhook "Messenger inbox".</li>
+          <li>
+            Press <strong>Copy URL</strong> on that card in the chat, and paste it on the Settings tab.
+          </li>
+        </ol>
+        <div class="row">
+          <Button icon="copy" variant="primary" onClick={() => s.copyPrompt()}>
+            Copy prompt
+          </Button>
+          <Button icon="settings" onClick={() => s.setTab('settings')}>
+            Paste the URL
+          </Button>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+/** The required step while no channel is connected. */
+function ConnectChannel() {
+  const s = useStore()
+  return (
+    <section class="card card-warn">
+      <header class="card-head">
+        <h3>
+          <Icon name="users" />
+          Connect a channel
+        </h3>
+        <Pill tone="warn">Required</Pill>
+      </header>
+      <div class="row">
+        <Button variant="primary" onClick={() => s.setTab('whatsapp')}>
+          WhatsApp
+        </Button>
+        <Button onClick={() => s.setTab('telegram')}>Telegram</Button>
+        <Button onClick={() => s.setTab('custom')}>Your own</Button>
+      </div>
+    </section>
+  )
+}
+
+/** On a channel tab while the webhook is missing. */
+function WebhookMissing({ v }: { v: Linked }) {
+  const s = useStore()
+  if (!v.relay || v.relay.webhook.configured) return null
+  return (
+    <Note tone="warn">
+      Messages arrive but won't reach {v.bot.name} until the webhook is set.{' '}
+      <button type="button" class="link-like" onClick={() => s.setTab('settings')}>
+        Set it up <Icon name="chevron" size={14} />
+      </button>
+    </Note>
   )
 }
 
@@ -696,6 +781,7 @@ function WhatsApp({ v }: { v: Linked }) {
   }
   return (
     <div class="stack-lg">
+      <WebhookMissing v={v} />
       {list.map((c) => (
         <WhatsAppConnector key={c.id} relay={relay} c={c} />
       ))}
@@ -813,6 +899,7 @@ function Telegram({ v }: { v: Linked }) {
   }
   return (
     <div class="stack-lg">
+      <WebhookMissing v={v} />
       {list.map((c) => (
         <TelegramConnector key={c.id} relay={relay} c={c} />
       ))}
@@ -899,6 +986,7 @@ function Custom({ v }: { v: Linked }) {
           {local ? open : null}
         </Empty>
       ) : null}
+      {list.length ? <WebhookMissing v={v} /> : null}
       {list.map((c) => (
         <CustomConnector key={c.id} relay={relay} c={c} />
       ))}
@@ -1005,6 +1093,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
           {lv.error ? <Note tone="danger">{lv.error}</Note> : null}
         </div>
       </Card>
+      {link.mode ? <RemoveRelayCard v={lv} /> : null}
       {link.mode ? (
         <Card title="How it runs" icon="power">
           <div class="stack">
@@ -1034,6 +1123,56 @@ function Service({ v }: { v: Linked | Unlinked }) {
   )
 }
 
+function RemoveRelayCard({ v }: { v: Linked }) {
+  const s = useStore()
+  return (
+    <Disclosure icon="trash" title={`Remove relay from ${v.bot.name}`}>
+      <p class="muted small">Stops it and deletes its service, its settings and everything it keeps. You confirm first.</p>
+      <div class="row">
+        <Button icon="trash" variant="danger" onClick={() => s.set({ confirmRemove: true })}>
+          Remove relay from {v.bot.name}…
+        </Button>
+      </div>
+    </Disclosure>
+  )
+}
+
+/** The one confirmation before a relay goes, with exactly what goes. */
+function ConfirmRemove() {
+  const s = useStore()
+  const v = s.state.view
+  if (!s.state.confirmRemove || v?.focus !== 'bot' || !v.link?.mode) return null
+  const name = v.bot.name
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="remove-title">
+        <h2 id="remove-title">
+          <Icon name="trash" />
+          Remove the relay from {name}?
+        </h2>
+        <p>This cannot be undone. It:</p>
+        <ul class="list-plain">
+          <li>stops the relay and removes its {v.link.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
+          <li>deletes its settings: relay.toml with the Telegram token, allowlists, groups, the webhook URL and signing secret;</li>
+          <li>deletes its data: the WhatsApp session (the phone must link again), history, and messages still waiting;</li>
+          <li>forgets it in this plugin.</li>
+        </ul>
+        <p class="muted small">
+          {name}'s "Messenger inbox" automation in Orca stays; delete it in Orca if you no longer want it. Other bots' relays are not touched.
+        </p>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmRemove: false })}>
+            Cancel
+          </Button>
+          <Button icon="trash" variant="danger" busy="removeRelay" onClick={() => s.removeRelay()}>
+            Remove relay
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function Program({ v }: { v: Linked | Unlinked }) {
   const { setup } = v
   if (!setup.binary) return null
@@ -1057,6 +1196,7 @@ function Program({ v }: { v: Linked | Unlinked }) {
 // --- Settings ---------------------------------------------------------------------------------
 
 function Settings({ v }: { v: Linked }) {
+  const s = useStore()
   const relay = v.relay
   if (!relay) return <RelayDown v={v} />
   return (
@@ -1064,6 +1204,14 @@ function Settings({ v }: { v: Linked }) {
       <Delivery v={v} relay={relay} />
       <Webhook v={v} relay={relay} />
       <Behavior relay={relay} />
+      {v.link.mode ? (
+        <div class="row">
+          <button type="button" class="link-like danger-link" onClick={() => s.set({ tab: 'service', confirmRemove: true })}>
+            <Icon name="trash" size={14} />
+            Remove relay from {v.bot.name}…
+          </button>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -1085,31 +1233,25 @@ const SETUP_GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/
 /** How messages reach the bot now, with a test. */
 function Delivery({ v, relay }: { v: Linked; relay: RelayInfo }) {
   const s = useStore()
-  const mode = relay.delivery?.mode ?? (relay.webhook.configured ? 'webhook' : 'none')
-  const waiting = relay.delivery?.outbox ?? 0
+  const set = relay.webhook.configured
+  const held = relay.pending.buffered
   return (
-    <Card
-      title="Delivery"
-      icon="send"
-      extra={<Pill tone={mode === 'webhook' ? 'ok' : mode === 'outbox' ? 'warn' : 'bad'}>{mode === 'webhook' ? 'Webhook' : mode === 'outbox' ? 'Agent mail' : 'Not delivered'}</Pill>}
-    >
+    <Card title="Delivery" icon="send" extra={<Pill tone={set ? 'ok' : 'warn'}>{set ? 'Webhook set' : 'Waiting for the webhook'}</Pill>}>
       <div class="stack">
-        {mode === 'webhook' ? (
+        {set ? (
           <p class="muted small">Each message starts a run of {v.bot.name}'s webhook automation in its Chat.</p>
-        ) : mode === 'outbox' ? (
-          <Note tone="warn">
-            Until the webhook is set up, messages reach {v.bot.name} as agent mail, sent from this plugin's "Messenger Relay mail" terminal, and only while
-            Orca is open (they wait in the relay meanwhile). Set up the webhook below: it is the recommended way.
-            {waiting > 0 ? ` ${waiting} waiting now.` : ''}
-          </Note>
         ) : (
-          <Note tone="danger">This relay has no webhook and serves no Orca bot: messages are dropped. Set up the webhook below.</Note>
+          <Note tone="warn">
+            Messages do not reach {v.bot.name} until the webhook is set: the relay keeps them ({held} waiting now) and delivers them once it is.
+          </Note>
         )}
-        <div class="row">
-          <Button icon="send" busy="test" disabled={mode === 'none'} onClick={() => s.sendTest()}>
-            Send test message
-          </Button>
-        </div>
+        {set ? (
+          <div class="row">
+            <Button icon="send" busy="test" onClick={() => s.sendTest()}>
+              Send test message
+            </Button>
+          </div>
+        ) : null}
       </div>
     </Card>
   )
@@ -1123,19 +1265,18 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
   const n = s.state.pasteNote
   const hookName = s.state.hooks.info?.hooks[0]?.automation ?? 'Messenger inbox'
   return (
-    <Card title="Webhook" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Recommended'}</Pill>}>
+    <Card title="Webhook (required)" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Not set'}</Pill>}>
       <div class="stack">
         <p class="muted small">
-          The recommended way: each message becomes a run of {v.bot.name}'s own automation, from this computer or another one, signed so nobody else can
-          start it.
+          How messages reach {v.bot.name}: each one becomes a run of its own automation, from this computer or another one. Nothing reaches{' '}
+          {v.bot.name} until it is set.
         </p>
         {fromEnv ? (
           <Note tone="info">Set by RELAY_WEBHOOK_* variables on the relay's machine: change it there.</Note>
         ) : (
           <div class="stack">
             <WebhookAutomation v={v} />
-            <Secret v={v} relay={relay} hookName={hookName} />
-            <Step n={3} done={urlSet} title="Paste the webhook URL" />
+            <Step n={2} done={urlSet} title="Paste the webhook URL" />
             <p class="muted small">
               Press <strong>Copy URL</strong> on the "{hookName}" card in {v.bot.name}'s chat (it shows there once {v.bot.name} makes the webhook), or
               in Orca under <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, then paste it here.
@@ -1161,8 +1302,9 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
                 {n.text}
               </div>
             ) : (
-              <div class="field-hint">{n?.text ?? 'Checked and saved as soon as you paste; the relay then switches to the webhook.'}</div>
+              <div class="field-hint">{n?.text ?? 'Checked and saved as soon as you paste; the relay then delivers what it kept.'}</div>
             )}
+            <Secret v={v} relay={relay} hookName={hookName} />
           </div>
         )}
       </div>
@@ -1179,7 +1321,7 @@ function Step({ n, done, title }: { n: number; done: boolean; title: string }) {
   )
 }
 
-/** Step 1: the bot's webhook automation in Orca. The bot makes it, once its owner agrees. */
+/** Step 1: the bot's webhook automation in Orca, made by the bot from the copied prompt. */
 function WebhookAutomation({ v }: { v: Linked }) {
   const s = useStore()
   const { status, info } = s.state.hooks
@@ -1203,17 +1345,7 @@ function WebhookAutomation({ v }: { v: Linked }) {
         </div>
       ) : (
         <div class="stack">
-          <p class="muted small">
-            {v.bot.name} has no webhook yet. The button mails {v.bot.name} what the relay needs; it asks you in its chat, and makes the webhook "Messenger
-            inbox" when you say yes.
-          </p>
-          <div class="row">
-            <Button icon="sparkle" variant="primary" busy="askhook" onClick={() => s.requestWebhook()}>
-              Set up webhook
-            </Button>
-            {s.state.asked || info?.available === false ? <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} /> : null}
-          </div>
-          {s.state.asked ? <Note tone="info">Asked {v.bot.name}: answer it in its chat, then press Check again.</Note> : null}
+          <PromptSteps v={v} />
           {info?.available === false ? (
             <p class="muted small">
               Orca's command line did not answer{info.error ? ` (${info.error})` : ''}, so the panel cannot see the webhook; see{' '}
@@ -1226,14 +1358,33 @@ function WebhookAutomation({ v }: { v: Linked }) {
   )
 }
 
-/** Step 2: a signing secret made here, saved in the relay and copied into Orca. */
+/** Copy prompt: the owner pastes it into the bot's chat, and the bot makes its webhook there. */
+function PromptSteps({ v }: { v: Linked }) {
+  const s = useStore()
+  return (
+    <div class="stack">
+      <p class="muted small">
+        Copy the prompt and paste it into {v.bot.name}'s chat. {v.bot.name} makes the webhook "Messenger inbox" right there, and its card in the chat
+        has <strong>Copy URL</strong>.
+      </p>
+      <div class="row">
+        <Button icon="copy" variant="primary" onClick={() => s.copyPrompt()}>
+          Copy prompt
+        </Button>
+        {s.state.asked ? <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} /> : null}
+      </div>
+    </div>
+  )
+}
+
+/** Step 3: a signing secret made here, saved in the relay and copied into Orca (optional). */
 function Secret({ v, relay, hookName }: { v: Linked; relay: RelayInfo; hookName: string }) {
   const s = useStore()
   const signed = relay.settings.webhookSigned
   const secret = s.state.secret
   return (
     <div class="stack">
-      <Step n={2} done={signed && !secret} title="Signing secret (recommended)" />
+      <Step n={3} done={signed && !secret} title="Signing secret (optional, recommended)" />
       {secret ? (
         <div class="stack">
           <div class="secret-out">
@@ -1354,6 +1505,7 @@ export function App() {
     <div class="app">
       <Header />
       <Body />
+      <ConfirmRemove />
       <Toast />
     </div>
   )

@@ -169,8 +169,8 @@ declare module 'orca' {
     'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
     /** The selected bot's webhooks in Orca (`orca webhooks list`). */
     'relay.webhooks': { input: BotInput; output: WebhookInfo }
-    /** Mails the selected bot a request to set its webhook up (it asks its owner first). */
-    'relay.requestWebhook': { input: BotInput; output: { sent: true } }
+    /** Removes the relay the panel set up for the selected bot: service, config and data. */
+    'relay.removeRelay': { input: BotInput; output: View }
     /** Sends a test message through the path messages take now. */
     'relay.test': { input: BotInput; output: { via: string } }
     /** Asks Telegram whether a bot token is valid (nothing is saved). */

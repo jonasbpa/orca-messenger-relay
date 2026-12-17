@@ -337,6 +337,19 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .more > .stack { padding: 0 12px 12px; }
 .more > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: inherit; }
 
+/* Required steps */
+.card-warn { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); background: color-mix(in srgb, var(--warn) 6%, var(--card)); }
+.card-warn .card-head h3 .icon { color: var(--warn); }
+.danger-link { color: var(--bad); gap: 6px; }
+
+/* Confirmation */
+.modal-back { position: fixed; inset: 0; z-index: 10; background: rgb(0 0 0 / .45); display: grid; place-items: center; padding: 16px; }
+.modal { background: var(--card); color: var(--card-fg); border: 1px solid var(--border); border-radius: calc(var(--radius) + 4px); padding: 16px; max-width: 420px; width: 100%; box-shadow: 0 16px 48px rgb(0 0 0 / .35); display: flex; flex-direction: column; gap: 10px; }
+.modal h2 { font-size: 15px; display: flex; align-items: center; gap: 8px; }
+.modal h2 .icon { color: var(--bad); }
+.list-plain { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.row.end { justify-content: flex-end; }
+
 /* Save bar and toast */
 .savebar {
   position: sticky; bottom: 10px; display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 12px;

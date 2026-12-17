@@ -13,6 +13,7 @@ import {
   type Draft,
   type TabId
 } from './logic'
+import { webhookPrompt } from '../inbox'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -53,8 +54,10 @@ export type State = {
   /** The webhook paste box. */
   paste: string
   pasteNote: { tone: 'danger' | 'info'; text: string } | null
-  /** The bot was asked to set its webhook up (this panel run). */
+  /** The webhook prompt was copied (this panel run). */
   asked: boolean
+  /** The remove-relay confirmation is open. */
+  confirmRemove: boolean
   /** A signing secret made here, shown until the panel closes so it can be copied into Orca. */
   secret: string | null
   /** The bot's webhooks in Orca, asked when the Settings tab opens. */
@@ -86,6 +89,7 @@ export function initial(): State {
     pasteNote: null,
     custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
     asked: false,
+    confirmRemove: false,
     secret: null,
     hooks: { status: 'idle', info: null },
     now: Date.now()
@@ -477,15 +481,27 @@ export class Store {
     }
   }
 
-  /** Mails the bot a request to set its webhook up; it asks its owner in its chat. */
-  async requestWebhook(): Promise<boolean> {
+  /** Copies the prompt that has the bot make its webhook (the owner pastes it into its chat). */
+  async copyPrompt(): Promise<void> {
+    const bot = this.bot
+    if (!bot) return
+    const ok = (await this.bridge.copy?.(webhookPrompt(bot.name))) ?? false
+    if (ok) this.set({ asked: true })
+    this.toast(ok ? 'success' : 'danger', ok ? `Prompt copied: paste it into ${bot.name}'s chat.` : 'Could not copy the prompt.')
+  }
+
+  /** Removes the relay the panel set up for this bot (after the owner confirmed). */
+  async removeRelay(): Promise<boolean> {
     const bot = this.bot
     if (!bot) return false
-    const ok = await this.run('askhook', () => this.bridge.request('relay.requestWebhook', { botId: bot.id }, SLOW))
-    if (!ok) return false
-    this.set({ asked: true })
-    this.toast('success', `Asked ${bot.name}: answer it in its chat.`)
-    return true
+    const ok = await this.act(
+      'removeRelay',
+      () => this.bridge.request('relay.removeRelay', { botId: bot.id }, SLOW),
+      `The relay was removed from ${bot.name}.`
+    )
+    this.set({ confirmRemove: false })
+    if (ok) this.set({ tab: 'home' })
+    return ok
   }
 
   /** Sends a test message through the path messages take now. */
@@ -494,7 +510,7 @@ export class Store {
     if (!bot) return false
     const r = (await this.run('test', () => this.bridge.request('relay.test', { botId: bot.id }, SLOW))) as { via?: string } | null
     if (!r) return false
-    this.toast('success', r.via === 'webhook' ? `Test sent to ${bot.name}'s webhook.` : `Test sent to ${bot.name} as agent mail.`)
+    this.toast('success', r.via === 'webhook' ? `Test sent to ${bot.name}'s webhook.` : `Test kept for ${bot.name}: it arrives once the webhook is set.`)
     return true
   }
 

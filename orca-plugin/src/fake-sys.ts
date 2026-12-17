@@ -88,7 +88,8 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       sys.files.set(norm(to), `copy of ${from}`)
     },
     remove: async (p) => {
-      sys.files.delete(norm(p))
+      const n = norm(p)
+      for (const k of [...sys.files.keys()]) if (k === n || k.startsWith(`${n}/`)) sys.files.delete(k)
     },
     // Yields to timers, so loops that pause (event streams, waits) never spin.
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 2)))

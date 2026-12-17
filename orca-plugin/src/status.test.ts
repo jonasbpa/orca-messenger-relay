@@ -21,3 +21,20 @@ test('the status bar counts relays and names each bot', () => {
   assert.deepEqual(statusItem([{ bot: 'Lume', state: 'stopped' }]), { text: 'No relay running · 1 stopped', tone: 'warning', tooltip: 'Lume: stopped' })
   assert.equal(statusItem([{ bot: 'A', state: 'not answering' }]).tooltip, 'A: relay not answering')
 })
+
+test('a running relay without a connected channel or a webhook is setup still to do', async () => {
+  const { relayHealth } = await import('./status')
+  const { relayInfo, telegram } = await import('./fake-relay')
+  const none = relayInfo([])
+  none.webhook.configured = false
+  none.pending.buffered = 3
+  assert.deepEqual(relayHealth(none), { bot: 'Nova', state: 'setup', missing: ['no channel connected', 'webhook not set, 3 messages waiting'] })
+  const off = relayInfo([telegram({ enabled: false })])
+  assert.deepEqual(relayHealth(off), { bot: 'Nova', state: 'setup', missing: ['no channel connected'] })
+  assert.deepEqual(relayHealth(relayInfo([telegram()])), { bot: 'Nova', state: 'healthy' })
+  assert.deepEqual(relayHealth(relayInfo([telegram({ state: 'error' })])), { bot: 'Nova', state: 'issues', connectors: ['telegram'] })
+  const item = statusItem([relayHealth(none)])
+  assert.equal(item.tone, 'warning')
+  assert.equal(item.tooltip, 'Nova: no channel connected, webhook not set, 3 messages waiting')
+  assert.equal(item.text, '1 relay running')
+})

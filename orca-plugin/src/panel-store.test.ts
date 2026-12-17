@@ -141,7 +141,7 @@ test('a Telegram token is checked before it can be saved', async () => {
   assert.equal(s.state.tgToken, '')
 })
 
-test('delivery: a test message, asking the bot for its webhook, and a signing secret made here', async () => {
+test('delivery: a test message, the webhook prompt, and a signing secret made here', async () => {
   const copied: string[] = []
   const asked: [string, unknown][] = []
   const s = new Store({
@@ -149,7 +149,6 @@ test('delivery: a test message, asking the bot for its webhook, and a signing se
       asked.push([name, input])
       if (name === 'relay.view' || name === 'relay.saveSettings') return linked([])
       if (name === 'relay.test') return { via: 'outbox' }
-      if (name === 'relay.requestWebhook') return { sent: true }
       throw new Error(`unexpected ${name}`)
     },
     copy: async (text) => {
@@ -159,9 +158,13 @@ test('delivery: a test message, asking the bot for its webhook, and a signing se
   })
   await s.refresh()
   assert.ok(await s.sendTest())
-  assert.equal(s.state.toast?.text, 'Test sent to Nova as agent mail.')
-  assert.ok(await s.requestWebhook())
+  assert.equal(s.state.toast?.text, 'Test kept for Nova: it arrives once the webhook is set.')
+  await s.copyPrompt()
   assert.ok(s.state.asked)
+  assert.match(copied[0], /^Nova, this is me, your owner\./)
+  assert.match(copied[0], /orca automations create --bot "Nova" --name "Messenger inbox"/)
+  assert.match(copied[0], /do not make a second one/)
+  copied.length = 0
   assert.ok(await s.makeSecret())
   const secret = s.state.secret ?? ''
   assert.match(secret, /^whsec_[A-Za-z0-9+/]{43}=$/)

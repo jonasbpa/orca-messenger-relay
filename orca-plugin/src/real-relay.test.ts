@@ -72,6 +72,11 @@ test('sets up, edits and stops a real relay inside Orca', async () => {
     assert.deepEqual(added?.allowed, ['+15550100'])
     const removed = await worker.request('relay.removeConnector', { botId: 'e2e-bot', id: 'signal' })
     assert.ok(removed.focus === 'bot' && 'relay' in removed && !removed.relay?.connectors.some((c) => c.id === 'signal'))
+    // Removing the relay from the bot: it stops, its folders go, the bot is back to no relay.
+    const gone = await worker.request('relay.removeRelay', { botId: 'e2e-bot' }, { timeoutMs: 60000 } as never)
+    assert.ok(gone.focus === 'bot' && gone.link === null, JSON.stringify(gone))
+    const instance = join(relayPaths(sys).configDir, 'bots')
+    assert.deepEqual(await readdir(instance), [])
   } finally {
     await worker.deactivate()
   }

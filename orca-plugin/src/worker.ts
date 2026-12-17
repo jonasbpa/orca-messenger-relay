@@ -37,10 +37,8 @@ import {
   sendTest,
   waitForRestart
 } from './relay'
-import { pathsOf, realSys, type Sys } from './system'
-import { Mailer } from './mailer'
-import { webhookRequestMail } from './mailtext'
-import { statusItem, type BotRelay } from './status'
+import { pathsOf, realSys, relayPaths, type Sys } from './system'
+import { relayHealth, statusItem, type BotRelay } from './status'
 import { listWebhooks } from './webhooks'
 
 /** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
@@ -59,9 +57,9 @@ export const deps: {
   version: string | null
   restartWait?: Parameters<typeof waitForRestart>[3]
   localWaitMs: number
-  /** How often the mailer looks at the relays' outboxes; 0: only when told. */
-  mailEveryMs: number
-} = { sys: realSys(), version: null, localWaitMs: 20000, mailEveryMs: 5000 }
+  /** How often the status bar is refreshed; 0: only after events (tests). */
+  statusEveryMs: number
+} = { sys: realSys(), version: null, localWaitMs: 20000, statusEveryMs: 15000 }
 
 async function record<T>(orca: OrcaWorkerApi, key: string): Promise<Record<string, T>> {
   const value = await orca.storage.get(key)
@@ -137,11 +135,8 @@ class Relays {
   private following = new Map<string, AbortController>()
   private changed: ReturnType<typeof setTimeout> | null = null
 
-  readonly mailer: Mailer
-
   constructor(private orca: OrcaWorkerApi) {
     this.supervisor = new Supervisor(deps.sys, () => this.notify(), (l) => orca.log(l))
-    this.mailer = new Mailer(orca, deps.sys, deps.sys.fetch)
   }
 
   /** Tells open panels (and the status bar) that something changed, a few times a second at most. */
@@ -151,8 +146,6 @@ class Relays {
       this.changed = null
       this.orca.panels.post('relay.changed', {})
       void this.refreshStatus()
-      // A batch may be waiting in an outbox.
-      void this.mailer.drain()
     }, 300)
   }
 
@@ -286,8 +279,35 @@ class Relays {
     await this.refreshStatus()
   }
 
+  /**
+   * Removes a relay the panel set up for a bot: stops it, removes its logon service, and deletes
+   * its own config and data folders (WhatsApp session, tokens, buffered messages). Only those two
+   * folders, and only when they are where the panel puts a bot's relay.
+   */
+  async remove(botId: string, m: Managed): Promise<void> {
+    const { join, dirname } = pathsOf(deps.sys)
+    const paths = relayPaths(deps.sys)
+    const configDir = join(paths.configDir, 'bots', m.instance)
+    const dataDir = join(paths.dataDir, 'bots', m.instance)
+    if (!/^[a-z0-9-]+$/.test(m.instance) || !samePath(dirname(m.configFile), configDir)) {
+      throw new RelayError('This relay is not in the folder the panel made for it: remove it by hand.', 'conflict')
+    }
+    const bin = await findBinary(deps.sys)
+    const live = (await instances(deps.sys)).find((i) => samePath(i.configFile, m.configFile))
+    if (m.mode === 'service' && bin) {
+      await stopService(deps.sys, bin, m).catch(() => undefined)
+      await uninstallService(deps.sys, bin, m)
+    } else {
+      await this.supervisor.stop(botId)
+    }
+    if (live && !(await stopRunning(deps.sys, live, m.port))) {
+      throw new RelayError('The relay did not stop: nothing was deleted. Try again in a moment.', 'conflict')
+    }
+    await deps.sys.remove(configDir)
+    await deps.sys.remove(dataDir)
+  }
+
   async stopAll(): Promise<void> {
-    this.mailer.stop()
     for (const stop of this.following.values()) stop.abort()
     await this.supervisor.stopAll()
   }
@@ -299,8 +319,7 @@ class Relays {
     for (const inst of live) {
       try {
         const info = await connectors(deps.sys.fetch, inst.url, inst.token)
-        const bad = info.connectors.filter((c) => c.enabled && c.state && !['connected', 'starting'].includes(c.state)).map((c) => c.id)
-        relays.push(bad.length ? { bot: info.botName, state: 'issues', connectors: bad } : { bot: info.botName, state: 'healthy' })
+        relays.push(relayHealth(info))
       } catch {
         relays.push({ bot: inst.botName, state: 'not answering' })
       }
@@ -515,12 +534,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return info
   })
 
-  orca.panels.handle('relay.requestWebhook', async ({ botId }) => {
+  orca.panels.handle('relay.removeRelay', async ({ botId }) => {
     const bot = await relays.selected(botId)
-    const { subject, body } = webhookRequestMail(bot.name)
-    await relays.mailer.send(bot.id, subject, body)
-    orca.log(`asked bot ${bot.id} to set its webhook up`)
-    return { sent: true as const }
+    const m = await managedOf(bot.id, 'removed')
+    await relays.remove(bot.id, m)
+    await setRecord(orca, MANAGED, bot.id, null)
+    orca.log(`removed the relay of bot ${bot.id} (${m.instance})`)
+    relays.notify()
+    return relays.viewFor(bot)
   })
 
   orca.panels.handle('relay.test', async ({ botId }) => {
@@ -528,26 +549,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const reach = await relays.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
     const { via } = await sendTest(deps.sys.fetch, reach.url, reach.token)
-    if (via === 'outbox') await relays.mailer.drain()
     return { via }
   })
 
   orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
 
   void relays.startAll()
-  if (deps.mailEveryMs > 0) {
-    relays.mailer.start(deps.mailEveryMs)
+  if (deps.statusEveryMs > 0) {
     // A relay that stops or fails without an event still shows in the status bar.
-    statusTimer = setInterval(() => void relays.refreshStatus(), 15000)
+    statusTimer = setInterval(() => void relays.refreshStatus(), deps.statusEveryMs)
   }
 }
 
 let statusTimer: ReturnType<typeof setInterval> | null = null
-
-/** Test seam: the running worker's mailer. */
-export function mailerOf(): Mailer | null {
-  return active?.mailer ?? null
-}
 
 /** Orca gives a stopping worker 2 s: relays run inside Orca stop with it. */
 export async function deactivate(): Promise<void> {
