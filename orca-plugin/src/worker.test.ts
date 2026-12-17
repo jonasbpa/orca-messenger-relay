@@ -352,6 +352,7 @@ test("the webhook button makes the bot's automation with Orca's CLI, once", asyn
   let made = false
   // Orca names its CLI; the worker's own runtime variables must not reach it.
   sys.env.ORCA_CLI_COMMAND = '/opt/orca/bin/orca'
+  sys.files.set('/opt/orca/bin/orca', '')
   sys.env.ELECTRON_RUN_AS_NODE = '1'
   sys.env.BUN_BE_BUN = '1'
   const worker = await mount(host('bot'))
@@ -387,7 +388,23 @@ test("the webhook button makes the bot's automation with Orca's CLI, once", asyn
   assert.equal(sys.runs.filter((r) => r.args[0] === 'automations').length, 1)
 
   // Orca's CLI missing: the panel is told, nothing breaks.
-  sys.answers.set('webhooks', { code: null, stdout: '', stderr: 'ENOENT' })
+  sys.files.delete('/opt/orca/bin/orca')
   const none = await worker.request('relay.webhooks', { botId: BOT.id })
   assert.equal(none.available, false)
+})
+
+test("Orca's CLI is found by absolute path, never as a bare name next to Orca.exe", async () => {
+  const { sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  sys.platform = 'win32'
+  sys.execPath = 'C:\\Orca\\Orca.exe'
+  sys.env.PATH = 'C:\\Orca;C:\\Tools'
+  sys.files.set('C:/Orca/orca.exe', '')
+  sys.files.set('C:/Orca/resources/bin/orca.exe', '')
+  sys.files.set('C:/Tools/orca.exe', '')
+  sys.answers.set('webhooks', { code: 0, stdout: JSON.stringify({ ok: true, result: { hooks: [] } }), stderr: '' })
+  const worker = await mount(host('bot'))
+  await worker.request('relay.webhooks', { botId: BOT.id })
+  const run = sys.runs.find((r) => r.args[0] === 'webhooks')
+  assert.equal(run?.program, 'C:\\Orca\\resources\\bin\\orca.exe')
 })

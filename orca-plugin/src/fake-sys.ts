@@ -26,6 +26,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     arch: 'x64',
     env: { ORCA_RELAY_DISCOVERY_DIR: '/disc' },
     home: '/home/u',
+    execPath: '/opt/Orca/orca',
     files: new Map(),
     runs: [],
     children: [],

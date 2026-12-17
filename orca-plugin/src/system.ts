@@ -24,6 +24,8 @@ export type Sys = {
   arch: string
   env: Record<string, string | undefined>
   home: string
+  /** The program running the worker (Orca's own executable inside Orca). */
+  execPath: string
   fetch: Fetch
   readText(path: string): Promise<string>
   writeText(path: string, text: string): Promise<void>
@@ -50,6 +52,7 @@ export function realSys(): Sys {
     arch: process.arch,
     env: process.env,
     home: homedir(),
+    execPath: process.execPath,
     fetch: (url, init) => fetch(url, init),
     readText: (p) => readFile(p, 'utf8'),
     writeText: async (p, text) => {

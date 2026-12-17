@@ -503,7 +503,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.webhooks', async ({ botId }) => {
     const info = await listWebhooks(deps.sys, (await relays.selected(botId)).name)
-    if (info.error) orca.log(`orca webhooks list failed: ${info.error} [diag env keys: ${Object.keys(process.env).sort().join(',')}; execPath ${process.execPath}; cwd ${process.cwd()}]`)
+    if (info.error) orca.log(`orca webhooks list failed: ${info.error}`)
     return info
   })
 

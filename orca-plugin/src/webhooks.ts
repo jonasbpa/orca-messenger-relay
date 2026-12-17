@@ -3,7 +3,7 @@
 // Only run when the owner presses the panel's button, and only for the selected bot.
 import type { WebhookHook, WebhookInfo } from './protocol'
 import { RelayError } from './relay'
-import type { Sys } from './system'
+import { pathsOf, type Sys } from './system'
 
 /** The prompt of the automation the panel makes (docs/orca-setup.md shows the CLI way, with the same idea). */
 export const INBOX_PROMPT =
@@ -23,11 +23,29 @@ function cliEnv(sys: Sys): Record<string, string | undefined> {
   return Object.fromEntries(Object.entries(sys.env).filter(([k]) => !RUNTIME_ENV.test(k)))
 }
 
-/** Orca's CLI: the one Orca names (ORCA_CLI_COMMAND), else `orca`, or `orca-ide` from the Linux package. */
-function cliPrograms(sys: Sys): string[] {
-  const named = sys.env.ORCA_CLI_COMMAND?.trim()
-  const usual = sys.platform === 'linux' ? ['orca', 'orca-ide'] : ['orca']
-  return named ? [named, ...usual.filter((p) => p !== named)] : usual
+/**
+ * Orca's CLI as absolute paths, most likely first: the one Orca names (ORCA_CLI_COMMAND), the
+ * one next to the Orca running this worker, then `orca` (or `orca-ide`) on the PATH. Never a bare
+ * name on Windows: the worker runs in Orca's install folder, where `orca` finds Orca.exe, the app.
+ */
+async function cliPrograms(sys: Sys): Promise<string[]> {
+  const { join, dirname, delimiter } = pathsOf(sys)
+  const win = sys.platform === 'win32'
+  const names = win ? ['orca.exe'] : sys.platform === 'linux' ? ['orca', 'orca-ide'] : ['orca']
+  const found: string[] = []
+  const add = async (p: string | undefined) => {
+    if (p && !found.includes(p) && (await sys.exists(p))) found.push(p)
+  }
+  await add(sys.env.ORCA_CLI_COMMAND?.trim())
+  const here = dirname(sys.execPath)
+  await add(join(here, 'resources', 'bin', names[0]))
+  // macOS: Orca.app/Contents/MacOS/Orca with the CLI in Contents/Resources/bin.
+  await add(join(here, '..', 'Resources', 'bin', names[0]))
+  for (const dir of (sys.env.PATH ?? sys.env.Path ?? '').split(delimiter).filter(Boolean)) {
+    if (win && dir.toLowerCase() === here.toLowerCase()) continue
+    for (const name of names) await add(join(dir, name))
+  }
+  return found
 }
 
 /** What a failed run said: the last lines of its output, without the crash reporter's noise. */
@@ -42,7 +60,7 @@ function failure(r: { code: number | null; stdout: string; stderr: string }): st
 async function orcaCli(sys: Sys, args: string[], timeoutMs: number): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
   const env = cliEnv(sys)
   let last: string | null = null
-  for (const program of cliPrograms(sys)) {
+  for (const program of await cliPrograms(sys)) {
     const r = await sys.run(program, [...args, '--json'], timeoutMs, env)
     if (r.code === null) continue
     try {
