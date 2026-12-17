@@ -47,8 +47,14 @@ pub async fn run(
     std::fs::create_dir_all(&config.inbox_dir)
         .with_context(|| format!("cannot create {}", config.inbox_dir.display()))?;
     let store = Store::open(&config.database)?;
-    if config.webhook.url.is_none() {
-        warn!("RELAY_WEBHOOK_URL is not set: inbound messages will be dropped.");
+    match (&config.webhook.url, &config.orca_bot_id) {
+        (Some(_), _) => {}
+        (None, Some(_)) => {
+            warn!(
+                "RELAY_WEBHOOK_URL is not set: messages wait in the outbox for the Orca plugin to hand them over."
+            )
+        }
+        (None, None) => warn!("RELAY_WEBHOOK_URL is not set: inbound messages will be dropped."),
     }
     if config.api.token.is_none() {
         warn!("RELAY_API_TOKEN is not set: the API refuses every call.");
