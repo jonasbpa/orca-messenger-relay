@@ -54,6 +54,9 @@
     },
     {
       "kind": "secrets:own"
+    },
+    {
+      "kind": "terminal:send"
     }
   ]
 }

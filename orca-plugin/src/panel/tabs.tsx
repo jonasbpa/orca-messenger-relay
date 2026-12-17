@@ -1039,6 +1039,7 @@ function Settings({ v }: { v: Linked }) {
   if (!relay) return <RelayDown v={v} />
   return (
     <div class="stack-lg">
+      <Delivery v={v} relay={relay} />
       <Webhook v={v} relay={relay} />
       <Behavior relay={relay} />
     </div>
@@ -1059,42 +1060,71 @@ function StatusRow({ label, tone, text }: { label: string; tone: Tone; text: str
 
 const SETUP_GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca'
 
+/** How messages reach the bot now, with a test. */
+function Delivery({ v, relay }: { v: Linked; relay: RelayInfo }) {
+  const s = useStore()
+  const mode = relay.delivery?.mode ?? (relay.webhook.configured ? 'webhook' : 'none')
+  const waiting = relay.delivery?.outbox ?? 0
+  return (
+    <Card
+      title="Delivery"
+      icon="send"
+      extra={<Pill tone={mode === 'webhook' ? 'ok' : mode === 'outbox' ? 'warn' : 'bad'}>{mode === 'webhook' ? 'Webhook' : mode === 'outbox' ? 'Agent mail' : 'Not delivered'}</Pill>}
+    >
+      <div class="stack">
+        {mode === 'webhook' ? (
+          <p class="muted small">Each message starts a run of {v.bot.name}'s webhook automation in its Chat.</p>
+        ) : mode === 'outbox' ? (
+          <Note tone="warn">
+            Until the webhook is set up, messages reach {v.bot.name} as agent mail, sent from this plugin's "Messenger Relay mail" terminal, and only while
+            Orca is open (they wait in the relay meanwhile). Set up the webhook below: it is the recommended way.
+            {waiting > 0 ? ` ${waiting} waiting now.` : ''}
+          </Note>
+        ) : (
+          <Note tone="danger">This relay has no webhook and serves no Orca bot: messages are dropped. Set up the webhook below.</Note>
+        )}
+        <div class="row">
+          <Button icon="send" busy="test" disabled={mode === 'none'} onClick={() => s.sendTest()}>
+            Send test message
+          </Button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
 function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
   const s = useStore()
   const fromEnv = relay.settings.envManaged.some((k) => k.startsWith('RELAY_WEBHOOK'))
   const urlSet = relay.webhook.configured
-  const signed = relay.settings.webhookSigned
   const failed = relay.webhook.lastDelivered === false
   const n = s.state.pasteNote
+  const hookName = s.state.hooks.info?.hooks[0]?.automation ?? 'Messenger inbox'
   return (
-    <Card title="Webhook" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Not set'}</Pill>}>
+    <Card title="Webhook" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Recommended'}</Pill>}>
       <div class="stack">
-        <p class="muted small">Where the relay delivers messages: {v.bot.name}'s webhook automation in Orca.</p>
-        <div class="status-rows">
-          <StatusRow label="URL" tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'} text={urlSet ? (failed ? 'Saved, last call failed' : 'Saved') : 'Not set yet'} />
-          <StatusRow label="Signing secret" tone={signed ? 'ok' : 'off'} text={signed ? 'Saved: calls are signed' : 'Not set (recommended)'} />
-        </div>
+        <p class="muted small">
+          The recommended way: each message becomes a run of {v.bot.name}'s own automation, from this computer or another one, signed so nobody else can
+          start it.
+        </p>
         {fromEnv ? (
           <Note tone="info">Set by RELAY_WEBHOOK_* variables on the relay's machine: change it there.</Note>
         ) : (
           <div class="stack">
             <WebhookAutomation v={v} />
-            <div class="field-label">
-              <span class="step-num">2</span>
-              Paste the URL, then the signing secret
-            </div>
+            <Secret v={v} relay={relay} hookName={hookName} />
+            <Step n={3} done={urlSet} title="Paste the webhook URL" />
             <p class="muted small">
-              On the webhook in <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>: <strong>Copy URL</strong>, paste it here. Then
-              (recommended) <strong>Add signing secret… › Standard Webhooks</strong>, copy the secret Orca makes and paste it here too.
+              In Orca: <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, on "{hookName}" press <strong>Copy URL</strong>, then paste it here.
             </p>
             <div class={`paste${s.state.busy === 'webhook' ? ' is-busy' : ''}${n?.tone === 'danger' ? ' has-error' : ''}`}>
               <Icon name="paste" size={18} />
               <TextInput
                 value={s.state.paste}
                 onInput={(x) => s.set({ paste: x, pasteNote: null })}
-                label="Webhook URL or signing secret"
+                label="Webhook URL"
                 type="password"
-                placeholder="Paste the URL or the whsec_ secret"
+                placeholder={urlSet ? 'Saved. Paste again to replace it' : 'Paste the URL'}
                 onPaste={(t) => void s.pasteWebhook(t)}
                 onEnter={() => void s.pasteWebhook(s.state.paste)}
                 disabled={!relay.editable || !!s.state.busy}
@@ -1108,7 +1138,7 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
                 {n.text}
               </div>
             ) : (
-              <div class="field-hint">{n?.text ?? 'Recognised and saved as soon as you paste. Hidden once saved.'}</div>
+              <div class="field-hint">{n?.text ?? 'Checked and saved as soon as you paste; the relay then switches to the webhook.'}</div>
             )}
           </div>
         )}
@@ -1117,17 +1147,23 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
   )
 }
 
-/** Step 1: the bot's webhook automation in Orca, made with one press when it has none. */
+function Step({ n, done, title }: { n: number; done: boolean; title: string }) {
+  return (
+    <div class="field-label">
+      <span class={`step-num${done ? ' is-done' : ''}`}>{done ? <Icon name="check" size={12} /> : String(n)}</span>
+      {title}
+    </div>
+  )
+}
+
+/** Step 1: the bot's webhook automation in Orca. The bot makes it, once its owner agrees. */
 function WebhookAutomation({ v }: { v: Linked }) {
   const s = useStore()
   const { status, info } = s.state.hooks
   const hook = info?.hooks[0]
   return (
     <div class="stack">
-      <div class="field-label">
-        <span class={`step-num${hook ? ' is-done' : ''}`}>{hook ? <Icon name="check" size={12} /> : '1'}</span>
-        Webhook automation in Orca
-      </div>
+      <Step n={1} done={!!hook} title="Webhook automation in Orca" />
       {status !== 'ready' ? (
         <div class="field-hint">
           <Spinner small />
@@ -1142,22 +1178,64 @@ function WebhookAutomation({ v }: { v: Linked }) {
           </span>
           <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} />
         </div>
-      ) : info?.available ? (
+      ) : (
         <div class="stack">
           <p class="muted small">
-            {v.bot.name} has no webhook yet. One press makes the automation "Messenger inbox": each message starts a run in {v.bot.name}'s Chat.
+            {v.bot.name} has no webhook yet. The button mails {v.bot.name} what the relay needs; it asks you in its chat, and makes the webhook "Messenger
+            inbox" when you say yes.
           </p>
           <div class="row">
-            <Button icon="sparkle" variant="primary" busy="mkhook" onClick={() => s.createWebhook()}>
-              Create webhook in Orca
+            <Button icon="sparkle" variant="primary" busy="askhook" onClick={() => s.requestWebhook()}>
+              Set up webhook
+            </Button>
+            {s.state.asked || info?.available === false ? <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} /> : null}
+          </div>
+          {s.state.asked ? <Note tone="info">Asked {v.bot.name}: answer it in its chat, then press Check again.</Note> : null}
+          {info?.available === false ? (
+            <p class="muted small">
+              Orca's command line did not answer{info.error ? ` (${info.error})` : ''}, so the panel cannot see the webhook; see{' '}
+              <ExternalLink href={SETUP_GUIDE}>the setup guide</ExternalLink>.
+            </p>
+          ) : null}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Step 2: a signing secret made here, saved in the relay and copied into Orca. */
+function Secret({ v, relay, hookName }: { v: Linked; relay: RelayInfo; hookName: string }) {
+  const s = useStore()
+  const signed = relay.settings.webhookSigned
+  const secret = s.state.secret
+  return (
+    <div class="stack">
+      <Step n={2} done={signed && !secret} title="Signing secret (recommended)" />
+      {secret ? (
+        <div class="stack">
+          <div class="secret-out">
+            <code class="mono">{secret}</code>
+            <Button icon="copy" small onClick={() => s.copy(secret, 'Signing secret')}>
+              Copy
             </Button>
           </div>
+          <p class="muted small">
+            In Orca: <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, on "{hookName}" open <strong>Signing secret › Change… › Standard
+            Webhooks</strong> and paste it. The relay already signs with it.
+          </p>
         </div>
       ) : (
-        <Note tone="info">
-          Orca's command line did not answer{info?.error ? ` (${info.error})` : ''}. Ask {v.bot.name} to make an automation that starts on{' '}
-          <code>webhook.call</code>, or see <ExternalLink href={SETUP_GUIDE}>the setup guide</ExternalLink>.
-        </Note>
+        <div class="row">
+          {signed ? (
+            <span class="ok-text">
+              <Icon name="check" size={14} />
+              Saved, hidden
+            </span>
+          ) : null}
+          <Button icon="key" small busy="secret" disabled={!relay.editable} onClick={() => s.makeSecret()}>
+            {signed ? 'Make a new one' : 'Make a signing secret'}
+          </Button>
+        </div>
       )}
     </div>
   )

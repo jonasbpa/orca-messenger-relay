@@ -46,6 +46,8 @@ export type FakeRelay = {
   /** Every request: method, path, authorization header and JSON body. */
   calls: { method: string; path: string; auth: string | null; body: unknown }[]
   down: boolean
+  /** Batches waiting for the plugin (`GET /v1/outbox`). */
+  outbox: { id: string; channel: string; chatId: string; payload: unknown }[]
   /** Called with each `PUT /v1/settings` body (the fake system rewrites the discovery file). */
   onSettings?: (edit: Record<string, unknown>) => void
 }
@@ -54,6 +56,7 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
   const relay: FakeRelay = {
     info,
     calls: [],
+    outbox: [],
     down: false,
     fetch: async (url, init = {}) => {
       if (relay.down) throw new TypeError('fetch failed')
@@ -68,6 +71,19 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
       if (u.pathname === '/healthz') return json(200, { ok: true })
       if (auth !== `Bearer ${ADMIN}`) return json(403, { ok: false, error: 'Forbidden resource' })
       if (method === 'GET' && u.pathname === '/v1/connectors') return json(200, { ok: true, ...relay.info })
+      if (method === 'GET' && u.pathname === '/v1/outbox') return json(200, { ok: true, items: relay.outbox })
+      const done = /^\/v1\/outbox\/([^/]+)\/done$/.exec(u.pathname)
+      if (method === 'POST' && done) {
+        const id = decodeURIComponent(done[1])
+        if (!relay.outbox.some((b) => b.id === id)) return json(404, { ok: false, error: `no batch ${id}` })
+        relay.outbox = relay.outbox.filter((b) => b.id !== id)
+        return json(200, { ok: true })
+      }
+      if (method === 'POST' && u.pathname === '/v1/test') {
+        if (relay.info.webhook.configured) return json(200, { ok: true, via: 'webhook' })
+        relay.outbox.push({ id: `test-${relay.outbox.length}`, channel: 'relay-test', chatId: 'relay-test', payload: { channel: 'relay-test' } })
+        return json(200, { ok: true, via: 'outbox' })
+      }
       const m = /^\/v1\/connectors\/([^/]+)$/.exec(u.pathname)
       if (method === 'PUT' && m) {
         const id = decodeURIComponent(m[1])

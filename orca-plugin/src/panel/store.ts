@@ -18,6 +18,15 @@ import {
 export type Bridge = {
   request(name: string, input?: unknown, options?: { timeoutMs?: number }): Promise<unknown>
   openExternal?(url: string): Promise<unknown>
+  /** Puts text on the clipboard; false when the frame may not. */
+  copy?(text: string): Promise<boolean>
+}
+
+/** A Standard Webhooks secret: `whsec_` and 32 random bytes in base64. */
+export function newSecret(): string {
+  const bytes = new Uint8Array(32)
+  globalThis.crypto.getRandomValues(bytes)
+  return `whsec_${btoa(String.fromCharCode(...bytes))}`
 }
 
 export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
@@ -44,6 +53,10 @@ export type State = {
   /** The webhook paste box. */
   paste: string
   pasteNote: { tone: 'danger' | 'info'; text: string } | null
+  /** The bot was asked to set its webhook up (this panel run). */
+  asked: boolean
+  /** A signing secret made here, shown until the panel closes so it can be copied into Orca. */
+  secret: string | null
   /** The bot's webhooks in Orca, asked when the Settings tab opens. */
   hooks: { status: 'idle' | 'loading' | 'ready'; info: WebhookInfo | null }
   /** Adding a connector of your own. */
@@ -72,6 +85,8 @@ export function initial(): State {
     paste: '',
     pasteNote: null,
     custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
+    asked: false,
+    secret: null,
     hooks: { status: 'idle', info: null },
     now: Date.now()
   }
@@ -448,22 +463,53 @@ export class Store {
     }
   }
 
-  /** Makes the bot's webhook automation in Orca (Orca's CLI, on this press only). */
-  async createWebhook(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot || this.state.busy) return false
-    this.set({ busy: 'mkhook', toast: null })
+  /** Runs a worker request that answers with no view, with its button busy meanwhile. */
+  private async run<T>(key: string, work: () => Promise<T>): Promise<T | null> {
+    if (this.state.busy) return null
+    this.set({ busy: key, toast: null })
     try {
-      const info = (await this.bridge.request('relay.createWebhook', { botId: bot.id }, SLOW)) as WebhookInfo
-      this.set({ hooks: { status: 'ready', info } })
-      this.toast('success', `Webhook made in Orca. Now copy its URL from ${bot.name}'s Webhooks.`)
-      return true
+      return await work()
     } catch (err) {
       this.toast('danger', message(err))
-      return false
+      return null
     } finally {
       this.set({ busy: null })
     }
+  }
+
+  /** Mails the bot a request to set its webhook up; it asks its owner in its chat. */
+  async requestWebhook(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return false
+    const ok = await this.run('askhook', () => this.bridge.request('relay.requestWebhook', { botId: bot.id }, SLOW))
+    if (!ok) return false
+    this.set({ asked: true })
+    this.toast('success', `Asked ${bot.name}: answer it in its chat.`)
+    return true
+  }
+
+  /** Sends a test message through the path messages take now. */
+  async sendTest(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return false
+    const r = (await this.run('test', () => this.bridge.request('relay.test', { botId: bot.id }, SLOW))) as { via?: string } | null
+    if (!r) return false
+    this.toast('success', r.via === 'webhook' ? `Test sent to ${bot.name}'s webhook.` : `Test sent to ${bot.name} as agent mail.`)
+    return true
+  }
+
+  /** Makes a Standard Webhooks signing secret here, saves it in the relay, and keeps it on
+   *  screen to copy into Orca. */
+  async makeSecret(): Promise<boolean> {
+    const secret = newSecret()
+    const ok = await this.saveSettings('secret', { webhookSigningKey: secret }, 'Signing secret saved in the relay. Now paste it into Orca.')
+    if (ok) this.set({ secret })
+    return ok
+  }
+
+  async copy(text: string, what: string): Promise<void> {
+    const ok = (await this.bridge.copy?.(text)) ?? false
+    this.toast(ok ? 'success' : 'danger', ok ? `${what} copied.` : `Could not copy: select it and press Ctrl+C.`)
   }
 
   open(url: string): void {

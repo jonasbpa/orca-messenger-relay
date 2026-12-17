@@ -1,7 +1,7 @@
 // The panel's actions against a stand-in worker: what each asks and what the panel then shows.
 import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
-import { Store } from './panel/store'
+import { newSecret, Store } from './panel/store'
 import type { Connector, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
@@ -139,4 +139,35 @@ test('a Telegram token is checked before it can be saved', async () => {
   assert.ok(await s.addTelegram())
   assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', preset: 'telegram', token: '123456:abc', allowed: [], enabled: true }])
   assert.equal(s.state.tgToken, '')
+})
+
+test('delivery: a test message, asking the bot for its webhook, and a signing secret made here', async () => {
+  const copied: string[] = []
+  const asked: [string, unknown][] = []
+  const s = new Store({
+    request: async (name, input) => {
+      asked.push([name, input])
+      if (name === 'relay.view' || name === 'relay.saveSettings') return linked([])
+      if (name === 'relay.test') return { via: 'outbox' }
+      if (name === 'relay.requestWebhook') return { sent: true }
+      throw new Error(`unexpected ${name}`)
+    },
+    copy: async (text) => {
+      copied.push(text)
+      return true
+    }
+  })
+  await s.refresh()
+  assert.ok(await s.sendTest())
+  assert.equal(s.state.toast?.text, 'Test sent to Nova as agent mail.')
+  assert.ok(await s.requestWebhook())
+  assert.ok(s.state.asked)
+  assert.ok(await s.makeSecret())
+  const secret = s.state.secret ?? ''
+  assert.match(secret, /^whsec_[A-Za-z0-9+/]{43}=$/)
+  assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-1', webhookSigningKey: secret }])
+  await s.copy(secret, 'Signing secret')
+  assert.deepEqual(copied, [secret])
+  assert.equal(s.state.toast?.text, 'Signing secret copied.')
+  assert.notEqual(newSecret(), newSecret())
 })

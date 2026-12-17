@@ -21,7 +21,9 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
 - **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user ids that may talk, and groups.
 - **Custom**: connectors of your own, any program that speaks the [connector protocol](../docs/connector-protocol.md): an id, a channel and the command line that runs it. Only a relay on this computer takes one; a relay on another machine never runs a program it is sent.
 - **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
-- **Settings**: the webhook and relay-wide behavior. **Create webhook in Orca** makes the bot's webhook automation ("Messenger inbox") with Orca's command line, on that press only. Orca never gives a webhook's URL or signing secret to a plugin, so copy them from the webhook in **Settings › Bots › <bot> › Webhooks** (**Copy URL**, then **Add signing secret… › Standard Webhooks**) and paste each into the one paste box: it recognises which is which and saves it at once.
+- **Settings**: how messages reach the bot, the webhook, and relay-wide behavior.
+  - **Delivery**: the webhook (recommended), or, until it is set up, agent mail: the relay keeps each batch in its outbox and the plugin mails it to the bot from a terminal of its own ("Messenger Relay mail", opened in the bot's folder in the background), only while Orca is open; what arrives meanwhile waits in the relay. **Send test message** goes the same way.
+  - **Webhook**: **Set up webhook** mails the bot what the relay needs; the bot asks you in its chat and, when you agree, makes the webhook "Messenger inbox". **Make a signing secret** makes one here, saves it in the relay and shows it with **Copy**: paste it on the webhook in Orca (**Settings › Bots › <bot> › Webhooks**, **Signing secret › Change… › Standard Webhooks**). Then press **Copy URL** there and paste it into the paste box; the relay switches to the webhook at once. Orca gives no plugin a webhook's URL, so that one copy stays manual.
 
 A dot on a tab says something there needs a look. The status bar shows how many relays run and turns red when a channel has a problem. Bots get the tools `relay_send`, `relay_react` and `relay_history` from the plugin's MCP server (`orca-relay mcp`); it needs `orca-relay` on the PATH of Orca's agents (Install adds it on Windows; restart Orca once afterwards). A relay on another machine is linked under **Relay on another machine** on Home, with its URL and admin token.
 
@@ -31,10 +33,11 @@ A running relay writes a private file in the user's data folder (`orca-relay pat
 
 ## What it may do
 
-- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file. When you press **Create webhook in Orca** it runs Orca's own command line (`orca automations create --bot <bot>`, then `orca webhooks list`) for the selected bot; it asks Telegram (`getMe`) whether a pasted bot token works.
+- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file. It reads the selected bot's webhooks with Orca's own command line (`orca webhooks list`), and asks Telegram (`getMe`) whether a pasted bot token works.
 - **`workspace:read`**: to know which bot is selected (a bot's home folder holds its `bot.json`).
 - **`storage:own`**: which relays it set up, and links to relays on other machines.
 - **`secrets:own`**: the admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back.
+- **`terminal:send`**: opens one terminal of its own per bot ("Messenger Relay mail", in the bot's folder, never focused) and types `orca orchestration send` into it, since Orca sends agent mail only from its own terminals. It types into no other terminal.
 
 The worker sends a token only to the relay it belongs to, refuses plain `http` to another machine, and acts only on the bot selected at that moment.
 

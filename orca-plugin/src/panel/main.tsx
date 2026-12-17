@@ -14,7 +14,24 @@ import { StoreContext } from './ui'
 
 const bridge: Bridge = {
   request: (name, input, options) => orca.plugin.request(name as never, input as never, options as never) as Promise<unknown>,
-  openExternal: (url) => orca.shell?.openExternal(url) ?? Promise.resolve(null)
+  openExternal: (url) => orca.shell?.openExternal(url) ?? Promise.resolve(null),
+  copy: async (text) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // The frame may not have clipboard access: copy through a selected, hidden field.
+      const field = document.createElement('textarea')
+      field.value = text
+      field.style.position = 'fixed'
+      field.style.opacity = '0'
+      document.body.appendChild(field)
+      field.select()
+      const ok = document.execCommand('copy')
+      field.remove()
+      return ok
+    }
+  }
 }
 
 const store = new Store(bridge)

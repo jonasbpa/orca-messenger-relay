@@ -242,6 +242,10 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .hook .grow { display: flex; flex-direction: column; }
 .spinner-sm { width: 11px; height: 11px; }
 
+/* Secret made here */
+.secret-out { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
+.secret-out code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: none; padding: 0; font-size: 11.5px; }
+
 /* Secret field */
 .secret { display: flex; align-items: center; gap: 4px; padding: 0 4px 0 10px; border: 1px solid var(--input); border-radius: var(--radius); color: var(--muted-fg); }
 .secret:focus-within { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 25%, transparent); }

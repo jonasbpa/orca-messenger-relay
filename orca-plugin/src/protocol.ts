@@ -42,6 +42,9 @@ export type RelayInfo = {
   /** Relay-wide behavior; `envManaged` names the RELAY_* variables that decide instead. */
   settings: RelaySettings
   webhook: { configured: boolean; lastAttempt: string | null; lastDelivered: boolean | null }
+  /** How messages reach the bot: its webhook, or (no webhook yet) the outbox the plugin hands
+   *  over as agent mail; older relays leave it out. */
+  delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }
   pending: { buffered: number }
 }
 
@@ -164,8 +167,10 @@ declare module 'orca' {
     'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
     /** The selected bot's webhooks in Orca (`orca webhooks list`). */
     'relay.webhooks': { input: BotInput; output: WebhookInfo }
-    /** Makes the selected bot's webhook automation in Orca (`orca automations create`). */
-    'relay.createWebhook': { input: BotInput; output: WebhookInfo }
+    /** Mails the selected bot a request to set its webhook up (it asks its owner first). */
+    'relay.requestWebhook': { input: BotInput; output: { sent: true } }
+    /** Sends a test message through the path messages take now. */
+    'relay.test': { input: BotInput; output: { via: string } }
     /** Asks Telegram whether a bot token is valid (nothing is saved). */
     'relay.checkTelegram': { input: { token: string }; output: TokenCheck }
   }

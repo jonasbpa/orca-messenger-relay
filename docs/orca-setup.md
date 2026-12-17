@@ -105,7 +105,7 @@ Start the relay, then in another terminal run `orca-relay pair whatsapp`. It pri
 
 ## 3. Create the bot's webhook automation in Orca
 
-With the Orca plugin, the **Settings** tab of the Messenger Relay panel does this section: **Create webhook in Orca**, then paste the URL and the signing secret into its paste box. By hand:
+With the Orca plugin, the **Settings** tab of the Messenger Relay panel does this section: **Set up webhook** asks the bot to make it (it asks you first), **Make a signing secret** gives the secret to paste into Orca, and the paste box takes the URL. Until then the plugin hands messages to the bot as agent mail while Orca is open. By hand:
 
 1. Check the bot can start on webhooks:
 

@@ -121,6 +121,12 @@ export async function saveSettings(
   })
 }
 
+/** A test message through the path messages take now (`webhook` or `outbox`). */
+export async function sendTest(fetchImpl: Fetch, base: string, token: string): Promise<{ via: string }> {
+  const body = (await call(fetchImpl, base, token, '/v1/test', { method: 'POST' })) as { via?: unknown }
+  return { via: typeof body.via === 'string' ? body.via : 'unknown' }
+}
+
 export async function removeConnector(fetchImpl: Fetch, base: string, token: string, id: string): Promise<void> {
   await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }

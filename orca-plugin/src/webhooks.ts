@@ -1,8 +1,7 @@
-// The bot's webhook automation in Orca, through Orca's own CLI (the plugin API cannot make a
-// webhook automation, and nothing gives its URL or key: the owner copies those from the card).
-// Only run when the owner presses the panel's button, and only for the selected bot.
+// The bot's webhooks in Orca, read through Orca's own CLI (the plugin API has no webhooks, and
+// nothing gives a webhook's URL or key: the owner copies the URL from Orca). The bot makes its
+// webhook itself, when its owner agrees (see mailtext.ts).
 import type { WebhookHook, WebhookInfo } from './protocol'
-import { RelayError } from './relay'
 import { pathsOf, type Sys } from './system'
 
 /** The prompt of the automation the panel makes (docs/orca-setup.md shows the CLI way, with the same idea). */
@@ -95,27 +94,4 @@ export async function listWebhooks(sys: Sys, botName: string): Promise<WebhookIn
       })
     : []
   return { available: true, hooks, error: null }
-}
-
-/** Makes the bot's webhook automation: each call starts a run in the bot's Chat. */
-export async function createWebhook(sys: Sys, botName: string): Promise<void> {
-  const r = await orcaCli(
-    sys,
-    [
-      'automations',
-      'create',
-      '--bot',
-      botName,
-      '--name',
-      INBOX_NAME,
-      '--on',
-      'webhook.call subject-from=body.messageId',
-      '--runs-in',
-      'chat',
-      '--prompt',
-      INBOX_PROMPT
-    ],
-    60000
-  )
-  if (!r.ok) throw new RelayError(`Orca did not make the webhook: ${r.error}`)
 }

@@ -34,10 +34,13 @@ import {
   removeConnector,
   saveConnector,
   saveSettings,
+  sendTest,
   waitForRestart
 } from './relay'
 import { pathsOf, realSys, type Sys } from './system'
-import { createWebhook, listWebhooks } from './webhooks'
+import { Mailer } from './mailer'
+import { webhookRequestMail } from './mailtext'
+import { listWebhooks } from './webhooks'
 
 /** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
 const REMOTE = 'links'
@@ -55,7 +58,9 @@ export const deps: {
   version: string | null
   restartWait?: Parameters<typeof waitForRestart>[3]
   localWaitMs: number
-} = { sys: realSys(), version: null, localWaitMs: 20000 }
+  /** How often the mailer looks at the relays' outboxes; 0: only when told. */
+  mailEveryMs: number
+} = { sys: realSys(), version: null, localWaitMs: 20000, mailEveryMs: 5000 }
 
 async function record<T>(orca: OrcaWorkerApi, key: string): Promise<Record<string, T>> {
   const value = await orca.storage.get(key)
@@ -131,8 +136,11 @@ class Relays {
   private following = new Map<string, AbortController>()
   private changed: ReturnType<typeof setTimeout> | null = null
 
+  readonly mailer: Mailer
+
   constructor(private orca: OrcaWorkerApi) {
     this.supervisor = new Supervisor(deps.sys, () => this.notify(), (l) => orca.log(l))
+    this.mailer = new Mailer(orca, deps.sys, deps.sys.fetch)
   }
 
   /** Tells open panels (and the status bar) that something changed, a few times a second at most. */
@@ -142,6 +150,8 @@ class Relays {
       this.changed = null
       this.orca.panels.post('relay.changed', {})
       void this.refreshStatus()
+      // A batch may be waiting in an outbox.
+      void this.mailer.drain()
     }, 300)
   }
 
@@ -276,6 +286,7 @@ class Relays {
   }
 
   async stopAll(): Promise<void> {
+    this.mailer.stop()
     for (const stop of this.following.values()) stop.abort()
     await this.supervisor.stopAll()
   }
@@ -507,18 +518,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     return info
   })
 
-  orca.panels.handle('relay.createWebhook', async ({ botId }) => {
+  orca.panels.handle('relay.requestWebhook', async ({ botId }) => {
     const bot = await relays.selected(botId)
-    const before = await listWebhooks(deps.sys, bot.name)
-    if (before.hooks.length > 0) return before
-    await createWebhook(deps.sys, bot.name)
-    orca.log(`made the webhook automation of bot ${bot.id}`)
-    return listWebhooks(deps.sys, bot.name)
+    const { subject, body } = webhookRequestMail(bot.name)
+    await relays.mailer.send(bot.id, subject, body)
+    orca.log(`asked bot ${bot.id} to set its webhook up`)
+    return { sent: true as const }
+  })
+
+  orca.panels.handle('relay.test', async ({ botId }) => {
+    const bot = await relays.selected(botId)
+    const reach = await relays.reach(bot)
+    if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
+    const { via } = await sendTest(deps.sys.fetch, reach.url, reach.token)
+    if (via === 'outbox') await relays.mailer.drain()
+    return { via }
   })
 
   orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
 
   void relays.startAll()
+  if (deps.mailEveryMs > 0) relays.mailer.start(deps.mailEveryMs)
+}
+
+/** Test seam: the running worker's mailer. */
+export function mailerOf(): Mailer | null {
+  return active?.mailer ?? null
 }
 
 /** Orca gives a stopping worker 2 s: relays run inside Orca stop with it. */
