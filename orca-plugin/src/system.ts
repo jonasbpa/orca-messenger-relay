@@ -31,7 +31,7 @@ export type Sys = {
   list(dir: string): Promise<string[]>
   exists(path: string): Promise<boolean>
   /** Runs a program to its end (no shell), with a time limit. */
-  run(program: string, args: string[], timeoutMs?: number): Promise<RunResult>
+  run(program: string, args: string[], timeoutMs?: number, env?: Record<string, string | undefined>): Promise<RunResult>
   /** Starts a long-running program with a pipe on its standard input. */
   start(program: string, args: string[], logFile?: string): Child
   /** Whether a TCP port on 127.0.0.1 is free. */
@@ -73,9 +73,9 @@ export function realSys(): Sys {
         return (e as NodeJS.ErrnoException).code === 'EISDIR'
       }
     },
-    run: (program, args, timeoutMs = 60000) =>
+    run: (program, args, timeoutMs = 60000, env) =>
       new Promise((resolve) => {
-        const r = spawnSync(program, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true })
+        const r = spawnSync(program, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, ...(env ? { env } : {}) })
         resolve({ code: r.error ? null : r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? String(r.error ?? '') })
       }),
     start: (program, args) => {

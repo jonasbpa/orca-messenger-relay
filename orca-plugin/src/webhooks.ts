@@ -13,20 +13,48 @@ export const INBOX_PROMPT =
 
 export const INBOX_NAME = 'Messenger inbox'
 
-/** Orca's CLI: `orca`, or `orca-ide` from the Linux package. */
+/**
+ * The worker's own runtime variables: a CLI started with them runs as that runtime (Node or Bun)
+ * instead of as Orca's CLI, so they are left out.
+ */
+const RUNTIME_ENV = /^(ELECTRON_RUN_AS_NODE|BUN_BE_BUN|BUN_OPTIONS|NODE_OPTIONS|NODE_PATH|NODE_REPL_EXTERNAL_MODULE)$/i
+
+function cliEnv(sys: Sys): Record<string, string | undefined> {
+  return Object.fromEntries(Object.entries(sys.env).filter(([k]) => !RUNTIME_ENV.test(k)))
+}
+
+/** Orca's CLI: the one Orca names (ORCA_CLI_COMMAND), else `orca`, or `orca-ide` from the Linux package. */
+function cliPrograms(sys: Sys): string[] {
+  const named = sys.env.ORCA_CLI_COMMAND?.trim()
+  const usual = sys.platform === 'linux' ? ['orca', 'orca-ide'] : ['orca']
+  return named ? [named, ...usual.filter((p) => p !== named)] : usual
+}
+
+/** What a failed run said: the last lines of its output, without the crash reporter's noise. */
+function failure(r: { code: number | null; stdout: string; stderr: string }): string {
+  const lines = `${r.stderr}\n${r.stdout}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/crashpad/i.test(l))
+  return lines.slice(-2).join(' ').slice(0, 300) || `Orca's CLI ended with code ${r.code}.`
+}
+
 async function orcaCli(sys: Sys, args: string[], timeoutMs: number): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
-  for (const program of sys.platform === 'linux' ? ['orca', 'orca-ide'] : ['orca']) {
-    const r = await sys.run(program, [...args, '--json'], timeoutMs)
+  const env = cliEnv(sys)
+  let last: string | null = null
+  for (const program of cliPrograms(sys)) {
+    const r = await sys.run(program, [...args, '--json'], timeoutMs, env)
     if (r.code === null) continue
     try {
       const out = JSON.parse(r.stdout) as { ok?: boolean; result?: unknown; error?: { message?: string } }
       if (out.ok) return { ok: true, result: out.result }
       return { ok: false, error: out.error?.message ?? 'Orca refused.' }
     } catch {
-      return { ok: false, error: (r.stderr || r.stdout).trim().split('\n')[0] || `Orca's CLI ended with code ${r.code}.` }
+      // Not Orca's answer: try the next program, and say what this one printed if none works.
+      last = failure(r)
     }
   }
-  return { ok: false, error: "Orca's command line (orca) was not found." }
+  return { ok: false, error: last ?? "Orca's command line (orca) was not found." }
 }
 
 function str(v: unknown): string | undefined {

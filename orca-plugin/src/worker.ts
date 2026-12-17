@@ -501,7 +501,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return pairing(deps.sys.fetch, reach.url, reach.token, id)
   })
 
-  orca.panels.handle('relay.webhooks', async ({ botId }) => listWebhooks(deps.sys, (await relays.selected(botId)).name))
+  orca.panels.handle('relay.webhooks', async ({ botId }) => {
+    const info = await listWebhooks(deps.sys, (await relays.selected(botId)).name)
+    if (info.error) orca.log(`orca webhooks list failed: ${info.error}`)
+    return info
+  })
 
   orca.panels.handle('relay.createWebhook', async ({ botId }) => {
     const bot = await relays.selected(botId)

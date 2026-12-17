@@ -7,7 +7,7 @@ export type FakeChild = Child & { args: string[]; inputClosed: boolean; killed: 
 
 export type FakeSys = Sys & {
   files: Map<string, string>
-  runs: { program: string; args: string[] }[]
+  runs: { program: string; args: string[]; env?: Record<string, string | undefined> }[]
   children: FakeChild[]
   /** Answers for `run`, by the first argument (`init`, `service`, `tar`, `which`...). */
   answers: Map<string, RunResult>
@@ -50,8 +50,8 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       return [...sys.files.keys()].filter((k) => k.startsWith(d) && !k.slice(d.length).includes('/')).map((k) => k.slice(d.length))
     },
     exists: async (p) => sys.files.has(norm(p)),
-    run: async (program, args) => {
-      sys.runs.push({ program, args })
+    run: async (program, args, _timeout, env) => {
+      sys.runs.push({ program, args, ...(env ? { env } : {}) })
       const key = args.includes('service') ? `service ${args[args.indexOf('--instance') + 2]}` : (args[0] ?? program)
       const fallback = args[0] === 'paths' ? JSON.stringify({ version: '0.3.0' }) : ''
       return sys.answers.get(key) ?? sys.answers.get(program) ?? { code: 0, stdout: fallback, stderr: '' }

@@ -350,13 +350,17 @@ test("the webhook button makes the bot's automation with Orca's CLI, once", asyn
   const { sys } = setUp()
   discover(sys, 7781, ADMIN, BOT.id)
   let made = false
+  // Orca names its CLI; the worker's own runtime variables must not reach it.
+  sys.env.ORCA_CLI_COMMAND = '/opt/orca/bin/orca'
+  sys.env.ELECTRON_RUN_AS_NODE = '1'
+  sys.env.BUN_BE_BUN = '1'
   const worker = await mount(host('bot'))
   sys.answers.set('webhooks', { code: 0, stdout: JSON.stringify({ ok: true, result: { hooks: [] } }), stderr: '' })
   assert.deepEqual(await worker.request('relay.webhooks', { botId: BOT.id }), { available: true, hooks: [], error: null })
   sys.answers.set('automations', { code: 0, stdout: JSON.stringify({ ok: true, result: { id: 'a1' } }), stderr: '' })
   const run = sys.run
-  sys.run = async (program, args, t) => {
-    const r = await run(program, args, t)
+  sys.run = async (program, args, t, env) => {
+    const r = await run(program, args, t, env)
     if (args[0] === 'automations') {
       made = true
       sys.answers.set('webhooks', {
@@ -371,7 +375,10 @@ test("the webhook button makes the bot's automation with Orca's CLI, once", asyn
   assert.ok(made)
   assert.deepEqual(info.hooks, [{ id: 'h1', automation: 'Messenger inbox', state: 'live' }])
   const create = sys.runs.find((r) => r.args[0] === 'automations')
-  assert.equal(create?.program, 'orca')
+  assert.equal(create?.program, '/opt/orca/bin/orca')
+  assert.equal(create?.env?.ELECTRON_RUN_AS_NODE, undefined)
+  assert.equal(create?.env?.BUN_BE_BUN, undefined)
+  assert.equal(create?.env?.ORCA_CLI_COMMAND, '/opt/orca/bin/orca')
   assert.deepEqual(create?.args.slice(0, 10), [
     'automations', 'create', '--bot', 'Nova', '--name', 'Messenger inbox', '--on', 'webhook.call subject-from=body.messageId', '--runs-in', 'chat'
   ])
