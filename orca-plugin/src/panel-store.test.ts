@@ -1,7 +1,7 @@
 // The panel's actions against a stand-in worker: what each asks and what the panel then shows.
 import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
-import { newSecret, Store } from './panel/store'
+import { Store } from './panel/store'
 import type { Connector, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
@@ -141,7 +141,7 @@ test('a Telegram token is checked before it can be saved', async () => {
   assert.equal(s.state.tgToken, '')
 })
 
-test('delivery: a test message, the webhook prompt, and a signing secret made here', async () => {
+test('delivery: a test message, the webhook prompt, and the signing secret Orca makes', async () => {
   const copied: string[] = []
   const asked: [string, unknown][] = []
   const s = new Store({
@@ -164,15 +164,17 @@ test('delivery: a test message, the webhook prompt, and a signing secret made he
   assert.match(copied[0], /^Nova, this is me, your owner\./)
   assert.match(copied[0], /orca automations create --bot "Nova" --name "Messenger inbox"/)
   assert.match(copied[0], /do not make a second one/)
-  copied.length = 0
-  assert.ok(await s.makeSecret())
-  const secret = s.state.secret ?? ''
-  assert.match(secret, /^whsec_[A-Za-z0-9+/]{43}=$/)
-  assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-1', webhookSigningKey: secret }])
-  await s.copy(secret, 'Signing secret')
-  assert.deepEqual(copied, [secret])
-  assert.equal(s.state.toast?.text, 'Signing secret copied.')
-  assert.notEqual(newSecret(), newSecret())
+  // The secret comes from Orca's card: the prompt says where, and the panel never makes one.
+  assert.match(copied[0], /Key and signing secret/)
+  assert.match(copied[0], /Orca makes one/)
+  assert.equal(copied[0].includes('Make a signing secret'), false)
+  assert.equal('makeSecret' in s, false)
+  s.set({ replaceSecret: true })
+  assert.ok(await s.pasteWebhook('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'))
+  assert.equal(s.state.replaceSecret, false)
+  assert.ok(await s.removeSecret())
+  assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-1', webhookSigningKey: '' }])
+  assert.match(s.state.toast?.text ?? '', /Remove it from the webhook in Orca too/)
 })
 
 test('requests: allow a person or a group, ignore; an invite shows once', async () => {

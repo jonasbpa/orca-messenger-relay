@@ -541,10 +541,23 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
     }
     if let Some(key) = &edit.webhook_signing_key {
         let key = key.trim();
-        if crate::signing::SigningKey::parse(key).is_err() {
-            return Err(invalid("webhookSigningKey: a Standard Webhooks secret (whsec_...)"));
+        if key.is_empty() {
+            // Unsigned from now on: both ways of giving the key go.
+            if let Some(t) = doc.get_mut("webhook").and_then(Item::as_table_like_mut) {
+                t.remove("signing_key");
+                t.remove("signing_key_file");
+            }
+        } else if crate::signing::SigningKey::parse(key).is_err() {
+            return Err(invalid(
+                "webhookSigningKey: a Standard Webhooks secret (whsec_...), or \"\" to remove it",
+            ));
+        } else {
+            set_in(&mut doc, "webhook", "signing_key", key.into())?;
+            // A key given here replaces one read from a file.
+            if let Some(t) = doc.get_mut("webhook").and_then(Item::as_table_like_mut) {
+                t.remove("signing_key_file");
+            }
         }
-        set_in(&mut doc, "webhook", "signing_key", key.into())?;
     }
     if let Some(name) = &edit.bot_name {
         let name = name.trim();
@@ -878,6 +891,20 @@ settings = { allowed = ["15550100"] }
         )
         .unwrap();
         assert!(!cleared.contains("orca_bot_id"));
+        let key = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let signed = apply_settings(
+            &out,
+            &SettingsEdit { webhook_signing_key: Some(key.into()), ..SettingsEdit::default() },
+        )
+        .unwrap();
+        assert!(signed.contains(key));
+        let unsigned = apply_settings(
+            &signed,
+            &SettingsEdit { webhook_signing_key: Some(String::new()), ..SettingsEdit::default() },
+        )
+        .unwrap();
+        assert!(!unsigned.contains("signing_key"));
+        assert!(unsigned.contains("https://hooks.example.invalid/abc"));
         assert!(out.contains("# My relay. Keep this comment."));
         assert!(
             apply_settings(

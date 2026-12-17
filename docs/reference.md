@@ -155,7 +155,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for the Orca plugin (see [The outbox](#the-outbox)) |
 | `POST /v1/outbox/{id}/done` | admin token only | `{ ok }`; `404` when no batch has that ID |
 | `POST /v1/test` | admin token only | `{ ok, via }`: a test message through the path messages take now (`webhook` or `outbox`); `502` when the webhook refuses it |
-| `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `stopping` |
+| `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `contact`, `stopping` |
 | `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value }, qr? }`; for a QR code `qr` is `{ size, path }`: SVG path data of its dark modules on a `size` × `size` grid (no quiet zone) |
 | `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
 | `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
@@ -220,7 +220,8 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
       "pairing": false,
       "lastInbound": null,
       "groupsSupported": true, // the connector can take part in groups
-      "seenGroups": [{ "id": "-1001234567890", "name": "Team", "lastSeen": 1765190400000 }]
+      "seenGroups": [{ "id": "-1001234567890", "name": "Team", "lastSeen": 1765190400000 }],
+      "contacts": { "100001": { "name": "Ana", "username": "ana" } } // names the relay saw, by sender ID
     }
   ],
   "settings": { "echo": true, "quietMs": 8000, "envManaged": [] }, // relay-wide; envManaged: RELAY_* variables that decide
@@ -228,6 +229,8 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
   "pending": { "buffered": 0 }
 }
 ```
+
+`contacts` maps an allowed sender ID to the `name` and `username` (Telegram handle, without `@`) the relay learned from a message, an approved request, or an invite. The relay stores these details in its database and updates them as it receives messages. An older allowlist entry can lack a name until the sender writes again. The relay also retains titles for allowed groups in `seenGroups`.
 
 `PUT /v1/connectors/{id}` changes a connector, or adds one when no connector has that ID. Every field is optional and what is left out stays:
 
@@ -238,9 +241,9 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 - `token`: the Telegram bot token, which replaces the saved one.
 - `groups`, `allowedGroups` (the whole list) and `groupSenders`: see [Groups](#inbound-the-webhook).
 
-`PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set). A setting decided by a `RELAY_*` variable is refused with `409`.
+`PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set; `webhookSigningKey: ""` removes the secret, and a new one replaces a `signing_key_file`). A setting decided by a `RELAY_*` variable is refused with `409`.
 
-`GET /v1/events` streams what changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line: `{"type":"connector","id","state","detail","pairing","started"}`, `{"type":"webhook","delivered","at"}`, `{"type":"group","connector","id"}` (a group the relay had not seen), `{"type":"lagged","missed"}` (the client read too slowly and missed events) and `{"type":"stopping","restart"}`, after which the stream ends (a client reconnects; a local relay has a new session token after a restart). A comment line every 15 s keeps the connection open.
+`GET /v1/events` streams changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line. Events include connector state (`{"type":"connector","id","state","detail","pairing","started"}`), webhook delivery (`{"type":"webhook","delivered","at"}`), group details (`{"type":"group","connector","id"}`), allowlisted contact details (`{"type":"contact","connector"}`), missed events (`{"type":"lagged","missed"}`), and shutdown (`{"type":"stopping","restart"}`). After a restart, a local relay has a new session token. A comment line every 15 s keeps the connection open.
 
 ### Requests and invites
 

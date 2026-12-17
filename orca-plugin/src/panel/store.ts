@@ -23,13 +23,6 @@ export type Bridge = {
   copy?(text: string): Promise<boolean>
 }
 
-/** A Standard Webhooks secret: `whsec_` and 32 random bytes in base64. */
-export function newSecret(): string {
-  const bytes = new Uint8Array(32)
-  globalThis.crypto.getRandomValues(bytes)
-  return `whsec_${btoa(String.fromCharCode(...bytes))}`
-}
-
 export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
 
 export type State = {
@@ -60,8 +53,8 @@ export type State = {
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
-  /** A signing secret made here, shown until the panel closes so it can be copied into Orca. */
-  secret: string | null
+  /** Replace was pressed on the saved signing secret: the paste box asks for the new one. */
+  replaceSecret: boolean
   /** The bot's webhooks in Orca, asked when the Settings tab opens. */
   hooks: { status: 'idle' | 'loading' | 'ready'; info: WebhookInfo | null }
   /** Adding a connector of your own. */
@@ -93,7 +86,7 @@ export function initial(): State {
     asked: false,
     invites: {},
     confirmRemove: false,
-    secret: null,
+    replaceSecret: false,
     hooks: { status: 'idle', info: null },
     now: Date.now()
   }
@@ -448,13 +441,17 @@ export class Store {
       this.set({ paste: text, pasteNote: p.reason ? { tone: 'danger', text: p.reason } : null })
       return false
     }
-    this.set({ paste: text, pasteNote: { tone: 'info', text: p.kind === 'url' ? 'Saving the URL...' : 'Saving the secret...' } })
+    this.set({ paste: p.kind === 'url' ? text : '', pasteNote: { tone: 'info', text: p.kind === 'url' ? 'Saving the URL...' : 'Saving the secret...' } })
+    const botId = this.bot?.id
     const ok = await this.saveSettings(
       'webhook',
       p.kind === 'url' ? { webhookUrl: p.value } : { webhookSigningKey: p.value },
       p.kind === 'url' ? 'Webhook URL saved.' : 'Signing secret saved: calls are signed now.'
     )
-    this.set(ok ? { paste: '', pasteNote: null } : { pasteNote: null })
+    if (this.bot?.id === botId) {
+      if (ok && p.kind === 'secret') this.set({ replaceSecret: false })
+      this.set(ok ? { paste: '', pasteNote: null } : { pasteNote: null })
+    }
     return ok
   }
 
@@ -565,12 +562,10 @@ export class Store {
     return true
   }
 
-  /** Makes a Standard Webhooks signing secret here, saves it in the relay, and keeps it on
-   *  screen to copy into Orca. */
-  async makeSecret(): Promise<boolean> {
-    const secret = newSecret()
-    const ok = await this.saveSettings('secret', { webhookSigningKey: secret }, 'Signing secret saved in the relay. Now paste it into Orca.')
-    if (ok) this.set({ secret })
+  /** Stops signing webhook calls (the relay forgets the secret Orca made). */
+  async removeSecret(): Promise<boolean> {
+    const ok = await this.saveSettings('secret', { webhookSigningKey: '' }, `Signing secret removed. Remove it from the webhook in Orca too, or Orca refuses the relay's calls.`)
+    if (ok) this.set({ replaceSecret: false })
     return ok
   }
 

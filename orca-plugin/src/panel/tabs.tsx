@@ -588,6 +588,15 @@ function ConnectorHead({ relay, c, title, kind, badges }: { relay: RelayInfo; c:
   )
 }
 
+function CopyId({ id, label, value = id }: { id: string; label: string; value?: string }) {
+  const s = useStore()
+  return (
+    <button type="button" class="link-like id-copy mono" title={`Copy ${label} ${id}`} onClick={() => s.copy(id, label)}>
+      {value}
+    </button>
+  )
+}
+
 function People({ c, locked }: { c: Connector; locked: boolean }) {
   const s = useStore()
   const d = s.draft(c)
@@ -605,18 +614,29 @@ function People({ c, locked }: { c: Connector; locked: boolean }) {
                 : 'Nobody yet: add the IDs that may talk to the bot.'}
           </Note>
         ) : (
-          <div class="chips">
-            {d.allowed.map((p) => (
-              <span key={p} class="chip">
-                <Icon name="users" size={12} />
-                <span class="mono">{whatsapp ? `+${p}` : p}</span>
-                {locked ? null : (
-                  <button type="button" class="chip-x" aria-label={`Remove ${p}`} title="Remove" disabled={!!s.state.busy} onClick={() => s.removePerson(c, p)}>
-                    <Icon name="x" size={12} />
-                  </button>
-                )}
-              </span>
-            ))}
+          <div class="list">
+            {d.allowed.map((p) => {
+              const who = c.contacts?.[p]
+              const label = telegram ? 'User ID' : whatsapp ? 'Phone number' : 'ID'
+              const shown = whatsapp ? `+${p}` : `ID ${p}`
+              const handle = who?.username ? `@${who.username}` : null
+              const title = [who?.name, whatsapp && who?.name ? shown : handle].filter(Boolean).join(' ')
+              return (
+                <div key={p} class="list-row person" title={`${label} ${p}`}>
+                  <Icon name="users" size={16} />
+                  <span class="grow">
+                    {title ? <strong>{title}</strong> : null}
+                    <CopyId id={p} label={label} value={whatsapp && !title ? shown : `ID ${p}`} />
+                    {title ? null : <span class="muted small">Name appears once they write.</span>}
+                  </span>
+                  {locked ? null : (
+                    <button type="button" class="chip-x" aria-label={`Remove ${title || shown}`} title="Remove" disabled={!!s.state.busy} onClick={() => s.removePerson(c, p)}>
+                      <Icon name="x" size={12} />
+                    </button>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
         {locked ? null : (
@@ -805,7 +825,8 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
   if (!groupsSupported(c)) return null
   const d = s.draft(c)
   const telegram = c.channel === 'telegram'
-  const choices = groupChoices(c, d.groups)
+  const off = d.groupMode === 'off'
+  const choices = groupChoices(c, d.groups).filter((g) => !off || d.groups.includes(g.id))
   return (
     <Card title="Groups" icon="group">
       <div class="stack">
@@ -824,12 +845,12 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
             every group message or only those meant for it.
           </Note>
         ) : null}
-        {d.groupMode === 'off' ? (
+        {off && choices.length === 0 ? (
           <p class="muted small">The bot stays out of group chats.</p>
         ) : (
           <div class="stack">
             <p class="muted small">
-              {d.groupMode === 'mentions'
+              {off ? 'Group messages are off.' : d.groupMode === 'mentions'
                 ? 'In the groups ticked below, the bot reads only messages that mention it or reply to it.'
                 : 'In the groups ticked below, the bot reads every message.'}
             </p>
@@ -838,23 +859,27 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
             ) : (
               <div class="list">
                 {choices.map((g) => (
-                  <label key={g.id} class="list-row check-row">
-                    <input
-                      type="checkbox"
-                      checked={d.groups.includes(g.id)}
-                      disabled={locked || !!s.state.busy}
-                      onChange={(e) => s.toggleGroup(c, g.id, e.currentTarget.checked)}
-                    />
-                    <Icon name="group" size={16} />
+                  <div key={g.id} class="list-row check-row" title={`Group ID ${g.id}`}>
+                    <label class="row">
+                      <input
+                        type="checkbox"
+                        aria-label={g.name ?? `Group ID ${g.id}`}
+                        checked={d.groups.includes(g.id)}
+                        disabled={locked || !!s.state.busy}
+                        onChange={(e) => s.toggleGroup(c, g.id, e.currentTarget.checked)}
+                      />
+                      <Icon name="group" size={16} />
+                    </label>
                     <span class="grow">
-                      <strong>{g.name ?? g.id}</strong>
-                      {g.name ? <span class="muted small mono">{g.id}</span> : null}
+                      {g.name ? <strong>{g.name}</strong> : null}
+                      <CopyId id={g.id} label="Group ID" value={`ID ${g.id}`} />
+                      {g.name ? null : <span class="muted small">Title appears after the bot sees a message.</span>}
                     </span>
-                  </label>
+                  </div>
                 ))}
               </div>
             )}
-            {locked ? null : (
+            {locked || off ? null : (
               <Field label="Add a group by ID" error={d.groupError}>
                 <div class="input-row">
                   <TextInput
@@ -1495,9 +1520,17 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
               <TextInput
                 value={s.state.paste}
                 onInput={(x) => s.set({ paste: x, pasteNote: null })}
-                label="Webhook URL"
+                label="Webhook URL or signing secret"
                 type="password"
-                placeholder={urlSet ? 'Saved. Paste again to replace it' : 'Paste the URL'}
+                placeholder={
+                  s.state.replaceSecret
+                    ? 'Paste the new signing secret (whsec_...)'
+                    : urlSet
+                      ? relay.settings.webhookSigned
+                        ? 'Saved. Paste a URL or secret to replace it'
+                        : 'URL saved. Paste the signing secret (whsec_...)'
+                      : 'Paste the URL'
+                }
                 onPaste={(t) => void s.pasteWebhook(t)}
                 onEnter={() => void s.pasteWebhook(s.state.paste)}
                 disabled={!relay.editable || !!s.state.busy}
@@ -1588,38 +1621,49 @@ function PromptSteps({ v }: { v: Linked }) {
   )
 }
 
-/** Step 3: a signing secret made here, saved in the relay and copied into Orca (optional). */
+/** Step 3: the signing secret Orca makes for the webhook, pasted here (optional). The panel
+ *  never shows it back: it only says whether the relay has one. */
 function Secret({ v, relay, hookName }: { v: Linked; relay: RelayInfo; hookName: string }) {
   const s = useStore()
   const signed = relay.settings.webhookSigned
-  const secret = s.state.secret
+  const replacing = s.state.replaceSecret
+  const name = v.bot.name
   return (
     <div class="stack">
-      <Step n={3} done={signed && !secret} title="Signing secret (optional, recommended)" />
-      {secret ? (
-        <div class="stack">
-          <div class="secret-out">
-            <code class="mono">{secret}</code>
-            <Button icon="copy" small onClick={() => s.copy(secret, 'Signing secret')}>
-              Copy
-            </Button>
-          </div>
-          <p class="muted small">
-            In Orca: <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, on "{hookName}" open <strong>Signing secret › Change… › Standard
-            Webhooks</strong> and paste it. The relay already signs with it.
-          </p>
+      <Step n={3} done={signed} title="Signing secret (optional, recommended)" />
+      {signed && !replacing ? (
+        <div class="row">
+          <span class="ok-text">
+            <Icon name="check" size={14} />
+            Secret set
+          </span>
+          <Button small disabled={!relay.editable || !!s.state.busy} onClick={() => s.set({ replaceSecret: true, paste: '', pasteNote: null })}>
+            Replace
+          </Button>
+          <Button small variant="ghost" busy="secret" disabled={!relay.editable} onClick={() => s.removeSecret()}>
+            Remove
+          </Button>
         </div>
       ) : (
-        <div class="row">
-          {signed ? (
-            <span class="ok-text">
-              <Icon name="check" size={14} />
-              Saved, hidden
-            </span>
+        <div class="stack">
+          <ol class="howto muted small">
+            <li>
+              In {name}'s chat, on the <strong>Set up a webhook</strong> card of "{hookName}", open <strong>Key and signing secret</strong> and press{' '}
+              <strong>{signed ? 'Change…' : 'Add…'}</strong> next to <strong>Signing secret</strong>. In <strong>Settings › Bots › {name} › Webhooks</strong>,
+              choose <strong>{signed ? 'Change…' : 'Add signing secret…'}</strong> on "{hookName}".
+            </li>
+            <li>
+              Choose <strong>Orca makes one</strong>, press <strong>Generate secret</strong>, then <strong>Copy secret</strong>.
+            </li>
+            <li>Paste it into the box above so the relay can sign its calls to Orca.</li>
+          </ol>
+          {replacing ? (
+            <div class="row">
+              <Button small variant="ghost" onClick={() => s.set({ replaceSecret: false, paste: '', pasteNote: null })}>
+                Cancel
+              </Button>
+            </div>
           ) : null}
-          <Button icon="key" small busy="secret" disabled={!relay.editable} onClick={() => s.makeSecret()}>
-            {signed ? 'Make a new one' : 'Make a signing secret'}
-          </Button>
         </div>
       )}
     </div>

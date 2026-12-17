@@ -242,9 +242,12 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .hook .grow { display: flex; flex-direction: column; }
 .spinner-sm { width: 11px; height: 11px; }
 
-/* Secret made here */
+/* A code shown once to copy (invites) */
 .secret-out { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--muted); }
 .secret-out code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: none; padding: 0; font-size: 11.5px; }
+
+/* Numbered how-to */
+.howto { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 
 /* Secret field */
 .secret { display: flex; align-items: center; gap: 4px; padding: 0 4px 0 10px; border: 1px solid var(--input); border-radius: var(--radius); color: var(--muted-fg); }
@@ -341,6 +344,10 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .more > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: inherit; }
 
 /* Requests and invites */
+.person { align-items: center; }
+.person strong, .check-row strong { overflow-wrap: anywhere; }
+.id-copy { font-size: 11.5px; color: var(--muted-fg); font-weight: 400; }
+.id-copy:hover { color: var(--fg); }
 .request { cursor: default; align-items: flex-start; }
 .request .grow { gap: 2px; }
 .preview { color: var(--fg); font-style: italic; overflow-wrap: anywhere; }

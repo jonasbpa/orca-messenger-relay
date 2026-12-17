@@ -40,6 +40,8 @@ export type Connector = {
   autoLeaveMinutes?: number | null
   requests?: RequestItem[]
   invites?: InviteItem[]
+  /** Names the relay saw for senders, by ID (Telegram user ID, WhatsApp number). */
+  contacts?: Record<string, { name?: string; username?: string }>
 }
 
 /** Someone not allowed who wrote to the bot, or a group it is in. `preview` is untrusted. */
@@ -149,6 +151,7 @@ export type SettingsEdit = {
   orcaBotId?: string
   botName?: string
   webhookUrl?: string
+  /** The signing secret Orca made for the webhook (`whsec_...`); `''` removes it. */
   webhookSigningKey?: string
 }
 
