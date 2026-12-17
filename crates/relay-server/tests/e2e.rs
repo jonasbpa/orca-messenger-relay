@@ -174,6 +174,16 @@ async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Rela
 
 /// `settings` are the scripted connector's.
 async fn start_relay_full(name: &str, extra: &[(&str, &str)], fresh: bool, settings: Value) -> Relay {
+    start_relay_tweaked(name, extra, fresh, settings, |_| {}).await
+}
+
+async fn start_relay_tweaked(
+    name: &str,
+    extra: &[(&str, &str)],
+    fresh: bool,
+    settings: Value,
+    tweak: impl FnOnce(&mut relay_server::config::Config),
+) -> Relay {
     let (url, hook) = start_hook().await;
     let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-{name}-{}", std::process::id()));
@@ -205,6 +215,7 @@ async fn start_relay_full(name: &str, extra: &[(&str, &str)], fresh: bool, setti
         settings,
         enabled: true,
     });
+    tweak(&mut config);
     let mock = Arc::new(Mock::default());
     let m = mock.clone();
     let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
@@ -1117,4 +1128,66 @@ async fn events_stream_what_changes_and_end_when_the_relay_restarts() {
     }
     assert!(rest.contains("\"type\":\"stopping\""), "{rest}");
     let _ = std::fs::remove_dir_all(&relay.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let relay = start_relay_tweaked(
+        "outbox",
+        &[("RELAY_ADMIN_TOKEN", ADMIN)],
+        true,
+        json!({"allowed": ["42"]}),
+        |c| {
+            c.webhook.url = None;
+            c.orca_bot_id = Some("bot-1".into());
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("{}{path}", relay.base)).bearer_auth(ADMIN).send();
+    let list: Value = get("/v1/connectors").await.unwrap().json().await.unwrap();
+    assert_eq!(list["delivery"]["mode"], "outbox");
+
+    let mut m = Inbound::new("m1", "42", "42", 1_700_000_000);
+    m.text = "hello through the outbox".into();
+    m.kind = MessageKind::Text;
+    let sink = relay.mock.sink();
+    let accepted = tokio::spawn(async move { sink.inbound(m).await });
+    let mut items = Value::Null;
+    for _ in 0..100 {
+        items = get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"].clone();
+        if items.as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let item = &items[0];
+    assert_eq!(item["channel"], "telegram");
+    assert_eq!(item["chatId"], "42");
+    assert_eq!(item["payload"]["text"], "hello through the outbox");
+    assert!(relay.hook.calls.lock().unwrap().is_empty());
+    // The bot's own token sees nothing of it.
+    let res = client.get(format!("{}/v1/outbox", relay.base)).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+
+    let id = item["id"].as_str().unwrap();
+    let done =
+        |id: String| client.post(format!("{}/v1/outbox/{id}/done", relay.base)).bearer_auth(ADMIN).send();
+    assert_eq!(done(id.to_string()).await.unwrap().status().as_u16(), 200);
+    assert_eq!(done(id.to_string()).await.unwrap().status().as_u16(), 404);
+    assert!(accepted.await.unwrap().unwrap().accepted);
+    for _ in 0..100 {
+        if get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"] == json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A test message goes the same way.
+    let res = client.post(format!("{}/v1/test", relay.base)).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.json::<Value>().await.unwrap()["via"], "outbox");
+    let items = get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"].clone();
+    assert_eq!(items[0]["channel"], "relay-test");
+    relay.stop().await;
 }

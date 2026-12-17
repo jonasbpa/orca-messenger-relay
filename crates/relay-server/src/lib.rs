@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod files;
 mod forward;
 pub mod manage;
+pub mod outbox;
 pub mod process;
 mod send;
 pub mod signing;

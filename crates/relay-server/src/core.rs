@@ -135,6 +135,8 @@ pub struct Core {
     seen: Mutex<(VecDeque<String>, HashSet<String>)>,
     pub(crate) stopping: AtomicBool,
     pub(crate) last_webhook: Mutex<Option<(i64, bool)>>,
+    /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
+    pub outbox: crate::outbox::Outbox,
     pub(crate) uploads_dir: PathBuf,
     /// This installation's random id (kept in the database): webhook ids are scoped by it, so
     /// two relays never send the same id for different messages.
@@ -238,6 +240,7 @@ impl Core {
                 seen: Mutex::default(),
                 stopping: AtomicBool::new(false),
                 last_webhook: Mutex::default(),
+                outbox: crate::outbox::Outbox::default(),
                 uploads_dir,
                 installation,
                 legacy_telegram,

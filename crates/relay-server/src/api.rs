@@ -128,6 +128,9 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/settings", axum::routing::put(edit_settings))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
+        .route("/v1/outbox", get(outbox))
+        .route("/v1/outbox/{id}/done", post(outbox_done))
+        .route("/v1/test", post(test_message))
         .route("/v1/files/{id}", get(file))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
         .with_state(core)
@@ -437,6 +440,7 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
         "readOnly": read_only,
         "connectors": list,
         "settings": crate::manage::describe_settings(&core.config),
+        "delivery": delivery(&core),
         "webhook": {
             "configured": core.config.webhook.url.is_some(),
             "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
@@ -580,6 +584,46 @@ async fn pairing(
         body["qr"] = json!({"size": size, "path": path});
     }
     Ok(Json(body))
+}
+
+/// How messages reach the bot now: `webhook`, `outbox` (the Orca plugin hands them over as
+/// agent mail until a webhook is set) or `none` (no webhook and no Orca bot: they are dropped).
+fn delivery(core: &Core) -> Value {
+    let mode = match (&core.config.webhook.url, &core.config.orca_bot_id) {
+        (Some(_), _) => "webhook",
+        (None, Some(_)) => "outbox",
+        (None, None) => "none",
+    };
+    json!({"mode": mode, "outbox": core.outbox.len()})
+}
+
+/// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
+async fn outbox(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    Ok(Json(json!({"ok": true, "items": core.outbox.list()})))
+}
+
+/// The plugin delivered a batch: the relay is done with it. An unknown id is a `404` (already
+/// done, or a relay that restarted and has not put it back yet).
+async fn outbox_done(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    if !core.outbox.done(&id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no batch {id} in the outbox")));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A test message through the path messages take now (webhook or outbox).
+async fn test_message(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    match core.send_test().await {
+        Ok(via) => Ok(Json(json!({"ok": true, "via": via}))),
+        Err(e) => Err(ApiError(StatusCode::BAD_GATEWAY, e)),
+    }
 }
 
 /// A QR code as SVG path data: one `M x y h n v1 h -n z` rectangle per run of dark modules in a

@@ -149,6 +149,9 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
 | `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
 | `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey? }` | `{ ok, restarting }`, likewise |
+| `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for the Orca plugin (see [The outbox](#the-outbox)) |
+| `POST /v1/outbox/{id}/done` | admin token only | `{ ok }`; `404` when no batch has that id |
+| `POST /v1/test` | admin token only | `{ ok, via }`: a test message through the path messages take now (`webhook` or `outbox`); `502` when the webhook refuses it |
 | `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `stopping` |
 | `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value }, qr? }`; for a QR code `qr` is `{ size, path }`: SVG path data of its dark modules on a `size` × `size` grid (no quiet zone) |
 | `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
@@ -235,6 +238,10 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 `PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set). A setting decided by a `RELAY_*` variable is refused with `409`.
 
 `GET /v1/events` streams what changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line: `{"type":"connector","id","state","detail","pairing","started"}`, `{"type":"webhook","delivered","at"}`, `{"type":"group","connector","id"}` (a group the relay had not seen), `{"type":"lagged","missed"}` (the client read too slowly and missed events) and `{"type":"stopping","restart"}`, after which the stream ends (a client reconnects; a local relay has a new session token after a restart). A comment line every 15 s keeps the connection open.
+
+### The outbox
+
+A relay that serves an Orca bot (`orca_bot_id`) but has no webhook URL yet does not drop what it receives: it keeps each closed batch (its schema-1 body, as it would be POSTed) in the outbox. The Orca plugin on the same machine takes it (`GET /v1/outbox`), hands it to the bot as agent mail, and says it is done (`POST /v1/outbox/{id}/done`); only then are the messages done with in the buffer. A stop keeps them buffered, and the next start puts them back under the same `id`, so a client that remembers the ids it delivered never delivers one twice. `GET /v1/connectors` says which way messages go in `delivery: { mode, outbox }` (`mode`: `webhook`, `outbox`, or `none` without a webhook and an Orca bot, when messages are dropped as before), and `GET /v1/events` sends `{"type":"outbox","pending"}` when the outbox changes. Once a webhook URL is set the relay restarts and delivers by webhook, the outbox's batches included.
 
 ### The discovery file
 
