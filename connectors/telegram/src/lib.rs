@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 pub use api::{FakeApi, RealApi, TgApi, TgError};
 use async_trait::async_trait;
 pub use classify::{BotIdentity, Reject, TgMessage, classify, classify_with, display_name};
-use classify::{TgCallbackQuery, TgPollAnswer, TgUpdate, extension_for};
+use classify::{TgCallbackQuery, TgChat, TgChatMember, TgPollAnswer, TgUpdate, TgUser, extension_for};
 pub use format::to_telegram_html;
 use relay_connector::{
     Answer, AuditEvent, Button, Capabilities, Command, CommandResult, Connector, ConnectorContext,
-    ConnectorError, ConnectorInfo, ConnectorState, Direction, Downloaded, ErrorKind, FileCaps, Health,
-    InitializeResult, PollCaps, PollSent, QuestionCaps, Simulated, Status, TextCaps, TypingCaps,
+    ConnectorError, ConnectorInfo, ConnectorState, Direction, Downloaded, ErrorKind, FileCaps, Group, Health,
+    InitializeResult, PollCaps, PollSent, QuestionCaps, Simulated, Status, Stranger, TextCaps, TypingCaps,
 };
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -63,6 +63,8 @@ pub fn capabilities() -> Capabilities {
     q.force_reply = Some(true);
     c.questions = Some(q);
     c.groups = Some(true);
+    c.strangers = Some(true);
+    c.leave_groups = Some(true);
     c
 }
 
@@ -85,6 +87,8 @@ struct Inner {
     typing: Mutex<HashMap<String, JoinHandle<()>>>,
     /// Unknown users told their id, so a stranger cannot make the bot spam replies.
     told: Mutex<HashSet<i64>>,
+    /// Groups last reported to the relay as requests, and when.
+    groups_told: Mutex<HashMap<i64, Instant>>,
     poller: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -276,6 +280,24 @@ impl TelegramConnector {
                 Ok(true)
             }
             Err(Reject::UnknownUser(id)) => {
+                // The relay keeps them as a request, and lets them in with an invite code.
+                let mut s = Stranger::new(msg.chat.id.to_string(), id.to_string());
+                if let Some(user) = &msg.from {
+                    s.sender_name = Some(display_name(user)).filter(|n| !n.is_empty());
+                    s.username = user.username.clone();
+                }
+                let text = msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or("");
+                s.start =
+                    text.strip_prefix("/start ").map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+                s.preview = (!text.is_empty() && s.start.is_none()).then(|| text.chars().take(200).collect());
+                if let Ok(r) = ctx.events.stranger(s).await
+                    && r.allowed
+                {
+                    if let Some(reply) = r.reply {
+                        let _ = self.send_text(&msg.chat.id.to_string(), &reply, None, None).await;
+                    }
+                    return Ok(false);
+                }
                 let first = self.inner.told.lock().map(|mut t| t.insert(id)).unwrap_or(false);
                 if first {
                     ctx.events.audit(AuditEvent::new("telegram-unknown-user")).await;
@@ -290,7 +312,51 @@ impl TelegramConnector {
                 }
                 Ok(false)
             }
+            Err(Reject::NotPrivate) if matches!(msg.chat.kind.as_str(), "group" | "supergroup") => {
+                // Groups are off: the group is a request (once in a while, not per message).
+                self.group_stranger(&msg.chat, msg.from.as_ref()).await;
+                Ok(false)
+            }
             Err(_) => Ok(false),
+        }
+    }
+
+    /// Tells the relay about a group the bot is in but does not take part in, at most every
+    /// ten minutes per group.
+    async fn group_stranger(&self, chat: &TgChat, from: Option<&TgUser>) {
+        let Ok(ctx) = self.ctx() else { return };
+        let now = Instant::now();
+        let due = self
+            .inner
+            .groups_told
+            .lock()
+            .map(|mut t| match t.get(&chat.id) {
+                Some(at) if now.duration_since(*at) < Duration::from_secs(600) => false,
+                _ => {
+                    t.insert(chat.id, now);
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if !due {
+            return;
+        }
+        let sender = from.map(|u| u.id.to_string()).unwrap_or_default();
+        let mut s = Stranger::new(chat.id.to_string(), sender);
+        s.group = Some(Group::named(chat.title.clone().filter(|t| !t.is_empty())));
+        let _ = ctx.events.stranger(s).await;
+    }
+
+    /// The bot was added to a group: a request for the owner (when groups are on, allowed
+    /// groups simply work).
+    async fn joined(&self, m: &TgChatMember) {
+        if matches!(m.new_chat_member.status.as_str(), "member" | "administrator")
+            && matches!(m.chat.kind.as_str(), "group" | "supergroup")
+        {
+            if let Ok(mut t) = self.inner.groups_told.lock() {
+                t.remove(&m.chat.id);
+            }
+            self.group_stranger(&m.chat, m.from.as_ref()).await;
         }
     }
 
@@ -385,7 +451,7 @@ impl TelegramConnector {
             let params = json!({
                 "offset": offset,
                 "timeout": POLL_TIMEOUT_S,
-                "allowed_updates": ["message", "edited_message", "callback_query", "poll_answer"],
+                "allowed_updates": ["message", "edited_message", "callback_query", "poll_answer", "my_chat_member"],
             });
             let result = api.call("getUpdates", params).await;
             let updates: Vec<TgUpdate> = match result.map(serde_json::from_value) {
@@ -422,6 +488,9 @@ impl TelegramConnector {
             }
             backoff = Duration::from_secs(1);
             for update in updates {
+                if let Some(m) = &update.my_chat_member {
+                    self.joined(m).await;
+                }
                 if let Some(msg) = update.message.as_ref().or(update.edited_message.as_ref()) {
                     match self.handle_message(msg, update.edited_message.is_some()).await {
                         Ok(_) => {}
@@ -655,7 +724,11 @@ impl Connector for TelegramConnector {
             }
             info!("telegram: polling for updates");
         }
-        Ok(InitializeResult::new(ConnectorInfo::new(KIND, "telegram", VERSION), capabilities()))
+        let mut info = ConnectorInfo::new(KIND, "telegram", VERSION);
+        if !conformance {
+            info.account = self.me().await.username.filter(|u| !u.is_empty()).map(|u| format!("@{u}"));
+        }
+        Ok(InitializeResult::new(info, capabilities()))
     }
 
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
@@ -813,6 +886,14 @@ impl Connector for TelegramConnector {
                 Ok(CommandResult::Empty)
             }
             Command::MediaDownload(c) => self.download(&c).await,
+            Command::LeaveGroup(c) => {
+                let chat: i64 = c.chat.parse().map_err(|_| ConnectorError::invalid("chat: a group id"))?;
+                self.api()?
+                    .call("leaveChat", json!({"chat_id": chat}))
+                    .await
+                    .map_err(|e| ConnectorError::failed(e.to_string()))?;
+                Ok(CommandResult::Empty)
+            }
             Command::Health => {
                 let mut h = Health::new(self.inner.connected.load(Ordering::SeqCst), true);
                 h.detail = None;

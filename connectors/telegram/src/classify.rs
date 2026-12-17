@@ -162,10 +162,26 @@ pub struct TgPollAnswer {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct TgUpdate {
     pub update_id: i64,
+    /// The bot was added to (or removed from) a chat.
+    pub my_chat_member: Option<TgChatMember>,
     pub message: Option<TgMessage>,
     pub edited_message: Option<TgMessage>,
     pub callback_query: Option<TgCallbackQuery>,
     pub poll_answer: Option<TgPollAnswer>,
+}
+
+/// `my_chat_member`: the bot's own membership in a chat changed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TgChatMember {
+    pub chat: TgChat,
+    pub from: Option<TgUser>,
+    pub new_chat_member: TgMemberStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TgMemberStatus {
+    #[serde(default)]
+    pub status: String,
 }
 
 /// Why a message is not forwarded.

@@ -106,6 +106,7 @@ impl Relay {
         match method {
             "inbound" => Ok(json!({"accepted": true})),
             "answer" => Ok(json!({})),
+            "stranger" => Ok(json!({"allowed": false})),
             other => {
                 Err(ConnectorError::new(ErrorKind::MethodNotFound, format!("method not found: {other}")))
             }
@@ -238,6 +239,16 @@ impl Driver for BuiltinDriver {
                         tokio::spawn(async move {
                             let r = relay
                                 .serve("inbound", serde_json::to_value(&message).unwrap_or_default())
+                                .await;
+                            let _ = reply.send(r.and_then(|v| {
+                                serde_json::from_value(v).map_err(|e| ConnectorError::failed(e.to_string()))
+                            }));
+                        });
+                    }
+                    Event::Stranger { stranger, reply } => {
+                        tokio::spawn(async move {
+                            let r = relay
+                                .serve("stranger", serde_json::to_value(&stranger).unwrap_or_default())
                                 .await;
                             let _ = reply.send(r.and_then(|v| {
                                 serde_json::from_value(v).map_err(|e| ConnectorError::failed(e.to_string()))
@@ -457,6 +468,19 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                 events.is_empty(),
                 format!("{} event(s)", events.len()),
             ),
+            (Expect::Stranger, Ok(_)) => {
+                let strangers: Vec<&Received> = got.iter().filter(|r| r.method == "stranger").collect();
+                report.check(
+                    format!("fixture {name}: told as a stranger, not forwarded"),
+                    events.is_empty() && strangers.len() == 1,
+                    format!("{} inbound, {} stranger", events.len(), strangers.len()),
+                );
+                if let Some(s) = strangers.first()
+                    && let Err(e) = validate(params_schema("stranger"), &s.params)
+                {
+                    report.check(format!("fixture {name}: stranger matches the schema"), false, e);
+                }
+            }
             (Expect::Answer, Ok(_)) => {
                 let ok = events.len() == 1 && events[0].method == "answer";
                 report.check(
@@ -738,6 +762,8 @@ type InboundCheck = fn(&Value, &Path) -> Result<(), String>;
 enum Expect {
     Inbound(InboundCheck),
     Dropped,
+    /// (1.2) Not forwarded, but told to the relay as a `stranger`.
+    Stranger,
     Answer,
     Unsupported,
 }
@@ -813,7 +839,7 @@ fn fixtures_for(caps: &Capabilities) -> Vec<(&'static str, Expect)> {
                 if v.pointer("/media/error").is_some() { Ok(()) } else { Err("expected media.error".into()) }
             }),
         ),
-        ("notAllowed", Expect::Dropped),
+        ("notAllowed", if caps.strangers == Some(true) { Expect::Stranger } else { Expect::Dropped }),
         ("group", Expect::Dropped),
         (
             "sticker",

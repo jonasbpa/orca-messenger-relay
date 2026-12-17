@@ -65,6 +65,8 @@ func (f *fakePlatform) phoneOf(_ context.Context, info types.MessageInfo) string
 
 func (f *fakePlatform) groupName(context.Context, types.JID) string { return "Fixture group" }
 
+func (f *fakePlatform) leaveGroup(context.Context, types.JID) error { return nil }
+
 func (f *fakePlatform) ownJIDs() []types.JID {
 	return []types.JID{{User: fixtureBot, Server: types.DefaultUserServer}}
 }

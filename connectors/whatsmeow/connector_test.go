@@ -14,11 +14,12 @@ import (
 
 // relaySide drives the connector over in-memory pipes, as the relay would.
 type relaySide struct {
-	t       *testing.T
-	in      *io.PipeWriter
-	lines   chan map[string]any
-	nextID  int
-	inbound []map[string]any
+	t         *testing.T
+	in        *io.PipeWriter
+	lines     chan map[string]any
+	nextID    int
+	inbound   []map[string]any
+	strangers []map[string]any
 }
 
 func startConnector(t *testing.T) *relaySide {
@@ -77,6 +78,11 @@ func (r *relaySide) request(method string, params any) map[string]any {
 				r.send(map[string]any{"id": m["id"], "result": map[string]any{"accepted": true}})
 				continue
 			}
+			if m["method"] == "stranger" {
+				r.strangers = append(r.strangers, m["params"].(map[string]any))
+				r.send(map[string]any{"id": m["id"], "result": map[string]any{"allowed": false}})
+				continue
+			}
 			if m["method"] != nil && m["id"] == nil {
 				continue // notification
 			}
@@ -122,6 +128,10 @@ func TestHandshakeAndFixtures(t *testing.T) {
 		if res["result"].(map[string]any)["emitted"] != float64(0) || len(r.inbound) != before {
 			t.Fatalf("%s should be dropped", fixture)
 		}
+	}
+	// Both are told to the relay as strangers (protocol 1.2): a person, and a group with its name.
+	if len(r.strangers) != 2 || r.strangers[0]["sender"] == "" || r.strangers[1]["group"].(map[string]any)["name"] != "Fixture group" {
+		t.Fatalf("strangers = %v", r.strangers)
 	}
 	voice := r.inbound[2]
 	media := voice["media"].(map[string]any)

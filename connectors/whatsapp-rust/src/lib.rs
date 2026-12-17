@@ -52,6 +52,8 @@ pub fn capabilities() -> Capabilities {
     c.pairing = Some(vec!["qr".into(), "code".into()]);
     c.read_receipts = Some(true);
     c.groups = Some(true);
+    c.strangers = Some(true);
+    c.leave_groups = Some(true);
     c
 }
 
@@ -90,6 +92,8 @@ struct Inner {
     groups: OnceLock<GroupSettings>,
     /// Group subjects by chat, looked up once per group.
     group_names: Mutex<HashMap<String, Option<String>>>,
+    /// Groups last told to the relay as requests, and when.
+    groups_told: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// The connector. One instance per configured WhatsApp account.
@@ -135,6 +139,28 @@ impl WhatsAppConnector {
             Err(Drop::NotAllowed) => {
                 warn!("whatsapp-rust: ignored a message from a number that is not allowed");
                 ctx.events.audit(AuditEvent::new("whatsapp-not-allowed")).await;
+                // A request for the owner; an invite code as the message lets the sender in.
+                if !origin.phone.is_empty() {
+                    let mut s = relay_connector::Stranger::new(origin.chat.clone(), origin.phone.clone());
+                    s.sender_name = (!origin.push_name.is_empty()).then(|| origin.push_name.clone());
+                    let text = mapping::text_of(base(raw)).0;
+                    s.preview = (!text.is_empty()).then(|| text.chars().take(200).collect());
+                    if let Ok(r) = ctx.events.stranger(s).await
+                        && r.allowed
+                        && let Some(reply) = r.reply
+                    {
+                        let _ = self.send(&origin.chat, text_message(&reply, None, &origin.chat)).await;
+                    }
+                }
+                return Ok(false);
+            }
+            Err(Drop::Group) => {
+                // Groups are off: the group is a request, once in a while.
+                if self.group_due(&origin.chat) {
+                    let mut s = relay_connector::Stranger::new(origin.chat.clone(), origin.phone.clone());
+                    s.group = Some(relay_connector::Group::named(self.group_name(&origin.chat).await));
+                    let _ = ctx.events.stranger(s).await;
+                }
                 return Ok(false);
             }
             Err(_) => return Ok(false),
@@ -191,6 +217,22 @@ impl WhatsAppConnector {
                 Err(e)
             }
         }
+    }
+
+    /// Whether to tell the relay about this group again (at most every ten minutes).
+    fn group_due(&self, chat: &str) -> bool {
+        let now = std::time::Instant::now();
+        self.inner
+            .groups_told
+            .lock()
+            .map(|mut t| match t.get(chat) {
+                Some(at) if now.duration_since(*at) < std::time::Duration::from_secs(600) => false,
+                _ => {
+                    t.insert(chat.to_string(), now);
+                    true
+                }
+            })
+            .unwrap_or(false)
     }
 
     /// A group's subject, asked once per group ("Fixture group" in conformance mode).
@@ -766,6 +808,14 @@ impl Connector for WhatsAppConnector {
                     whatsapp_rust::features::ChatActivity::Idle
                 };
                 let _ = client.chatstate().send(&jid, state).await;
+                Ok(CommandResult::Empty)
+            }
+            Command::LeaveGroup(c) => {
+                if self.inner.fake.load(Ordering::SeqCst) {
+                    return Ok(CommandResult::Empty);
+                }
+                let jid = parse_jid(&c.chat)?;
+                self.client()?.groups().leave(jid).await.map_err(failed)?;
                 Ok(CommandResult::Empty)
             }
             Command::Health => Ok(CommandResult::Health(Health::new(

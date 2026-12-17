@@ -195,6 +195,13 @@ func (w *whatsApp) groupName(ctx context.Context, chat types.JID) string {
 	return name
 }
 
+func (w *whatsApp) leaveGroup(ctx context.Context, chat types.JID) error {
+	if w.client == nil {
+		return errNotConnected()
+	}
+	return w.client.LeaveGroup(ctx, chat)
+}
+
 func (w *whatsApp) ownJIDs() []types.JID {
 	own := []types.JID{w.client.Store.LID}
 	if w.client.Store.ID != nil {
