@@ -5,6 +5,8 @@
     "capabilities.json",
     "inbound.params.json",
     "inbound.result.json",
+    "stranger.params.json",
+    "stranger.result.json",
     "answer.params.json",
     "answer.result.json",
     "status.params.json",
@@ -25,9 +27,10 @@
     "typing.params.json",
     "media.download.params.json",
     "media.download.result.json",
+    "group.leave.params.json",
     "health.result.json",
     "test.simulateInbound.params.json",
     "test.simulateInbound.result.json"
   ],
-  "protocol": "1.1"
+  "protocol": "1.2"
 }

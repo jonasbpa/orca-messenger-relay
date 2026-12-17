@@ -128,6 +128,9 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/settings", axum::routing::put(edit_settings))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
+        .route("/v1/connectors/{id}/invites", post(new_invite))
+        .route("/v1/connectors/{id}/invites/{invite}", axum::routing::delete(drop_invite))
+        .route("/v1/connectors/{id}/requests", axum::routing::put(mark_request))
         .route("/v1/outbox", get(outbox))
         .route("/v1/outbox/{id}/done", post(outbox_done))
         .route("/v1/test", post(test_message))
@@ -425,6 +428,23 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
                 v["groupsSupported"] = json!(s.caps.groups == Some(true));
                 let seen = h.seen_groups.lock().map(|g| g.clone()).unwrap_or_default();
                 v["seenGroups"] = json!(seen);
+                v["account"] = json!(s.info.as_ref().and_then(|i| i.account.clone()));
+                v["strangersSupported"] = json!(s.caps.strangers == Some(true));
+                v["leaveGroupsSupported"] = json!(s.caps.leave_groups == Some(true));
+                let requests = h.requests.lock().map(|r| r.clone()).unwrap_or_default();
+                v["requests"] = json!(requests);
+                let now = relay_core::time::now_ms();
+                let invites: Vec<Value> = h
+                    .invites
+                    .lock()
+                    .map(|i| i.iter().filter(|i| i.expires > now).map(invite_view).collect())
+                    .unwrap_or_default();
+                v["invites"] = json!(invites);
+            }
+            if let Some(d) = crate::core::auto_leave(c) {
+                v["autoLeaveMinutes"] = json!(d.as_secs() / 60);
+            } else {
+                v["autoLeaveMinutes"] = Value::Null;
             }
             v
         })
@@ -584,6 +604,133 @@ async fn pairing(
         body["qr"] = json!({"size": size, "path": path});
     }
     Ok(Json(body))
+}
+
+/// An invite as the API lists it: never its code.
+fn invite_view(i: &crate::requests::Invite) -> Value {
+    json!({
+        "id": &i.hash[..12],
+        "hint": i.hint,
+        "created": relay_core::time::iso_ms(i.created),
+        "expires": relay_core::time::iso_ms(i.expires),
+    })
+}
+
+/// A one-time invite for a connector. The code is in this answer only (kept as its hash), with
+/// the link that carries it when the connector named its account: `t.me/<bot>?start=<code>` on
+/// Telegram, `wa.me/<number>?text=<code>` on WhatsApp.
+async fn new_invite(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let hours = if body.is_empty() { None } else { parse_json(&body)?.get("hours").and_then(Value::as_u64) };
+    let ttl =
+        hours.map(|h| h.clamp(1, 24 * 30) as i64 * 3600 * 1000).unwrap_or(crate::requests::INVITE_TTL_MS);
+    let code = crate::requests::new_code()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = relay_core::time::now_ms();
+    let invite = crate::requests::Invite {
+        hash: crate::requests::hash(&code),
+        hint: code[code.len() - 4..].to_string(),
+        created: now,
+        expires: now + ttl,
+    };
+    {
+        let mut list =
+            handle.invites.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "busy".into()))?;
+        list.retain(|i| i.expires > now);
+        if list.len() >= crate::requests::MAX_INVITES {
+            return Err(ApiError(StatusCode::CONFLICT, "too many open invites: revoke one first".into()));
+        }
+        list.push(invite.clone());
+    }
+    core.save_invites(&handle);
+    core.audit.write("relay-invite-made", json!({"connector": id}));
+    let account = handle.snapshot().info.and_then(|i| i.account);
+    let link = match (handle.config.channel.as_str(), account.as_deref()) {
+        ("telegram", Some(a)) => Some(format!("https://t.me/{}?start={code}", a.trim_start_matches('@'))),
+        ("whatsapp", Some(a)) if a.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(format!("https://wa.me/{a}?text={code}"))
+        }
+        _ => None,
+    };
+    let mut out = json!({"ok": true, "code": code, "invite": invite_view(&invite), "link": link});
+    if let Some((size, path)) = link.as_deref().and_then(qr_path) {
+        out["qr"] = json!({"size": size, "path": path});
+    }
+    Ok(Json(out))
+}
+
+async fn drop_invite(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath((id, invite)): UrlPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let removed = handle
+        .invites
+        .lock()
+        .map(|mut l| {
+            let before = l.len();
+            l.retain(|i| !i.hash.starts_with(&invite) || invite.len() < 8);
+            before != l.len()
+        })
+        .unwrap_or(false);
+    if !removed {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such invite".into()));
+    }
+    core.save_invites(&handle);
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Ignores a request (it stays, quiet), takes the ignore back, or forgets it:
+/// `{ kind, id, ignored? , forget? }`.
+async fn mark_request(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let body = parse_json(&body)?;
+    let (Some(kind), Some(who)) =
+        (body.get("kind").and_then(Value::as_str), body.get("id").and_then(Value::as_str))
+    else {
+        return Err(bad("expected {kind, id, ignored?, forget?}"));
+    };
+    let found = handle
+        .requests
+        .lock()
+        .map(|mut l| {
+            if body.get("forget").and_then(Value::as_bool) == Some(true) {
+                let before = l.len();
+                l.retain(|r| !(r.kind == kind && r.id == who));
+                return before != l.len();
+            }
+            match l.iter_mut().find(|r| r.kind == kind && r.id == who) {
+                Some(r) => {
+                    r.ignored = body.get("ignored").and_then(Value::as_bool).unwrap_or(true);
+                    true
+                }
+                None => false,
+            }
+        })
+        .unwrap_or(false);
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such request".into()));
+    }
+    core.save_requests(&handle);
+    core.publish(json!({"type": "request", "connector": id, "kind": kind}));
+    Ok(Json(json!({"ok": true})))
 }
 
 /// How messages reach the bot now: `webhook`, `outbox` (the Orca plugin hands them over as

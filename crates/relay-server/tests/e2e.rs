@@ -1191,3 +1191,117 @@ async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
     assert_eq!(items[0]["channel"], "relay-test");
     relay.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_become_requests_and_an_invite_lets_one_in() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-strangers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("relay.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "state_dir = \"state\"\nbot_name = \"Nova\"\n[api]\nlisten = \"127.0.0.1:{port}\"\ntoken = \"{TOKEN}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n[connector.settings]\ntoken = \"{BOT_TOKEN}\"\nallowed = [\"42\"]\n"
+        ),
+    )
+    .unwrap();
+    let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let mock = Arc::new(Mock::default());
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
+        std::future::pending(),
+    ));
+    let base = format!("http://127.0.0.1:{port}");
+    wait_healthy(&base).await;
+    let client = reqwest::Client::new();
+    let list = || async {
+        let v: Value = client
+            .get(format!("{base}/v1/connectors"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["connectors"][0].clone()
+    };
+    let sink = mock.sink();
+
+    // A stranger writes: a request with a short preview, nothing for the bot.
+    let mut s = relay_connector::Stranger::new("7", "7");
+    s.sender_name = Some("Ana".into());
+    s.username = Some("ana".into());
+    s.preview = Some("hello, can I use this?".into());
+    let r = sink.stranger(s.clone()).await.unwrap();
+    assert!(!r.allowed);
+    sink.stranger(s).await.unwrap();
+    let mut g = relay_connector::Stranger::new("-100", "9");
+    g.group = Some(relay_connector::Group::named(Some("Spam".into())));
+    sink.stranger(g).await.unwrap();
+    let c = list().await;
+    let reqs = c["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["kind"], "person");
+    assert_eq!(reqs[0]["username"], "ana");
+    assert_eq!(reqs[0]["count"], 2);
+    assert_eq!(reqs[1]["kind"], "group");
+    assert_eq!(reqs[1]["name"], "Spam");
+    assert_eq!(c["autoLeaveMinutes"], 10);
+
+    // Ignored, it stays quiet; the bot's token cannot touch it.
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram/requests"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"kind": "person", "id": "7"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram/requests"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"kind": "person", "id": "7", "ignored": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(list().await["requests"][0]["ignored"], true);
+
+    // An invite: its code goes out once, only its hint is listed after.
+    let res: Value = client
+        .post(format!("{base}/v1/connectors/telegram/invites"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = res["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 12);
+    let invites = list().await["invites"].clone();
+    assert_eq!(invites.as_array().unwrap().len(), 1);
+    assert!(!invites.to_string().contains(&code));
+    // A wrong code does nothing; the right one lets the sender in and restarts the relay.
+    let mut wrong = relay_connector::Stranger::new("8", "8");
+    wrong.start = Some("WRONGCODE123".into());
+    assert!(!sink.stranger(wrong).await.unwrap().allowed);
+    let mut right = relay_connector::Stranger::new("8", "8");
+    right.start = Some(code.clone());
+    let r = sink.stranger(right).await.unwrap();
+    assert!(r.allowed);
+    assert_eq!(r.reply.as_deref(), Some("Welcome! You can now write to Nova."));
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Restart);
+    let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "8"]);
+    assert!(
+        !std::fs::read_to_string(dir.join("state").join("audit.jsonl")).unwrap_or_default().contains(&code)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

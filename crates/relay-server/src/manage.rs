@@ -76,6 +76,10 @@ pub struct Edit {
     pub allowed_groups: Option<Vec<String>>,
     /// Who may talk in those groups: `allowed` (the senders in `allowed`) or `anyone`.
     pub group_senders: Option<String>,
+    /// Leave groups the owner has not allowed after a while (`autoLeave`), and after how many
+    /// minutes (`autoLeaveMinutes`, 1 to 10080).
+    pub auto_leave: Option<bool>,
+    pub auto_leave_minutes: Option<u64>,
     /// Adding a connector of your own (instead of `preset`): the channel it serves...
     pub channel: Option<String>,
     /// ...and the program that runs it, with its arguments. The API takes these two only with
@@ -377,6 +381,15 @@ pub fn apply(
     }
     if let Some(g) = &edit.group_senders {
         set_setting(table, "groupSenders", g.as_str().into())?;
+    }
+    if let Some(on) = edit.auto_leave {
+        set_setting(table, "autoLeave", on.into())?;
+    }
+    if let Some(m) = edit.auto_leave_minutes {
+        if !(1..=7 * 24 * 60).contains(&m) {
+            return Err(invalid("autoLeaveMinutes: 1 to 10080"));
+        }
+        set_setting(table, "autoLeaveMinutes", (m as i64).into())?;
     }
     Ok(doc.to_string())
 }

@@ -26,7 +26,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 ```jsonc
 // relay → connector
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-  "protocol":"1.1",
+  "protocol":"1.2",
   "relay":{"version":"2.0.0"},
   "instance":"whatsapp",                         // connector id from the config
   "stateDir":"/abs/data/connectors/whatsapp",    // the connector's own files (session keys)
@@ -37,7 +37,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 
 // connector → relay
 {"jsonrpc":"2.0","id":1,"result":{
-  "protocol":"1.1",
+  "protocol":"1.2",
   "connector":{"kind":"whatsmeow","platform":"whatsapp","version":"0.1.0"},
   "capabilities":{ /* see Capabilities */ }}}
 ```
@@ -64,7 +64,9 @@ Every field is optional; a missing capability means unsupported. The relay refus
   "questions": {"buttons": false, "polls": {"maxOptions": 10, "multi": true}, "forceReply": false},
   "pairing": ["qr", "code"],
   "readReceipts": true,
-  "groups": true              // 1.1: forwards group messages when settings.groups is on
+  "groups": true,             // 1.1: forwards group messages when settings.groups is on
+  "strangers": true,          // 1.2: sends `stranger` instead of only dropping strangers
+  "leaveGroups": true         // 1.2: implements `group.leave`
 }
 ```
 
@@ -102,6 +104,21 @@ Media: either `path` (already written inside `inboxDir`), or `ref` (the relay ca
 Only private chats with allowed senders are sent. Broadcasts, statuses, the connector's own echoes and other bots are dropped by the connector; the relay checks the allowlist again.
 
 **Groups (1.1).** A connector that advertises `groups` and has `settings.groups` set to `mentions` or `all` sends the messages of every group it is in, whoever wrote them, with `group` and `mentioned`: the relay applies `allowedGroups` and `groupSenders`, keeps a list of the groups it saw for the owner, and answers `{"accepted":false}` for what it does not forward (not an error: tell the group nothing). `mentioned` is true when the message names the bot (an @mention, or a reply to one of the bot's messages). Media of group messages the relay cannot forward need not be downloaded: a connector may skip it for groups outside `allowedGroups`, and, with `mentions`, for messages that do not mention the bot. A connector without `groups`, or with `settings.groups` off or missing, drops group messages as before.
+
+### `stranger` (request, 1.2)
+
+A connector that advertises `strangers` sends it when someone writes to the bot whom it does not forward: a sender not in `settings.allowed` (in a private chat), or a group message it drops (groups off, or the bot added to a group). The relay never forwards it to the bot; it keeps the sender or the group as a request the owner allows or ignores, and an invite code can let the sender in.
+
+```jsonc
+{"jsonrpc":"2.0","id":8,"method":"stranger","params":{
+  "chat":"7","sender":"7","senderName":"Ana","username":"ana",
+  "preview":"hello, can I use this?",   // at most 200 characters, untrusted
+  "start":"Kx2...",                     // Telegram: the payload of /start <payload>
+  "group":{"name":"Team"}}}             // a group: `chat` is the group
+→ {"jsonrpc":"2.0","id":8,"result":{"allowed":true,"reply":"Welcome! You can now write to Nova."}}
+```
+
+With `allowed`, the connector sends `reply` (if any) to `chat` and forwards the sender's next messages (the relay restarts the connector with the sender in `settings.allowed`). Otherwise it stays quiet, or says what it always said (Telegram: the sender's user ID). A connector account name for the owner goes in `initialize`'s `connector.account` (1.2: a Telegram `@username`, a WhatsApp number), which the relay uses to build invite links.
 
 ### `answer` (request)
 
@@ -143,6 +160,7 @@ All requests; the result is `{}` unless shown. `chat` is the platform chat ID fr
 | `react` | `chat, messageId, emoji` (`""` removes) | `{}` |
 | `typing` | `chat, on` | `{}` |
 | `media.download` | `chat, messageId, ref, mime, fileName?` | `{path}` |
+| `group.leave` (1.2, capability `leaveGroups`) | `chat` | `{}`: the bot leaves the group |
 | `health` | | `{connected, loggedIn, detail?}` |
 | `shutdown` | | `{}` |
 

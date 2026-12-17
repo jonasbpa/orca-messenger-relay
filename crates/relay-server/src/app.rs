@@ -84,6 +84,7 @@ pub async fn run(
         }
     });
     core.start_connectors().await;
+    core.rearm_leaves();
     core.replay();
     core.listen();
 

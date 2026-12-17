@@ -50,6 +50,13 @@
             "null"
           ]
         },
+        "leaveGroups": {
+          "description": "(1.2) Can leave a group (`group.leave`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "location": {
           "anyOf": [
             {
@@ -107,6 +114,13 @@
             }
           ]
         },
+        "strangers": {
+          "description": "(1.2) Sends `stranger` for messages from senders not in `settings.allowed`, and for group\nmessages it does not forward, instead of only dropping them.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "text": {
           "anyOf": [
             {
@@ -138,6 +152,13 @@
     },
     "ConnectorInfo": {
       "properties": {
+        "account": {
+          "description": "(1.2) The account the connector runs as, to show its owner: a Telegram bot's\n`@username`, a WhatsApp phone number (digits).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "description": "Implementation, e.g. `telegram`, `whatsmeow`, `baileys`.",
           "type": "string"

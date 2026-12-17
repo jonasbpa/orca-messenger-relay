@@ -161,6 +161,13 @@
         "null"
       ]
     },
+    "leaveGroups": {
+      "description": "(1.2) Can leave a group (`group.leave`).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "location": {
       "anyOf": [
         {
@@ -216,6 +223,13 @@
         {
           "type": "null"
         }
+      ]
+    },
+    "strangers": {
+      "description": "(1.2) Sends `stranger` for messages from senders not in `settings.allowed`, and for group\nmessages it does not forward, instead of only dropping them.",
+      "type": [
+        "boolean",
+        "null"
       ]
     },
     "text": {

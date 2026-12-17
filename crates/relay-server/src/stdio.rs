@@ -276,6 +276,11 @@ async fn serve(ctx: &ConnectorContext, method: &str, params: Value) -> Result<Va
                 .map_err(|e| ConnectorError::invalid(format!("inbound: {e}")))?;
             to_value(ctx.events.inbound(message).await)
         }
+        "stranger" => {
+            let stranger: relay_connector::Stranger = serde_json::from_value(params)
+                .map_err(|e| ConnectorError::invalid(format!("stranger: {e}")))?;
+            to_value(ctx.events.stranger(stranger).await)
+        }
         "answer" => {
             let answer: Answer = serde_json::from_value(params)
                 .map_err(|e| ConnectorError::invalid(format!("answer: {e}")))?;

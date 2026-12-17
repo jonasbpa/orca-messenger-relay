@@ -146,9 +146,12 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
 | `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
-| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
+| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, autoLeave?, autoLeaveMinutes?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
 | `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
 | `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey? }` | `{ ok, restarting }`, likewise |
+| `POST /v1/connectors/{id}/invites` | admin token only; `{ hours? }` (1 to 720, default 24) | `{ ok, code, invite, link?, qr? }`: a one-time code (its only appearance; the relay keeps its SHA-256), the `t.me/<bot>?start=<code>` or `wa.me/<number>?text=<code>` link when the connector named its account, and the link's QR code (see [Requests and invites](#requests-and-invites)) |
+| `DELETE /v1/connectors/{id}/invites/{invite}` | admin token only | `{ ok }`: revokes an open invite by the `id` `GET /v1/connectors` lists |
+| `PUT /v1/connectors/{id}/requests` | admin token only; `{ kind, id, ignored?, forget? }` | `{ ok }`: ignores a request (`ignored: false` takes it back) or forgets it |
 | `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for the Orca plugin (see [The outbox](#the-outbox)) |
 | `POST /v1/outbox/{id}/done` | admin token only | `{ ok }`; `404` when no batch has that ID |
 | `POST /v1/test` | admin token only | `{ ok, via }`: a test message through the path messages take now (`webhook` or `outbox`); `502` when the webhook refuses it |
@@ -238,6 +241,14 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 `PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set). A setting decided by a `RELAY_*` variable is refused with `409`.
 
 `GET /v1/events` streams what changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line: `{"type":"connector","id","state","detail","pairing","started"}`, `{"type":"webhook","delivered","at"}`, `{"type":"group","connector","id"}` (a group the relay had not seen), `{"type":"lagged","missed"}` (the client read too slowly and missed events) and `{"type":"stopping","restart"}`, after which the stream ends (a client reconnects; a local relay has a new session token after a restart). A comment line every 15 s keeps the connection open.
+
+### Requests and invites
+
+A connector that advertises `strangers` (protocol 1.2) tells the relay about people it does not forward (senders not in `allowed`) and groups it drops; the relay also notes the groups of group messages it does not allow. None of it reaches the bot: each becomes a request in `GET /v1/connectors` (`requests`: `kind` `person` or `group`, `id`, `name`, `username`, `preview` (the start of the latest message, at most 120 characters, untrusted), `firstSeen`, `lastSeen`, `count`, `ignored`, `left`). The owner allows one by adding it to `allowed` or `allowedGroups`, or ignores it. Requests are capped (100 per connector, 30 new an hour), so nobody can fill the disk.
+
+An invite (`POST /v1/connectors/{id}/invites`) is a one-time code that lets its holder in: opening `t.me/<bot>?start=<code>` on Telegram, or sending the code as the first message on WhatsApp (`wa.me/<number>?text=<code>`). The relay adds the sender to `allowed` in `relay.toml`, answers with a welcome and restarts. Codes expire (24 hours by default), at most 20 are open, and only their SHA-256 is stored, never logged.
+
+**Auto-leave.** With `autoLeave` (connector setting; on by default for Telegram) and a connector that advertises `leaveGroups`, the bot leaves a group the owner has not allowed `autoLeaveMinutes` (default 10) after the group first showed up. `PUT /v1/connectors/{id}` takes `autoLeave` and `autoLeaveMinutes`.
 
 ### The outbox
 

@@ -75,10 +75,22 @@ pub struct Handle {
     pub state: RwLock<HandleState>,
     /// Groups messages came from (also ones not allowed), newest first; kept in the database.
     pub seen_groups: Mutex<Vec<SeenGroup>>,
+    /// People and groups the bot does not talk to yet (see `requests.rs`); kept in the database.
+    pub requests: Mutex<Vec<crate::requests::Request>>,
+    /// Open invites (code hashes); kept in the database.
+    pub invites: Mutex<Vec<crate::requests::Invite>>,
 }
 
 fn seen_groups_key(id: &str) -> String {
     format!("relay:groups:{id}")
+}
+
+pub(crate) fn requests_key(id: &str) -> String {
+    format!("relay:requests:{id}")
+}
+
+pub(crate) fn invites_key(id: &str) -> String {
+    format!("relay:invites:{id}")
 }
 
 impl Handle {
@@ -189,6 +201,17 @@ impl Core {
                 .flatten()
                 .and_then(|v| serde_json::from_str(&v).ok())
                 .unwrap_or_default();
+            let load = |key: String| store.get_kv(&key).ok().flatten();
+            let mut requests: Vec<crate::requests::Request> =
+                load(requests_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+            // Those the owner allowed since are no longer requests.
+            let (allowed, groups) = (c.allowed(), c.groups());
+            requests.retain(|r| match r.kind.as_str() {
+                "person" => !allowed.contains(&r.id),
+                _ => !groups.allowed.contains(&r.id),
+            });
+            let invites =
+                load(invites_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
             handles.push(Arc::new(Handle {
                 allowed: c.allowed(),
                 groups: c.groups(),
@@ -196,6 +219,8 @@ impl Core {
                 connector,
                 state: RwLock::new(HandleState::default()),
                 seen_groups: Mutex::new(seen),
+                requests: Mutex::new(requests),
+                invites: Mutex::new(invites),
             }));
         }
         let audit = Audit::new(&config.state_dir);
@@ -439,6 +464,10 @@ impl Core {
                 let result = self.accept(&handle, message);
                 let _ = reply.send(result);
             }
+            Event::Stranger { stranger, reply } => {
+                let result = self.stranger(&handle, stranger);
+                let _ = reply.send(Ok(result));
+            }
             Event::Answer { answer, reply } => {
                 let result = self.answer(&handle, answer);
                 let _ = reply.send(Ok(result));
@@ -544,7 +573,7 @@ impl Core {
     /// Whether a group message goes to the bot: groups are on, the group is allowed, the sender
     /// may talk there and, with `mentions`, the bot was mentioned or replied to. Every group is
     /// remembered, so the owner can allow it from the panel.
-    fn group_message_allowed(&self, handle: &Handle, message: &Inbound) -> bool {
+    fn group_message_allowed(self: &Arc<Self>, handle: &Arc<Handle>, message: &Inbound) -> bool {
         let name = message.group.as_ref().and_then(|g| g.name.clone());
         self.remember_group(handle, &message.chat, name);
         let policy = &handle.groups;
@@ -554,6 +583,18 @@ impl Core {
             && (policy.mode == GroupMode::All || message.mentioned);
         if !ok {
             debug!("connector {}: a group message was not for the bot", handle.config.id);
+        }
+        if !policy.allowed.iter().any(|g| g == &message.chat) {
+            // A group the owner has not allowed: a request (with its name, no message content).
+            self.request(
+                handle,
+                crate::requests::Seen {
+                    kind: "group",
+                    id: message.chat.clone(),
+                    name: message.group.as_ref().and_then(|g| g.name.clone()),
+                    ..Default::default()
+                },
+            );
         }
         ok
     }
@@ -663,5 +704,211 @@ impl Core {
         if let Err(e) = handle.call(Command::SendText(cmd)).await {
             warn!("could not tell the owner: {e}");
         }
+    }
+}
+
+/// How long a group the owner has not allowed may keep the bot before it leaves, if at all:
+/// `autoLeave` in the connector's settings (on by default for Telegram) and
+/// `autoLeaveMinutes` (10 by default).
+pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
+    let on = c.settings.get("autoLeave").and_then(serde_json::Value::as_bool).unwrap_or(c.kind == "telegram");
+    let minutes = c
+        .settings
+        .get("autoLeaveMinutes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 7 * 24 * 60);
+    on.then(|| std::time::Duration::from_secs(minutes * 60))
+}
+
+impl Core {
+    /// Someone a connector does not forward: an invite code lets them in, else a request.
+    pub(crate) fn stranger(
+        self: &Arc<Self>,
+        handle: &Arc<Handle>,
+        s: relay_connector::Stranger,
+    ) -> relay_connector::StrangerResult {
+        use crate::requests::{Seen, preview, redeem};
+        let mut result = relay_connector::StrangerResult::default();
+        let now = relay_core::time::now_ms();
+        if s.group.is_none() {
+            // Telegram: `/start <code>`; WhatsApp: the code as the message.
+            let code = s.start.clone().or_else(|| s.preview.clone()).map(|c| c.trim().to_string());
+            if let Some(code) = code.filter(|c| (8..=64).contains(&c.len()) && !c.contains(' ')) {
+                let redeemed = handle.invites.lock().map(|mut i| redeem(&mut i, &code, now)).unwrap_or(false);
+                if redeemed {
+                    self.save_invites(handle);
+                    self.let_in(handle, s.sender.clone());
+                    result.allowed = true;
+                    result.reply = Some(format!("Welcome! You can now write to {}.", self.config.bot_name));
+                    return result;
+                }
+            }
+        }
+        let seen = match &s.group {
+            Some(g) => Seen { kind: "group", id: s.chat.clone(), name: g.name.clone(), ..Seen::default() },
+            None => Seen {
+                kind: "person",
+                id: s.sender.clone(),
+                name: s.sender_name.clone(),
+                username: s.username.clone(),
+                preview: s.preview.as_deref().and_then(preview),
+            },
+        };
+        self.request(handle, seen);
+        result
+    }
+
+    /// Records a request (unless the owner ignored it) and arms auto-leave for a new group.
+    pub(crate) fn request(self: &Arc<Self>, handle: &Arc<Handle>, seen: crate::requests::Seen) {
+        let now = relay_core::time::now_ms();
+        let (kind, id) = (seen.kind, seen.id.clone());
+        let recorded = match handle.requests.lock() {
+            Ok(mut list) => crate::requests::record(&mut list, seen, now),
+            Err(_) => return,
+        };
+        if recorded.save {
+            self.save_requests(handle);
+        }
+        if recorded.new {
+            self.publish(json!({"type": "request", "connector": handle.config.id, "kind": kind}));
+            self.audit.write("relay-request", json!({"connector": handle.config.id, "kind": kind}));
+            if kind == "group" {
+                self.arm_leave(handle, id, now);
+            }
+        }
+    }
+
+    pub(crate) fn save_requests(&self, handle: &Handle) {
+        if let Ok(list) = handle.requests.lock()
+            && let Ok(v) = serde_json::to_string(&*list)
+        {
+            let _ = self.store.set_kv(&requests_key(&handle.config.id), &v);
+        }
+    }
+
+    pub(crate) fn save_invites(&self, handle: &Handle) {
+        if let Ok(list) = handle.invites.lock()
+            && let Ok(v) = serde_json::to_string(&*list)
+        {
+            let _ = self.store.set_kv(&invites_key(&handle.config.id), &v);
+        }
+    }
+
+    /// Adds an invited sender to the connector's allowlist in relay.toml, then restarts (in a
+    /// moment, so the connector can send its welcome first).
+    fn let_in(self: &Arc<Self>, handle: &Arc<Handle>, sender: String) {
+        if let Ok(mut list) = handle.requests.lock() {
+            list.retain(|r| !(r.kind == "person" && r.id == sender));
+        }
+        self.save_requests(handle);
+        self.audit.write("relay-invite-used", json!({"connector": handle.config.id}));
+        let core = self.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let _one = core.edit_lock.lock().await;
+            let mut allowed = handle.allowed.clone();
+            if !allowed.contains(&sender) {
+                allowed.push(sender);
+            }
+            let edit = crate::manage::Edit { allowed: Some(allowed), ..Default::default() };
+            match crate::manage::write(&core.config, &handle.config.id, &edit) {
+                Ok(()) => core.request_restart(),
+                Err(e) => {
+                    warn!("connector {}: could not add an invited sender: {}", handle.config.id, e.message())
+                }
+            }
+        });
+    }
+
+    /// After the grace time, leaves a group the owner has not allowed (if the connector can).
+    fn arm_leave(self: &Arc<Self>, handle: &Arc<Handle>, chat: String, first_seen: i64) {
+        let Some(grace) = auto_leave(&handle.config) else { return };
+        let wait = (first_seen + grace.as_millis() as i64 - relay_core::time::now_ms()).max(0) as u64;
+        let core = self.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_millis(wait);
+            while tokio::time::Instant::now() < until {
+                if core.stopping() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(wait.min(1000))).await;
+            }
+            if core.stopping() || handle.groups.allowed.iter().any(|g| g == &chat) {
+                return;
+            }
+            let pending = handle
+                .requests
+                .lock()
+                .map(|l| l.iter().any(|r| r.kind == "group" && r.id == chat && !r.left))
+                .unwrap_or(false);
+            if !pending || handle.caps().leave_groups != Some(true) {
+                return;
+            }
+            match handle.call(Command::LeaveGroup(relay_connector::LeaveGroup::new(chat.clone()))).await {
+                Ok(_) => {
+                    info!("connector {}: left a group the owner has not allowed", handle.config.id);
+                    if let Ok(mut l) = handle.requests.lock()
+                        && let Some(r) = l.iter_mut().find(|r| r.kind == "group" && r.id == chat)
+                    {
+                        r.left = true;
+                    }
+                    core.save_requests(&handle);
+                    core.audit.write("relay-group-left", json!({"connector": handle.config.id}));
+                    core.publish(json!({"type": "request", "connector": handle.config.id, "kind": "group"}));
+                }
+                Err(e) => warn!("connector {}: could not leave a group: {e}", handle.config.id),
+            }
+        });
+    }
+
+    /// Arms auto-leave again for groups still waiting (a restart dropped their timers).
+    pub fn rearm_leaves(self: &Arc<Self>) {
+        for handle in &self.handles {
+            let pending: Vec<(String, i64)> = handle
+                .requests
+                .lock()
+                .map(|l| {
+                    l.iter()
+                        .filter(|r| r.kind == "group" && !r.left)
+                        .map(|r| (r.id.clone(), r.first_seen))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (chat, first) in pending {
+                if !handle.groups.allowed.iter().any(|g| g == &chat) {
+                    self.arm_leave(handle, chat, first);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::*;
+
+    fn conn(kind: &str, settings: serde_json::Value) -> ConnectorConfig {
+        ConnectorConfig {
+            id: "c".into(),
+            kind: kind.into(),
+            channel: "x".into(),
+            command: vec![],
+            settings,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn auto_leave_is_on_for_telegram_and_off_elsewhere_by_default() {
+        assert_eq!(auto_leave(&conn("telegram", json!({}))), Some(Duration::from_secs(600)));
+        assert_eq!(auto_leave(&conn("external", json!({}))), None);
+        assert_eq!(auto_leave(&conn("telegram", json!({"autoLeave": false}))), None);
+        assert_eq!(
+            auto_leave(&conn("external", json!({"autoLeave": true, "autoLeaveMinutes": 3}))),
+            Some(Duration::from_secs(180))
+        );
     }
 }

@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::ConnectorError;
 use crate::types::{
     Answer, AnswerResult, AuditEvent, Command, CommandResult, Inbound, InboundResult, InitializeParams,
-    InitializeResult, LogLine, Pairing, Status,
+    InitializeResult, LogLine, Pairing, Status, Stranger, StrangerResult,
 };
 
 /// A link between the relay and one messaging platform.
@@ -72,6 +72,11 @@ pub enum Event {
         message: Inbound,
         reply: oneshot::Sender<Result<InboundResult, ConnectorError>>,
     },
+    /// (1.2) Someone the connector does not forward wrote to the bot.
+    Stranger {
+        stranger: Stranger,
+        reply: oneshot::Sender<Result<StrangerResult, ConnectorError>>,
+    },
     /// A button tap or poll vote.
     Answer {
         answer: Answer,
@@ -127,6 +132,14 @@ impl EventSink {
         let (reply, rx) = oneshot::channel();
         self.send(Event::Inbound { message, reply }).await?;
         rx.await.map_err(|_| ConnectorError::failed("the relay dropped the message"))?
+    }
+
+    /// (1.2) Tells the relay about someone it does not forward; returns whether the relay let
+    /// them in (an invite) and what to reply.
+    pub async fn stranger(&self, stranger: Stranger) -> Result<StrangerResult, ConnectorError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Event::Stranger { stranger, reply }).await?;
+        rx.await.map_err(|_| ConnectorError::failed("the relay dropped the request"))?
     }
 
     /// Hands an answer to the relay and returns what to show.

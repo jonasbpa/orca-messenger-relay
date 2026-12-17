@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "(1.2) `stranger` result: `allowed` when the relay let the sender in (an invite code); the\nconnector then sends `reply`, if any, to the chat.",
+  "properties": {
+    "allowed": {
+      "type": "boolean"
+    },
+    "reply": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "allowed"
+  ],
+  "title": "StrangerResult",
+  "type": "object"
+}
