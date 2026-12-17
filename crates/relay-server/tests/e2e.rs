@@ -1252,6 +1252,19 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     assert_eq!(reqs[1]["kind"], "group");
     assert_eq!(reqs[1]["name"], "Spam");
     assert_eq!(c["autoLeaveMinutes"], 10);
+    assert!(c["contacts"]["7"].is_null());
+    assert_eq!(c["seenGroups"][0]["name"], "Spam");
+
+    let mut message = relay_connector::Inbound::new("profile-1", "42", "42", 1);
+    message.sender_name = Some("Alex".into());
+    message.sender_username = Some("alex".into());
+    sink.inbound(message.clone()).await.unwrap();
+    assert_eq!(list().await["contacts"]["42"], json!({"name": "Alex", "username": "alex"}));
+    message.id = "profile-2".into();
+    message.sender_name = Some("Alex Lee".into());
+    message.sender_username = None;
+    sink.inbound(message).await.unwrap();
+    assert_eq!(list().await["contacts"]["42"], json!({"name": "Alex Lee"}));
 
     // Ignored, it stays quiet; the bot's token cannot touch it.
     let res = client
@@ -1293,6 +1306,8 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     assert!(!sink.stranger(wrong).await.unwrap().allowed);
     let mut right = relay_connector::Stranger::new("8", "8");
     right.start = Some(code.clone());
+    right.sender_name = Some("Pat".into());
+    right.username = Some("pat".into());
     let r = sink.stranger(right).await.unwrap();
     assert!(r.allowed);
     assert_eq!(r.reply.as_deref(), Some("Welcome! You can now write to Nova."));
@@ -1300,6 +1315,12 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     assert_eq!(exit, relay_server::Exit::Restart);
     let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "8"]);
+    // Names seen are kept apart from relay.toml, by sender.
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Pat"));
+    let db = relay_store::Store::open(&dir.join("state").join("relay.db")).unwrap();
+    let saved: Value = serde_json::from_str(&db.get_kv("relay:contacts:telegram").unwrap().unwrap()).unwrap();
+    assert_eq!(saved["8"], json!({"name": "Pat", "username": "pat"}));
+    drop(db);
     assert!(
         !std::fs::read_to_string(dir.join("state").join("audit.jsonl")).unwrap_or_default().contains(&code)
     );

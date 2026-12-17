@@ -430,6 +430,9 @@ pub struct Inbound {
     pub sender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
+    /// (1.2) The sender's handle, when the platform has one (Telegram `username`, without `@`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_username: Option<String>,
     /// Epoch seconds.
     pub ts: i64,
     #[serde(default)]

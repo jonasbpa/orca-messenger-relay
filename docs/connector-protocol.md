@@ -84,6 +84,7 @@ An allowed message from the owner. The connector answers nothing to the platform
   "chat":"15551234567@s.whatsapp.net",   // platform chat id, passed back unchanged on sends
   "sender":"15551234567",         // the id the allowlist checks (phone digits, user id)
   "senderName":"Alex",
+  "senderUsername":"alex",        // 1.2, optional: the sender's handle (Telegram username, no @)
   "ts":1765190400,                // epoch seconds
   "text":"see this",              // text or caption, "" when none
   "kind":"image",                 // text | image | audio | document | sticker | location | contact | unknown

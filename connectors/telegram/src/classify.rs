@@ -302,6 +302,7 @@ pub fn classify_with(
     }
     let name = display_name(user);
     m.sender_name = (!name.is_empty()).then_some(name);
+    m.sender_username = user.username.clone().filter(|u| !u.is_empty());
     m.text = strip_bot_name(msg.text.as_deref().or(msg.caption.as_deref()).unwrap_or(""));
     m.edited = edited;
     if edited {

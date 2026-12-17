@@ -270,6 +270,13 @@
         "null"
       ]
     },
+    "senderUsername": {
+      "description": "(1.2) The sender's handle, when the platform has one (Telegram `username`, without `@`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "sticker": {
       "anyOf": [
         {

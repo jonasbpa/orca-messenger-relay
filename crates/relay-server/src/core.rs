@@ -79,6 +79,32 @@ pub struct Handle {
     pub requests: Mutex<Vec<crate::requests::Request>>,
     /// Open invites (code hashes); kept in the database.
     pub invites: Mutex<Vec<crate::requests::Invite>>,
+    /// Names and handles for allowed senders, kept in the database apart from relay.toml.
+    pub contacts: Mutex<std::collections::BTreeMap<String, Contact>>,
+}
+
+/// A sender's name as last seen.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl Contact {
+    fn from_seen(name: Option<&str>, username: Option<&str>) -> Option<Self> {
+        let clean =
+            |value: &str| value.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>();
+        let name = name.map(clean).filter(|value| !value.is_empty());
+        let username = username.map(clean).filter(|value| !value.is_empty());
+        (name.is_some() || username.is_some()).then_some(Self { name, username })
+    }
+}
+
+pub(crate) fn contacts_key(id: &str) -> String {
+    format!("relay:contacts:{id}")
 }
 
 fn seen_groups_key(id: &str) -> String {
@@ -195,17 +221,53 @@ impl Core {
                     )
                 })?
             };
-            let seen = store
-                .get_kv(&seen_groups_key(&c.id))
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_str(&v).ok())
-                .unwrap_or_default();
             let load = |key: String| store.get_kv(&key).ok().flatten();
+            let mut seen: Vec<SeenGroup> =
+                load(seen_groups_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+            let mut contacts: std::collections::BTreeMap<String, Contact> =
+                load(contacts_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
             let mut requests: Vec<crate::requests::Request> =
                 load(requests_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
-            // Those the owner allowed since are no longer requests.
+            // Carry names over before removing requests the owner has allowed.
             let (allowed, groups) = (c.allowed(), c.groups());
+            contacts.retain(|id, _| allowed.contains(id));
+            for request in &requests {
+                match request.kind.as_str() {
+                    "person" if allowed.contains(&request.id) => {
+                        if let Some(contact) =
+                            Contact::from_seen(request.name.as_deref(), request.username.as_deref())
+                        {
+                            contacts.entry(request.id.clone()).or_insert(contact);
+                        }
+                    }
+                    "group" if groups.allowed.contains(&request.id) && request.name.is_some() => {
+                        if let Some(group) = seen.iter_mut().find(|g| g.id == request.id) {
+                            if group.name.is_none() {
+                                group.name.clone_from(&request.name);
+                            }
+                        } else {
+                            seen.push(SeenGroup {
+                                id: request.id.clone(),
+                                name: request.name.clone(),
+                                last_seen: request.last_seen,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(value) = serde_json::to_string(&contacts) {
+                let key = contacts_key(&c.id);
+                if load(key.clone()).as_deref() != Some(&value) && !contacts.is_empty() {
+                    store.set_kv(&key, &value)?;
+                }
+            }
+            if let Ok(value) = serde_json::to_string(&seen) {
+                let key = seen_groups_key(&c.id);
+                if load(key.clone()).as_deref() != Some(&value) && !seen.is_empty() {
+                    store.set_kv(&key, &value)?;
+                }
+            }
             requests.retain(|r| match r.kind.as_str() {
                 "person" => !allowed.contains(&r.id),
                 _ => !groups.allowed.contains(&r.id),
@@ -213,14 +275,15 @@ impl Core {
             let invites =
                 load(invites_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
             handles.push(Arc::new(Handle {
-                allowed: c.allowed(),
-                groups: c.groups(),
+                allowed,
+                groups,
                 config: c.clone(),
                 connector,
                 state: RwLock::new(HandleState::default()),
                 seen_groups: Mutex::new(seen),
                 requests: Mutex::new(requests),
                 invites: Mutex::new(invites),
+                contacts: Mutex::new(contacts),
             }));
         }
         let audit = Audit::new(&config.state_dir);
@@ -540,6 +603,14 @@ impl Core {
         message: Inbound,
     ) -> Result<InboundResult, ConnectorError> {
         let channel = handle.config.channel.clone();
+        if handle.allowed.contains(&message.sender) {
+            self.remember_contact(
+                handle,
+                &message.sender,
+                message.sender_name.as_deref(),
+                message.sender_username.as_deref(),
+            );
+        }
         if message.group.is_some() {
             if !self.group_message_allowed(handle, &message) {
                 // Group chatter the bot does not take part in: nothing to forward, no error.
@@ -612,13 +683,20 @@ impl Core {
             }
             None => {
                 seen.insert(0, SeenGroup { id: id.to_string(), name, last_seen: now });
-                seen.truncate(SEEN_GROUPS);
-                self.publish(json!({"type": "group", "connector": handle.config.id, "id": id}));
+                let mut nearby = 0;
+                seen.retain(|g| {
+                    if handle.groups.allowed.contains(&g.id) {
+                        return true;
+                    }
+                    nearby += 1;
+                    nearby <= SEEN_GROUPS
+                });
                 true
             }
         };
         if changed && let Ok(v) = serde_json::to_string(&*seen) {
             let _ = self.store.set_kv(&seen_groups_key(&handle.config.id), &v);
+            self.publish(json!({"type": "group", "connector": handle.config.id, "id": id}));
         }
     }
 
@@ -731,12 +809,19 @@ impl Core {
         use crate::requests::{Seen, preview, redeem};
         let mut result = relay_connector::StrangerResult::default();
         let now = relay_core::time::now_ms();
+        if let Some(group) = &s.group {
+            self.remember_group(handle, &s.chat, group.name.clone());
+            if handle.groups.allowed.contains(&s.chat) {
+                return result;
+            }
+        }
         if s.group.is_none() {
             // Telegram: `/start <code>`; WhatsApp: the code as the message.
             let code = s.start.clone().or_else(|| s.preview.clone()).map(|c| c.trim().to_string());
             if let Some(code) = code.filter(|c| (8..=64).contains(&c.len()) && !c.contains(' ')) {
                 let redeemed = handle.invites.lock().map(|mut i| redeem(&mut i, &code, now)).unwrap_or(false);
                 if redeemed {
+                    self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
                     self.save_invites(handle);
                     self.let_in(handle, s.sender.clone());
                     result.allowed = true;
@@ -757,6 +842,30 @@ impl Core {
         };
         self.request(handle, seen);
         result
+    }
+
+    /// Keeps the name (and handle) a sender showed, when it changed. Writes only on a change.
+    fn remember_contact(&self, handle: &Handle, id: &str, name: Option<&str>, username: Option<&str>) {
+        let Some(next) = Contact::from_seen(name, username) else { return };
+        let Ok(mut map) = handle.contacts.lock() else { return };
+        let entry = map.get(id).cloned().unwrap_or_default();
+        let merged = Contact {
+            name: next.name.or(entry.name),
+            // Telegram supplies a complete user profile on each message.
+            username: if handle.config.kind == "telegram" {
+                next.username
+            } else {
+                next.username.or(entry.username)
+            },
+        };
+        if map.get(id) == Some(&merged) {
+            return;
+        }
+        map.insert(id.to_string(), merged);
+        if let Ok(v) = serde_json::to_string(&*map) {
+            let _ = self.store.set_kv(&contacts_key(&handle.config.id), &v);
+        }
+        self.publish(json!({"type": "contact", "connector": handle.config.id}));
     }
 
     /// Records a request (unless the owner ignored it) and arms auto-leave for a new group.

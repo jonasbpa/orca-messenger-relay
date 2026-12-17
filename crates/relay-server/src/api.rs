@@ -440,6 +440,14 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
                     .map(|i| i.iter().filter(|i| i.expires > now).map(invite_view).collect())
                     .unwrap_or_default();
                 v["invites"] = json!(invites);
+                if let Ok(contacts) = h.contacts.lock() {
+                    v["contacts"] = json!(
+                        contacts
+                            .iter()
+                            .filter(|(id, _)| h.allowed.contains(id))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    );
+                }
             }
             if let Some(d) = crate::core::auto_leave(c) {
                 v["autoLeaveMinutes"] = json!(d.as_secs() / 60);

@@ -78,6 +78,8 @@ pub fn record(list: &mut Vec<Request>, seen: Seen, now: i64) -> Recorded {
     if let Some(r) = list.iter_mut().find(|r| r.kind == seen.kind && r.id == seen.id) {
         r.last_seen = now;
         r.count = r.count.saturating_add(1);
+        let identity_changed = (seen.name.is_some() && seen.name != r.name)
+            || (seen.username.is_some() && seen.username != r.username);
         if seen.name.is_some() {
             r.name = seen.name;
         }
@@ -88,7 +90,7 @@ pub fn record(list: &mut Vec<Request>, seen: Seen, now: i64) -> Recorded {
             r.preview = seen.preview;
         }
         // The count is saved now and then, not on every message.
-        return Recorded { new: false, save: r.count % 10 == 1 };
+        return Recorded { new: false, save: identity_changed || r.count % 10 == 1 };
     }
     let hour_ago = now - 3600 * 1000;
     if list.iter().filter(|r| r.first_seen > hour_ago).count() >= NEW_PER_HOUR {
