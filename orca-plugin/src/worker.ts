@@ -40,6 +40,7 @@ import {
 import { pathsOf, realSys, type Sys } from './system'
 import { Mailer } from './mailer'
 import { webhookRequestMail } from './mailtext'
+import { statusItem, type BotRelay } from './status'
 import { listWebhooks } from './webhooks'
 
 /** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
@@ -192,7 +193,7 @@ class Relays {
     if (!reach) {
       if (!mine) return { focus: 'bot', bot, link: null, setup }
       // Set up by the plugin, not running now.
-      const link: LinkInfo = { url: `http://127.0.0.1:${mine.port}`, kind: 'local', mode: mine.mode, running: false }
+      const link: LinkInfo = { url: `http://127.0.0.1:${mine.port}`, kind: 'local', mode: mine.mode, running: false, stopped: !!mine.stopped }
       return { focus: 'bot', bot, link, relay: null, error: null, setup }
     }
     const ours = !!mine && reach.kind === 'local' && samePath(reach.instance?.configFile, mine.configFile)
@@ -275,7 +276,7 @@ class Relays {
   /** Relays the plugin runs inside Orca start with the worker. */
   async startAll(): Promise<void> {
     for (const [botId, m] of Object.entries(await this.managed())) {
-      if (m.mode !== 'orca') continue
+      if (m.mode !== 'orca' || m.stopped) continue
       try {
         await this.start(botId, m)
       } catch (err) {
@@ -294,30 +295,22 @@ class Relays {
   /** The status bar: how many bots' relays run, and whether a channel has a problem. */
   async refreshStatus(): Promise<void> {
     const live = (await instances(deps.sys)).filter((i) => i.orcaBotId)
-    const mine = Object.values(await this.managed())
-    const stopped = mine.filter((m) => !live.some((i) => samePath(i.configFile, m.configFile))).length
-    let problems = 0
-    const lines: string[] = []
+    const relays: BotRelay[] = []
     for (const inst of live) {
       try {
         const info = await connectors(deps.sys.fetch, inst.url, inst.token)
-        const bad = info.connectors.filter((c) => c.enabled && c.state && !['connected', 'starting'].includes(c.state))
-        problems += bad.length
-        lines.push(`${info.botName}: ${bad.length ? bad.map((c) => `${c.id} ${c.state}`).join(', ') : 'all channels fine'}`)
+        const bad = info.connectors.filter((c) => c.enabled && c.state && !['connected', 'starting'].includes(c.state)).map((c) => c.id)
+        relays.push(bad.length ? { bot: info.botName, state: 'issues', connectors: bad } : { bot: info.botName, state: 'healthy' })
       } catch {
-        problems++
-        lines.push(`${inst.botName}: not answering`)
+        relays.push({ bot: inst.botName, state: 'not answering' })
       }
     }
-    const tone = problems > 0 ? 'danger' : stopped > 0 ? 'warning' : live.length > 0 ? 'success' : 'neutral'
-    const text = `Relay ${live.length}${stopped ? ` · ${stopped} stopped` : ''}`
+    for (const [botId, m] of Object.entries(await this.managed())) {
+      if (live.some((i) => samePath(i.configFile, m.configFile))) continue
+      relays.push({ bot: m.botName ?? botId, state: m.stopped ? 'stopped' : 'not starting' })
+    }
     try {
-      await this.orca.host.call('statusBar.update', {
-        id: STATUS_ITEM,
-        text,
-        tone,
-        tooltip: lines.length ? lines.join('\n') : 'No relay serves a bot on this computer.'
-      })
+      await this.orca.host.call('statusBar.update', { id: STATUS_ITEM, ...statusItem(relays) })
     } catch {
       // Not in the desktop app.
     }
@@ -406,7 +399,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...Object.values(await relays.managed()).map((m) => m.port)
     ]
     const m = await createRelay(deps.sys, bin, bot, mode, taken)
-    await setRecord(orca, MANAGED, bot.id, m)
+    await setRecord(orca, MANAGED, bot.id, { ...m, botName: bot.name, stopped: false })
     if (mode === 'service') await installService(deps.sys, bin, m)
     else await relays.start(bot.id, m)
     await relays.waitForLocal(bot.id)
@@ -460,7 +453,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const bin = await relays.binary()
     await relays.stop(bot.id, m)
     if (m.mode === 'service') await uninstallService(deps.sys, bin, m)
-    const next: Managed = { ...m, mode }
+    const next: Managed = { ...m, mode, botName: bot.name, stopped: false }
     await setRecord(orca, MANAGED, bot.id, next)
     if (mode === 'service') await installService(deps.sys, bin, next)
     else await relays.start(bot.id, next)
@@ -471,7 +464,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.start', async ({ botId }) => {
     const bot = await relays.selected(botId)
-    await relays.start(bot.id, await managedOf(bot.id, 'started'))
+    const m = await managedOf(bot.id, 'started')
+    await setRecord(orca, MANAGED, bot.id, { ...m, botName: bot.name, stopped: false })
+    await relays.start(bot.id, m)
     await relays.waitForLocal(bot.id)
     relays.notify()
     return relays.viewFor(bot)
@@ -479,7 +474,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.stop', async ({ botId }) => {
     const bot = await relays.selected(botId)
-    await relays.stop(bot.id, await managedOf(bot.id, 'stopped'))
+    const m = await managedOf(bot.id, 'stopped')
+    await relays.stop(bot.id, m)
+    await setRecord(orca, MANAGED, bot.id, { ...m, botName: bot.name, stopped: true })
     relays.notify()
     return relays.viewFor(bot)
   })
@@ -538,8 +535,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
 
   void relays.startAll()
-  if (deps.mailEveryMs > 0) relays.mailer.start(deps.mailEveryMs)
+  if (deps.mailEveryMs > 0) {
+    relays.mailer.start(deps.mailEveryMs)
+    // A relay that stops or fails without an event still shows in the status bar.
+    statusTimer = setInterval(() => void relays.refreshStatus(), 15000)
+  }
 }
+
+let statusTimer: ReturnType<typeof setInterval> | null = null
 
 /** Test seam: the running worker's mailer. */
 export function mailerOf(): Mailer | null {
@@ -548,6 +551,8 @@ export function mailerOf(): Mailer | null {
 
 /** Orca gives a stopping worker 2 s: relays run inside Orca stop with it. */
 export async function deactivate(): Promise<void> {
+  if (statusTimer) clearInterval(statusTimer)
+  statusTimer = null
   await active?.stopAll()
   active = null
 }

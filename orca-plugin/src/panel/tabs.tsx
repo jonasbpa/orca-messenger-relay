@@ -48,6 +48,8 @@ import {
 function relayTone(v: Linked): { tone: Tone; text: string } {
   if (v.relay) return { tone: 'ok', text: 'running' }
   if (v.link.running) return { tone: 'bad', text: 'not answering' }
+  // A relay the panel set up that is not running, and was not stopped by the owner, failed.
+  if (v.link.mode && v.link.stopped === false) return { tone: 'bad', text: 'not starting' }
   return { tone: 'warn', text: 'stopped' }
 }
 
@@ -263,13 +265,19 @@ function NeedRelay({ what }: { what: string }) {
   )
 }
 
+/** Where a relay the panel set up writes its log. */
+function logHint(v: Linked): string {
+  return v.link.mode === 'orca' ? 'Service tab, "logs" next to its relay.toml' : 'the logs folder next to its relay.toml'
+}
+
 function RelayDown({ v }: { v: Linked }) {
   const s = useStore()
+  const down = relayTone(v)
   return (
     <Empty
       art={<Icon name="power" size={28} />}
-      title={v.link.running ? 'The relay does not answer' : 'The relay is stopped'}
-      text={v.error ?? 'Start it to see and change its channels.'}
+      title={v.link.running ? 'The relay does not answer' : down.text === 'not starting' ? 'The relay does not start' : 'The relay is stopped'}
+      text={v.error ?? (down.text === 'not starting' ? `Its log says why: ${logHint(v)}. Then press Start.` : 'Start it to see and change its channels.')}
     >
       {v.link.mode ? (
         <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
@@ -292,8 +300,17 @@ function Home({ v }: { v: Linked }) {
   const list = checklist(v)
   const left = list.filter((x) => !x.done)
   const problems = (relay?.connectors ?? []).filter((c) => health(c).tone === 'bad')
+  const down = relayTone(v)
   const summary: { tone: Tone; title: string; text: string } = !relay
-    ? { tone: 'warn', title: v.link.running ? 'Relay not answering' : 'Relay stopped', text: v.error ?? 'Messages wait at WhatsApp until it runs again.' }
+    ? {
+        tone: down.tone,
+        title: `Relay ${down.text}`,
+        text:
+          v.error ??
+          (down.text === 'not starting'
+            ? `It should run but does not start. Its log: ${logHint(v)}. Fix what it says, then press Start.`
+            : 'Messages wait at WhatsApp until it runs again.')
+      }
     : problems.length
       ? {
           tone: 'bad',

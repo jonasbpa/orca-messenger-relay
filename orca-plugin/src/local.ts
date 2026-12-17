@@ -24,6 +24,10 @@ export type Managed = {
   configFile: string
   port: number
   mode: RelayMode
+  /** The bot's name, for the status bar while the relay is not running. */
+  botName?: string
+  /** Stopped by the owner (not running is then expected, not a failure). */
+  stopped?: boolean
 }
 
 const exe = (sys: Pick<Sys, 'platform'>, name: string) => (sys.platform === 'win32' ? `${name}.exe` : name)

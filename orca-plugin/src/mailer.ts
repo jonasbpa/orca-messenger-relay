@@ -14,6 +14,9 @@ import { RelayError, type Fetch } from './relay'
 import { pathsOf, relayPaths, type Sys } from './system'
 
 export const MAIL_TERMINAL = 'Messenger Relay mail'
+/** Storage: the mail terminal of each bot's workspace, `{ [workspaceId]: terminalId }` (its
+ *  shell renames the tab, so it is found by id, not by title). */
+const TERMINALS = 'mail-terminals'
 /** Storage: ids of outbox batches delivered (newest last), so none goes twice. */
 const DELIVERED = 'mailed'
 const KEEP = 500
@@ -40,7 +43,6 @@ function safeBot(bot: string): string {
 }
 
 export class Mailer {
-  private terminals = new Map<string, string>()
   private queue: Promise<unknown> = Promise.resolve()
   private draining = false
   private stopped = false
@@ -71,13 +73,13 @@ export class Mailer {
 
   /** The plugin's mail terminal in that workspace, opened in the background when missing. */
   async terminal(workspaceId: string): Promise<string> {
-    const known = this.terminals.get(workspaceId)
+    const stored = await this.orca.storage.get(TERMINALS)
+    const known = stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Record<string, string>) : {}
     const listed = (await this.orca.host.call('terminal.list', { workspaceId })).terminals
-    if (known && listed.some((t) => t.id === known)) return known
-    const mine = listed.find((t) => t.title === MAIL_TERMINAL)
-    const id = mine?.id ?? (await this.orca.host.call('terminal.create', { workspaceId, title: MAIL_TERMINAL })).terminalId
-    this.terminals.set(workspaceId, id)
-    if (!mine) await this.sys.sleep(1500) // Its shell starts.
+    if (known[workspaceId] && listed.some((t) => t.id === known[workspaceId])) return known[workspaceId]
+    const id = (await this.orca.host.call('terminal.create', { workspaceId, title: MAIL_TERMINAL })).terminalId
+    await this.orca.storage.set(TERMINALS, { ...known, [workspaceId]: id })
+    await this.sys.sleep(1500) // Its shell starts.
     return id
   }
 

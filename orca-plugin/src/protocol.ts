@@ -59,6 +59,8 @@ export type LinkInfo = {
   /** Set up by the plugin: how it runs (it can switch); `null` for a relay run some other way. */
   mode: RelayMode | null
   running: boolean
+  /** A relay the panel set up, not running: stopped by the owner (else it failed to start). */
+  stopped?: boolean
 }
 
 /** What the panel needs to set a relay up for a bot. */
