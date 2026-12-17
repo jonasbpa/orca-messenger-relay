@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, copyFile, readdir, writeFile, rm } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { realSys } from './system'
+import { realSys, relayPaths } from './system'
 import * as main from './worker'
 
 const bin = process.env.RELAY_PLUGIN_E2E_BIN
@@ -28,8 +28,8 @@ test('sets up, edits and stops a real relay inside Orca', async () => {
   // The relay the worker starts reads the same discovery folder.
   process.env.ORCA_RELAY_DISCOVERY_DIR = env.ORCA_RELAY_DISCOVERY_DIR
   const exe = process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay'
-  const binDir =
-    process.platform === 'win32' ? join(env.LOCALAPPDATA, 'Programs', 'orca-relay') : join(root, '.local', 'bin')
+  // The plugin's own program folder, which it prefers to any orca-relay on the PATH.
+  const binDir = relayPaths(sys).binDir
   await mkdir(binDir, { recursive: true })
   await copyFile(bin as string, join(binDir, exe))
   const botHome = join(root, 'bots', 'nova')
@@ -58,6 +58,20 @@ test('sets up, edits and stops a real relay inside Orca', async () => {
     assert.ok(edited.focus === 'bot' && 'relay' in edited && edited.relay?.settings.quietMs === 3000)
     assert.equal(edited.relay?.settings.echo, false)
     assert.ok((await readdir(env.ORCA_RELAY_DISCOVERY_DIR)).some((f) => f.startsWith('relay-')))
+    // A connector of your own, through the session token, then removed again.
+    const custom = await worker.request('relay.saveConnector', {
+      botId: 'e2e-bot',
+      id: 'signal',
+      custom: { channel: 'signal', command: ['node', '-e', 'process.exit(1)'] },
+      allowed: ['+15550100'],
+      enabled: false
+    })
+    const added = custom.focus === 'bot' && 'relay' in custom ? custom.relay?.connectors.find((c) => c.id === 'signal') : undefined
+    assert.equal(added?.preset, null)
+    assert.equal(added?.channel, 'signal')
+    assert.deepEqual(added?.allowed, ['+15550100'])
+    const removed = await worker.request('relay.removeConnector', { botId: 'e2e-bot', id: 'signal' })
+    assert.ok(removed.focus === 'bot' && 'relay' in removed && !removed.relay?.connectors.some((c) => c.id === 'signal'))
   } finally {
     await worker.deactivate()
   }

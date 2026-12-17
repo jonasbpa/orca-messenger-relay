@@ -1,0 +1,472 @@
+// The panel's state and everything it asks the worker. No DOM here: the view reads `state`
+// and calls the actions; tests drive the same actions against a stand-in bridge.
+import type { Bot, Connector, ConnectorEdit, Pairing, Preset, RelayMode, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
+import {
+  changes,
+  checkGroup,
+  checkId,
+  checkPerson,
+  classifyPaste,
+  draftOf,
+  newId,
+  splitCommand,
+  type Draft,
+  type TabId
+} from './logic'
+
+/** What the store needs from Orca: the worker's requests and a link opener. */
+export type Bridge = {
+  request(name: string, input?: unknown, options?: { timeoutMs?: number }): Promise<unknown>
+  openExternal?(url: string): Promise<unknown>
+}
+
+export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
+
+export type State = {
+  view: View | null
+  tab: TabId
+  /** The action running now (its button shows a spinner; the others wait). */
+  busy: string | null
+  toast: Toast | null
+  /** Edits not saved yet, by connector id. */
+  drafts: Record<string, Draft>
+  /** Adding Telegram: the pasted token and what Telegram said about it. */
+  tgToken: string
+  tgCheck: { status: 'idle' | 'checking' | 'ok' | 'bad'; text: string; for?: string }
+  /** Replacing a saved Telegram token, by connector id. */
+  tgReplace: string | null
+  /** Adding WhatsApp: which connector. */
+  waPreset: Preset
+  pairing: Record<string, Pairing>
+  setupMode: RelayMode
+  remoteUrl: string
+  remoteToken: string
+  /** The webhook paste box. */
+  paste: string
+  pasteNote: { tone: 'danger' | 'info'; text: string } | null
+  /** The bot's webhooks in Orca, asked when the Settings tab opens. */
+  hooks: { status: 'idle' | 'loading' | 'ready'; info: WebhookInfo | null }
+  /** Adding a connector of your own. */
+  custom: { open: boolean; id: string; channel: string; command: string; allowed: string; error: string | null }
+  now: number
+}
+
+export const SLOW = { timeoutMs: 120000 }
+const EDIT = { timeoutMs: 60000 }
+
+export function initial(): State {
+  return {
+    view: null,
+    tab: 'home',
+    busy: null,
+    toast: null,
+    drafts: {},
+    tgToken: '',
+    tgCheck: { status: 'idle', text: '' },
+    tgReplace: null,
+    waPreset: 'whatsmeow',
+    pairing: {},
+    setupMode: 'service',
+    remoteUrl: 'http://127.0.0.1:7780',
+    remoteToken: '',
+    paste: '',
+    pasteNote: null,
+    custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
+    hooks: { status: 'idle', info: null },
+    now: Date.now()
+  }
+}
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+const botKey = (v: View | null) => (v?.focus === 'bot' ? v.bot.id : (v?.focus ?? ''))
+
+export class Store {
+  state: State = initial()
+  private listeners = new Set<() => void>()
+  private request = 0
+
+  constructor(private bridge: Bridge) {}
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn)
+    return () => this.listeners.delete(fn)
+  }
+
+  set(patch: Partial<State>): void {
+    this.state = { ...this.state, ...patch }
+    for (const fn of this.listeners) fn()
+  }
+
+  get bot(): Bot | null {
+    const v = this.state.view
+    return v?.focus === 'bot' ? v.bot : null
+  }
+
+  connector(id: string): Connector | undefined {
+    const v = this.state.view
+    return v?.focus === 'bot' && v.link ? v.relay?.connectors.find((c) => c.id === id) : undefined
+  }
+
+  /** Shows a worker answer unless a newer request started meanwhile; a new bot starts clean. */
+  private show(next: View, mine: number): void {
+    if (mine !== this.request) return
+    if (botKey(this.state.view) !== botKey(next)) {
+      const fresh = initial()
+      this.set({ ...fresh, view: next, tab: 'home', toast: null })
+      return
+    }
+    // Drafts of connectors that are gone, or saved with nothing typed since, drop.
+    const drafts: Record<string, Draft> = {}
+    const relay = next.focus === 'bot' && next.link ? next.relay : null
+    for (const [id, d] of Object.entries(this.state.drafts)) {
+      const c = relay?.connectors.find((x) => x.id === id)
+      if (c && (Object.keys(changes(c, d)).length > 0 || d.personInput || d.groupInput)) drafts[id] = d
+    }
+    this.set({ view: next, drafts })
+  }
+
+  async refresh(): Promise<void> {
+    const mine = ++this.request
+    try {
+      this.show((await this.bridge.request('relay.view')) as View, mine)
+    } catch (err) {
+      if (mine === this.request) this.set({ view: { focus: 'unknown', reason: message(err) } })
+    }
+  }
+
+  /** A change the worker announced: refreshed unless an action runs (it refreshes itself). */
+  changed(): void {
+    if (!this.state.busy) void this.refresh()
+  }
+
+  toast(tone: Toast['tone'], text: string): void {
+    this.set({ toast: { tone, text, at: Date.now() } })
+  }
+
+  /** Runs one worker request that answers with a view, with its button busy meanwhile. */
+  async act(key: string, work: () => Promise<unknown>, done: string): Promise<boolean> {
+    if (this.state.busy) return false
+    this.set({ busy: key, toast: null })
+    const mine = ++this.request
+    try {
+      const next = (await work()) as View
+      this.show(next, mine)
+      const failed = next.focus === 'bot' && next.link !== null && next.error !== null
+      if (!failed && done) this.toast('success', done)
+      return !failed
+    } catch (err) {
+      this.toast('danger', message(err))
+      return false
+    } finally {
+      this.set({ busy: null })
+    }
+  }
+
+  setTab(tab: TabId): void {
+    this.set({ tab })
+  }
+
+  // --- Setting a relay up -------------------------------------------------------------------
+
+  install(update: boolean): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(
+      'install',
+      () => this.bridge.request('relay.install', { botId: bot.id }, SLOW),
+      update ? 'orca-relay updated.' : 'orca-relay installed.'
+    )
+  }
+
+  create(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(
+      'create',
+      () => this.bridge.request('relay.create', { botId: bot.id, mode: this.state.setupMode }, SLOW),
+      'Relay set up and running.'
+    )
+  }
+
+  pair(url: string): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(`pair:${url}`, () => this.bridge.request('relay.pair', { botId: bot.id, url }, SLOW), `Relay linked to ${bot.name}.`)
+  }
+
+  async linkRemote(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return false
+    const ok = await this.act(
+      'remote',
+      () => this.bridge.request('relay.linkRemote', { botId: bot.id, url: this.state.remoteUrl, token: this.state.remoteToken }),
+      'Relay linked.'
+    )
+    if (ok) this.set({ remoteToken: '' })
+    return ok
+  }
+
+  unlink(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('unlink', () => this.bridge.request('relay.unlink', { botId: bot.id }, SLOW), 'Relay unlinked.')
+  }
+
+  start(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('start', () => this.bridge.request('relay.start', { botId: bot.id }, SLOW), 'Relay started.')
+  }
+
+  stop(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('stop', () => this.bridge.request('relay.stop', { botId: bot.id }, SLOW), 'Relay stopped.')
+  }
+
+  setMode(mode: RelayMode): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(
+      `mode:${mode}`,
+      () => this.bridge.request('relay.setMode', { botId: bot.id, mode }, SLOW),
+      mode === 'service' ? 'The relay now runs at logon.' : 'The relay now runs inside Orca.'
+    )
+  }
+
+  // --- Channels -----------------------------------------------------------------------------
+
+  private save(key: string, edit: Omit<ConnectorEdit, 'botId'>, done: string): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(key, () => this.bridge.request('relay.saveConnector', { botId: bot.id, ...edit }, EDIT), done)
+  }
+
+  draft(c: Connector): Draft {
+    return this.state.drafts[c.id] ?? draftOf(c)
+  }
+
+  edit(c: Connector, patch: Partial<Draft>): void {
+    this.set({ drafts: { ...this.state.drafts, [c.id]: { ...this.draft(c), ...patch } } })
+  }
+
+  discard(c: Connector): void {
+    const { [c.id]: _gone, ...rest } = this.state.drafts
+    this.set({ drafts: rest })
+  }
+
+  /** Adds the typed person (or several, pasted) to the draft, checked. */
+  addPerson(c: Connector): void {
+    const d = this.draft(c)
+    const entries = d.personInput.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+    if (entries.length === 0) return
+    const added = [...d.allowed]
+    for (const e of entries) {
+      const r = checkPerson(c.channel, e)
+      if ('error' in r) {
+        this.edit(c, { personError: r.error })
+        return
+      }
+      if (!added.includes(r.value)) added.push(r.value)
+    }
+    this.edit(c, { allowed: added, personInput: '', personError: null })
+  }
+
+  removePerson(c: Connector, value: string): void {
+    this.edit(c, { allowed: this.draft(c).allowed.filter((x) => x !== value) })
+  }
+
+  addGroup(c: Connector): void {
+    const d = this.draft(c)
+    const r = checkGroup(c.channel, d.groupInput)
+    if ('error' in r) {
+      this.edit(c, { groupError: r.error })
+      return
+    }
+    this.edit(c, { groups: d.groups.includes(r.value) ? d.groups : [...d.groups, r.value], groupInput: '', groupError: null })
+  }
+
+  toggleGroup(c: Connector, id: string, on: boolean): void {
+    const groups = this.draft(c).groups
+    this.edit(c, { groups: on ? [...groups.filter((g) => g !== id), id] : groups.filter((g) => g !== id) })
+  }
+
+  async saveDraft(c: Connector): Promise<boolean> {
+    const d = this.state.drafts[c.id]
+    if (!d) return false
+    const edit = changes(c, d)
+    if (Object.keys(edit).length === 0) return true
+    return this.save(`save:${c.id}`, { id: c.id, ...edit }, 'Saved. The relay restarted its channels.')
+  }
+
+  setEnabled(c: Connector, enabled: boolean): Promise<boolean> {
+    return this.save(`enable:${c.id}`, { id: c.id, enabled }, `${c.id} turned ${enabled ? 'on' : 'off'}.`)
+  }
+
+  remove(c: Connector): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(
+      `remove:${c.id}`,
+      () => this.bridge.request('relay.removeConnector', { botId: bot.id, id: c.id }, EDIT),
+      `${c.id} removed.`
+    )
+  }
+
+  /** Checks a Telegram token with Telegram; `for` names the connector being replaced, or `new`. */
+  async checkTelegram(token: string, target: string): Promise<boolean> {
+    const t = token.trim()
+    if (!t) {
+      this.set({ tgCheck: { status: 'idle', text: '' } })
+      return false
+    }
+    this.set({ tgCheck: { status: 'checking', text: 'Checking with Telegram...', for: target } })
+    try {
+      const r = (await this.bridge.request('relay.checkTelegram', { token: t })) as TokenCheck
+      if (this.state.tgToken.trim() !== t) return false
+      this.set({
+        tgCheck: r.ok
+          ? { status: 'ok', text: `@${r.username} (${r.name})`, for: target }
+          : { status: 'bad', text: r.reason, for: target }
+      })
+      return r.ok
+    } catch (err) {
+      this.set({ tgCheck: { status: 'bad', text: message(err), for: target } })
+      return false
+    }
+  }
+
+  async addTelegram(): Promise<boolean> {
+    const v = this.state.view
+    if (v?.focus !== 'bot' || !v.link || !v.relay) return false
+    const token = this.state.tgToken.trim()
+    const ok = await this.save(
+      'add:telegram',
+      { id: newId('telegram', v.relay.connectors), preset: 'telegram', token, allowed: [], enabled: true },
+      'Telegram connected. Now add who may talk to the bot.'
+    )
+    if (ok) this.set({ tgToken: '', tgCheck: { status: 'idle', text: '' } })
+    return ok
+  }
+
+  async replaceToken(c: Connector): Promise<boolean> {
+    const token = this.state.tgToken.trim()
+    const ok = await this.save(`token:${c.id}`, { id: c.id, token }, 'Bot token replaced.')
+    if (ok) this.set({ tgToken: '', tgReplace: null, tgCheck: { status: 'idle', text: '' } })
+    return ok
+  }
+
+  addWhatsApp(): Promise<boolean> {
+    const v = this.state.view
+    if (v?.focus !== 'bot' || !v.link || !v.relay) return Promise.resolve(false)
+    return this.save(
+      'add:whatsapp',
+      { id: newId('whatsapp', v.relay.connectors), preset: this.state.waPreset, allowed: [], enabled: true },
+      'WhatsApp added. Scan the QR code to link the phone.'
+    )
+  }
+
+  async loadPairing(id: string): Promise<void> {
+    const bot = this.bot
+    if (!bot) return
+    try {
+      const p = (await this.bridge.request('relay.pairing', { botId: bot.id, id })) as Pairing
+      this.set({ pairing: { ...this.state.pairing, [id]: p } })
+    } catch {
+      // The next poll tries again; the connector's own state still shows.
+    }
+  }
+
+  // --- Custom connectors --------------------------------------------------------------------
+
+  async addCustom(): Promise<boolean> {
+    const v = this.state.view
+    if (v?.focus !== 'bot' || !v.link || !v.relay) return false
+    const f = this.state.custom
+    const id = f.id.trim()
+    const channel = f.channel.trim().toLowerCase()
+    const command = splitCommand(f.command)
+    const error =
+      checkId(id, v.relay.connectors) ??
+      (!/^[a-z0-9_-]{1,40}$/.test(channel) ? 'Channel: lowercase letters, digits, - or _.' : null) ??
+      (command.length === 0 ? 'Command: the program that runs the connector, and its arguments.' : null)
+    if (error) {
+      this.set({ custom: { ...f, error } })
+      return false
+    }
+    const allowed: string[] = []
+    for (const e of f.allowed.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)) {
+      const r = checkPerson(channel, e)
+      if ('error' in r) {
+        this.set({ custom: { ...f, error: `Who may talk: ${r.error}` } })
+        return false
+      }
+      allowed.push(r.value)
+    }
+    const ok = await this.save('add:custom', { id, custom: { channel, command }, allowed, enabled: true }, `${id} added.`)
+    if (ok) this.set({ custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null } })
+    return ok
+  }
+
+  // --- Settings and webhook -----------------------------------------------------------------
+
+  saveSettings(key: string, edit: Omit<SettingsEdit, 'botId'>, done: string): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(key, () => this.bridge.request('relay.saveSettings', { botId: bot.id, ...edit }, SLOW), done)
+  }
+
+  /** The webhook paste box: recognises a URL or a signing secret and saves it at once. */
+  async pasteWebhook(text: string): Promise<boolean> {
+    const p = classifyPaste(text)
+    if (p.kind === 'unknown') {
+      this.set({ paste: text, pasteNote: p.reason ? { tone: 'danger', text: p.reason } : null })
+      return false
+    }
+    this.set({ paste: text, pasteNote: { tone: 'info', text: p.kind === 'url' ? 'Saving the URL...' : 'Saving the secret...' } })
+    const ok = await this.saveSettings(
+      'webhook',
+      p.kind === 'url' ? { webhookUrl: p.value } : { webhookSigningKey: p.value },
+      p.kind === 'url' ? 'Webhook URL saved.' : 'Signing secret saved: calls are signed now.'
+    )
+    this.set(ok ? { paste: '', pasteNote: null } : { pasteNote: null })
+    return ok
+  }
+
+  async loadWebhooks(): Promise<void> {
+    const bot = this.bot
+    if (!bot || this.state.hooks.status === 'loading') return
+    this.set({ hooks: { status: 'loading', info: this.state.hooks.info } })
+    try {
+      const info = (await this.bridge.request('relay.webhooks', { botId: bot.id })) as WebhookInfo
+      if (this.bot?.id === bot.id) this.set({ hooks: { status: 'ready', info } })
+    } catch (err) {
+      if (this.bot?.id === bot.id) this.set({ hooks: { status: 'ready', info: { available: false, hooks: [], error: message(err) } } })
+    }
+  }
+
+  /** Makes the bot's webhook automation in Orca (Orca's CLI, on this press only). */
+  async createWebhook(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot || this.state.busy) return false
+    this.set({ busy: 'mkhook', toast: null })
+    try {
+      const info = (await this.bridge.request('relay.createWebhook', { botId: bot.id }, SLOW)) as WebhookInfo
+      this.set({ hooks: { status: 'ready', info } })
+      this.toast('success', `Webhook made in Orca. Now copy its URL from ${bot.name}'s Webhooks.`)
+      return true
+    } catch (err) {
+      this.toast('danger', message(err))
+      return false
+    } finally {
+      this.set({ busy: null })
+    }
+  }
+
+  open(url: string): void {
+    void this.bridge.openExternal?.(url)
+  }
+}

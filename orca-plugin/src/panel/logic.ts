@@ -1,0 +1,239 @@
+// What the panel decides without the DOM or the worker: which connectors belong to which tab,
+// input checks, and what a pasted text is. Unit-tested in panel-logic.test.ts.
+import type { Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, View } from '../protocol'
+
+export type TabId = 'home' | 'telegram' | 'whatsapp' | 'custom' | 'service' | 'settings'
+export const TABS: { id: TabId; label: string }[] = [
+  { id: 'home', label: 'Home' },
+  { id: 'whatsapp', label: 'WhatsApp' },
+  { id: 'telegram', label: 'Telegram' },
+  { id: 'custom', label: 'Custom' },
+  { id: 'service', label: 'Service' },
+  { id: 'settings', label: 'Settings' }
+]
+
+export type Linked = Extract<View, { focus: 'bot'; link: { url: string } }>
+export type Unlinked = Extract<View, { focus: 'bot'; link: null }>
+
+/** The tab a connector lives on: the built-in presets by channel, the rest under Custom. */
+export function tabOf(c: Connector): TabId {
+  if (c.preset === 'telegram') return 'telegram'
+  if (c.preset === 'whatsmeow' || c.preset === 'whatsapp-rust') return 'whatsapp'
+  return 'custom'
+}
+
+export function connectorsOn(relay: RelayInfo | null, tab: TabId): Connector[] {
+  return (relay?.connectors ?? []).filter((c) => tabOf(c) === tab)
+}
+
+/** Health of one connector, for a dot and a short label. */
+export type Health = { tone: 'ok' | 'warn' | 'bad' | 'off'; label: string }
+
+export function health(c: Connector): Health {
+  if (!c.enabled) return { tone: 'off', label: 'Off' }
+  switch (c.state) {
+    case 'connected':
+      return { tone: 'ok', label: 'Connected' }
+    case 'pairing':
+      return { tone: 'warn', label: 'Waiting to pair' }
+    case 'disconnected':
+      return { tone: 'warn', label: 'Reconnecting' }
+    case 'loggedOut':
+      return { tone: 'bad', label: 'Logged out' }
+    case 'error':
+      return { tone: 'bad', label: 'Error' }
+    default:
+      return { tone: 'warn', label: 'Starting' }
+  }
+}
+
+/** The worst health of a tab's connectors, or null when it has none. */
+export function tabHealth(relay: RelayInfo | null, tab: TabId): Health | null {
+  const list = connectorsOn(relay, tab)
+  if (list.length === 0) return null
+  const order: Health['tone'][] = ['bad', 'warn', 'ok', 'off']
+  return list.map(health).sort((a, b) => order.indexOf(a.tone) - order.indexOf(b.tone))[0]
+}
+
+/** The preset's usual id, or a free variant when a connector already has it. */
+export function newId(base: string, taken: readonly { id: string }[]): string {
+  const used = new Set(taken.map((c) => c.id.toLowerCase()))
+  if (!used.has(base)) return base
+  let n = 2
+  while (used.has(`${base}-${n}`)) n++
+  return `${base}-${n}`
+}
+
+/** One entry per line, comma or space. */
+export function splitEntries(text: string): string[] {
+  return text
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+/**
+ * Checks someone to allow on a channel. Telegram: a user id (digits). WhatsApp: a phone number
+ * with its country code, stored as digits. Returns the value to store, or why it is refused.
+ */
+export function checkPerson(channel: string, raw: string): { value: string } | { error: string } {
+  const t = raw.trim()
+  if (!t) return { error: 'Type an id first.' }
+  if (channel === 'telegram') {
+    if (/^\d{1,20}$/.test(t)) return { value: t }
+    if (t.startsWith('@')) return { error: 'Use the numeric user id, not the @username: message the bot and it replies with your id.' }
+    return { error: 'A Telegram user id is digits only, like 123456789.' }
+  }
+  if (channel === 'whatsapp') {
+    const digits = t.replace(/\D/g, '')
+    if (/^[\d\s()+.-]+$/.test(t) && digits.length >= 6 && digits.length <= 20) return { value: digits }
+    return { error: 'A phone number with its country code, like +1 555 010 0100.' }
+  }
+  // Other channels: what the relay takes, 1 to 64 printable characters.
+  return t.length <= 64 && !/[\u0000-\u001f\u007f]/.test(t) ? { value: t } : { error: 'At most 64 printable characters.' }
+}
+
+/** A group id for a channel: Telegram groups are negative numbers, WhatsApp ones end in @g.us. */
+export function checkGroup(channel: string, raw: string): { value: string } | { error: string } {
+  const t = raw.trim()
+  if (channel === 'telegram') {
+    return /^-\d{1,20}$/.test(t) ? { value: t } : { error: 'Telegram group ids are negative numbers, like -1001234567890.' }
+  }
+  if (channel === 'whatsapp') {
+    return /^[\d-]{1,40}@g\.us$/.test(t) ? { value: t } : { error: 'WhatsApp group ids end in @g.us.' }
+  }
+  return t ? { value: t } : { error: 'Type a group id.' }
+}
+
+/** What a pasted text is, for the webhook's one paste box. */
+export type Pasted =
+  | { kind: 'url'; value: string }
+  | { kind: 'secret'; value: string }
+  | { kind: 'unknown'; reason: string }
+
+export function classifyPaste(raw: string): Pasted {
+  const t = raw.trim()
+  if (!t) return { kind: 'unknown', reason: '' }
+  if (/^whsec_[A-Za-z0-9+/=_-]{16,}$/.test(t)) return { kind: 'secret', value: t }
+  if (/^whsec_/.test(t)) return { kind: 'unknown', reason: 'That signing secret looks cut short. Copy it again.' }
+  let url: URL
+  try {
+    url = new URL(t)
+  } catch {
+    return { kind: 'unknown', reason: 'Paste the webhook URL (https://...) or its signing secret (whsec_...).' }
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return { kind: 'unknown', reason: 'The webhook URL starts with https://.' }
+  }
+  return { kind: 'url', value: url.toString() }
+}
+
+/** Splits a command line into words; "double" or 'single' quotes keep spaces in one word. */
+export function splitCommand(line: string): string[] {
+  const out: string[] = []
+  let word = ''
+  let quote: string | null = null
+  let started = false
+  for (const ch of line.trim()) {
+    if (quote) {
+      if (ch === quote) quote = null
+      else word += ch
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+      started = true
+    } else if (/\s/.test(ch)) {
+      if (started) out.push(word)
+      word = ''
+      started = false
+    } else {
+      word += ch
+      started = true
+    }
+  }
+  if (started) out.push(word)
+  return out
+}
+
+/** A connector id: letters, digits, - or _, as the relay accepts. */
+export function checkId(id: string, taken: readonly { id: string }[]): string | null {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return 'Letters, digits, - or _ (up to 64).'
+  if (taken.some((c) => c.id.toLowerCase() === id.toLowerCase())) return 'Another channel has this id.'
+  return null
+}
+
+/** The connector's form, as the panel edits it before saving. */
+export type Draft = {
+  allowed: string[]
+  personInput: string
+  personError: string | null
+  groupMode: GroupMode
+  groups: string[]
+  groupInput: string
+  groupError: string | null
+  anyone: boolean
+}
+
+export function draftOf(c: Connector): Draft {
+  return {
+    allowed: [...c.allowed],
+    personInput: '',
+    personError: null,
+    groupMode: c.groups.mode,
+    groups: [...c.groups.allowed],
+    groupInput: '',
+    groupError: null,
+    anyone: c.groups.senders === 'anyone'
+  }
+}
+
+const same = (a: readonly string[], b: readonly string[]) => a.join('\n') === b.join('\n')
+
+/** The fields a save sends: only what differs from the connector. */
+export function changes(c: Connector, d: Draft): Omit<ConnectorEdit, 'botId' | 'id'> {
+  const senders = d.anyone ? 'anyone' : 'allowed'
+  const groups = groupsSupported(c)
+  return {
+    ...(same(d.allowed, c.allowed) ? {} : { allowed: d.allowed }),
+    ...(groups && d.groupMode !== c.groups.mode ? { groups: d.groupMode } : {}),
+    ...(groups && !same(d.groups, c.groups.allowed) ? { allowedGroups: d.groups } : {}),
+    ...(groups && senders !== c.groups.senders ? { groupSenders: senders } : {})
+  }
+}
+
+export function dirty(c: Connector, d: Draft | undefined): boolean {
+  return !!d && Object.keys(changes(c, d)).length > 0
+}
+
+const GROUP_PRESETS: readonly (Preset | null)[] = ['telegram', 'whatsmeow']
+
+export function groupsSupported(c: Connector): boolean {
+  return c.groupsSupported ?? GROUP_PRESETS.includes(c.preset)
+}
+
+/** A time as "5 min ago". */
+export function ago(at: number, now: number): string {
+  const s = Math.max(0, Math.round((now - at) / 1000))
+  if (s < 45) return 'just now'
+  const m = Math.round(s / 60)
+  if (m < 60) return `${m} min ago`
+  const hrs = Math.round(m / 60)
+  if (hrs < 24) return `${hrs} h ago`
+  return `${Math.round(hrs / 24)} d ago`
+}
+
+/** The tab of the first channel set up, WhatsApp when there is none. */
+function firstChannelTab(channels: Connector[]): TabId {
+  return channels.length ? tabOf(channels[0]) : 'whatsapp'
+}
+
+/** The setup steps Home lists until each is done. */
+export function checklist(v: Linked): { id: string; label: string; done: boolean; tab: TabId }[] {
+  const relay = v.relay
+  const channels = relay?.connectors.filter((c) => c.enabled) ?? []
+  return [
+    { id: 'relay', label: 'Relay running', done: !!relay, tab: 'service' },
+    { id: 'webhook', label: 'Webhook to the bot', done: !!relay?.webhook.configured, tab: 'settings' },
+    { id: 'channel', label: 'A channel connected', done: channels.some((c) => c.state === 'connected'), tab: firstChannelTab(channels) },
+    { id: 'people', label: 'Someone allowed to talk', done: channels.some((c) => c.allowed.length > 0), tab: firstChannelTab(channels) }
+  ]
+}

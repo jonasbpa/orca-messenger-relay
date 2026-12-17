@@ -28,6 +28,7 @@
         { "type": "generic", "path": "connectors/baileys/src/connector.js" },
         { "type": "generic", "path": "connectors/whatsmeow/connector.go" },
         { "type": "json", "path": "orca-plugin.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "orca-plugin/package.json", "jsonpath": "$.version" },
         { "type": "generic", "path": "README.md" },
         { "type": "generic", "path": "docs/orca-setup.md" }
       ]

@@ -155,6 +155,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "$RUNNER_TEMP/$deb"
 
+      # The panel is Preact, bundled into orca-plugin/panel/panel.js, which is committed: Orca
+      # installs the plugin from the repository with no build step.
+      - name: Build the panel and check the committed bundle is current
+        working-directory: orca-plugin
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm build
+          git diff --exit-code -- panel/panel.js
+
       # The manifest is at the repository root (so `orca plugin install <owner>/<repo>` works);
       # the plugin's code and tests are in orca-plugin/.
       - name: Validate, test and check the plugin

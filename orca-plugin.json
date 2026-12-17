@@ -23,8 +23,7 @@
         "id": "relay",
         "title": "Messenger Relay",
         "icon": "plug",
-        "entry": "orca-plugin/src/panel.tsx",
-        "ui": "components"
+        "entry": "orca-plugin/panel/index.html"
       }
     ],
     "statusBarItems": [

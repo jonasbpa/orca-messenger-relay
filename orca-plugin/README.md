@@ -12,15 +12,18 @@ Orca takes the newest release, shows the access the plugin asks for and prints t
 
 ## Use
 
-1. Select a bot in the left sidebar and open **Messenger Relay**.
-2. **No relay yet:** press **Install relay** if orca-relay is missing, choose how the relay runs, and press **Set up relay**. A relay already running on this computer that serves no bot is listed: pick it to link it.
-   - **At logon, as a service** (default): Task Scheduler, systemd or launchd starts it when you log in; it keeps receiving messages while Orca is closed.
-   - **Inside Orca:** the plugin starts it with Orca and stops it when Orca closes (messages sent meanwhile wait at Telegram and WhatsApp).
-   You can switch later; the relay keeps its configuration.
-3. **Webhook:** create the bot's webhook automation in Orca ([setup guide](../docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca)), copy its URL with **Copy URL** on its card and its signing secret under **Checks**, and paste both under **Webhook**. This is the one manual step: Orca shows that URL only on the card.
-4. **Channels:** add Telegram or WhatsApp, the people allowed to talk and, if you want, the groups the bot takes part in.
+Select a bot in the left sidebar and open **Messenger Relay**. The panel has a tab per job:
 
-The status bar shows how many relays run and turns red when a channel has a problem. Bots get the tools `relay_send`, `relay_react` and `relay_history` from the plugin's MCP server (`orca-relay mcp`); it needs `orca-relay` on the PATH of Orca's agents (Install relay adds it on Windows; restart Orca once afterwards). A relay on another machine is linked under **Relay on another machine** with its URL and admin token.
+- **Home**: how the relay and each channel are doing, what is left to set up (each step links to its tab), and the last webhook call. Without a relay yet it sets one up: **Install orca-relay** (one click: the release for this computer, checked against its SHA-256), then pick how it runs and press **Set up relay**. A relay already running on this computer that serves no bot is listed: pick it to link it.
+  - **At logon** (default): Task Scheduler, systemd or launchd starts it when you log in; it keeps receiving messages while Orca is closed.
+  - **Inside Orca**: the plugin starts it with Orca and stops it when Orca closes (messages sent meanwhile wait at WhatsApp and Telegram).
+- **WhatsApp**: pick the connector, press **Add WhatsApp** and scan the QR code the tab shows (it renews by itself) from the phone's **Linked devices**. Then add the phone numbers that may talk and, if you want, the groups the bot takes part in (only when mentioned, or every message).
+- **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user ids that may talk, and groups.
+- **Custom**: connectors of your own, any program that speaks the [connector protocol](../docs/connector-protocol.md): an id, a channel and the command line that runs it. Only a relay on this computer takes one; a relay on another machine never runs a program it is sent.
+- **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
+- **Settings**: the webhook and relay-wide behavior. **Create webhook in Orca** makes the bot's webhook automation ("Messenger inbox") with Orca's command line, on that press only. Orca never gives a webhook's URL or signing secret to a plugin, so copy them from the webhook in **Settings › Bots › <bot> › Webhooks** (**Copy URL**, then **Add signing secret… › Standard Webhooks**) and paste each into the one paste box: it recognises which is which and saves it at once.
+
+A dot on a tab says something there needs a look. The status bar shows how many relays run and turns red when a channel has a problem. Bots get the tools `relay_send`, `relay_react` and `relay_history` from the plugin's MCP server (`orca-relay mcp`); it needs `orca-relay` on the PATH of Orca's agents (Install adds it on Windows; restart Orca once afterwards). A relay on another machine is linked under **Relay on another machine** on Home, with its URL and admin token.
 
 ## How it links without a token
 
@@ -28,7 +31,7 @@ A running relay writes a private file in the user's data folder (`orca-relay pat
 
 ## What it may do
 
-- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file.
+- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file. When you press **Create webhook in Orca** it runs Orca's own command line (`orca automations create --bot <bot>`, then `orca webhooks list`) for the selected bot; it asks Telegram (`getMe`) whether a pasted bot token works.
 - **`workspace:read`**: to know which bot is selected (a bot's home folder holds its `bot.json`).
 - **`storage:own`**: which relays it set up, and links to relays on other machines.
 - **`secrets:own`**: the admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back.
@@ -37,19 +40,20 @@ The worker sends a token only to the relay it belongs to, refuses plain `http` t
 
 ## How a change is applied
 
-The panel calls the relay's API (`PUT /v1/connectors/{id}`, `PUT /v1/settings`). The relay writes the change into its `relay.toml` (comments and layout kept), checks the file as it would at start, and restarts its channels in the same process; messages waiting in its database are kept. Settings decided by `RELAY_*` variables are shown read only. See [the reference](../docs/reference.md#connector-settings-the-orca-plugin).
+The panel calls the relay's API (`PUT` and `DELETE /v1/connectors/{id}`, `PUT /v1/settings`). The relay writes the change into its `relay.toml` (comments and layout kept), checks the file as it would at start, and restarts its channels in the same process; messages waiting in its database are kept. Settings decided by `RELAY_*` variables are shown read only. See [the reference](../docs/reference.md#connector-settings-the-orca-plugin).
 
 ## Develop
 
-The plugin has no build step: Orca transpiles the TypeScript when it loads.
+The worker has no build step: Orca transpiles its TypeScript when it loads. The panel is [Preact](https://preactjs.com) in `src/panel/`, bundled with esbuild into `panel/panel.js`, which is committed (Orca installs plugins from the repository and runs no build); CI checks the bundle matches the sources.
 
 The manifest, `orca-plugin.json`, is at the repository root so Orca can install from the repository; the code is in this folder. From the repository root:
 
 ```sh
+(cd orca-plugin && corepack pnpm install && corepack pnpm build)   # after changing src/panel/
 orca plugin validate .
-orca plugin test orca-plugin                          # orca-plugin/src/*.test.ts(x) with orca/testing
-orca plugin check .                                   # renders each scenario of src/panel.check.ts
-orca plugin dev watch . --check --shot .orca/shots    # loads the plugin into Orca and reloads on save
+orca plugin test orca-plugin                          # orca-plugin/src/*.test.ts with orca/testing
+orca plugin check .
+orca plugin dev watch .                               # loads the plugin into Orca and reloads on save
 ```
 
-`src/protocol.ts` declares the requests between the panel and the worker, `src/worker.ts` answers them, `src/relay.ts` calls the relay and `src/panel.tsx` draws the panel with Orca's own components. Type-check with the typings `orca plugin types .` writes to `.orca/types/` (`scripts/typecheck-plugin.sh`).
+`src/protocol.ts` declares the requests between the panel and the worker, `src/worker.ts` answers them, `src/relay.ts` calls the relay and `src/webhooks.ts` Orca's CLI. In the panel, `store.ts` holds the state and the actions, `logic.ts` the rules, `ui.tsx` the shared components (tabs with icons, status dots, secret field, QR card, setup steps, empty, loading and error states), `tabs.tsx` the tabs and `styles.ts` the stylesheet, which uses only Orca's `--orca-*` theme variables so light and dark follow Orca. Type-check with the typings `orca plugin types .` writes to `.orca/types/` (`scripts/typecheck-plugin.sh`, after `pnpm install` in this folder).

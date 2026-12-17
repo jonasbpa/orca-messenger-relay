@@ -1,0 +1,142 @@
+// The panel's actions against a stand-in worker: what each asks and what the panel then shows.
+import { assert, test } from 'orca/testing'
+import { relayInfo, telegram } from './fake-relay'
+import { Store } from './panel/store'
+import type { Connector, Setup, View } from './protocol'
+
+const bot = { id: 'bot-1', name: 'Nova' }
+const setup: Setup = { binary: '/bin/orca-relay', binaryVersion: '0.3.0', version: '0.3.0', canInstall: true, candidates: [] }
+const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
+const linked = (connectors: Connector[]): View => ({
+  focus: 'bot',
+  bot,
+  link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'service', running: true },
+  relay: relayInfo(connectors),
+  error: null,
+  setup
+})
+
+/** A store over a worker that answers from `answers` and records what it was asked. */
+function store(answers: Record<string, (input: never) => unknown>) {
+  const asked: [string, unknown][] = []
+  const s = new Store({
+    request: async (name, input) => {
+      asked.push([name, input])
+      const a = answers[name]
+      if (!a) throw new Error(`unexpected ${name}`)
+      return a(input as never)
+    }
+  })
+  return { s, asked }
+}
+
+test('sets a relay up: install, then create in the chosen mode', async () => {
+  let view: View = { focus: 'bot', bot, link: null, setup: { ...setup, binary: null, binaryVersion: null } }
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.install': () => (view = { focus: 'bot', bot, link: null, setup }),
+    'relay.create': () => linked([])
+  })
+  await s.refresh()
+  assert.ok(await s.install(false))
+  assert.equal(s.state.toast?.text, 'orca-relay installed.')
+  s.set({ setupMode: 'orca' })
+  assert.ok(await s.create())
+  assert.deepEqual(asked.slice(1), [
+    ['relay.install', { botId: 'bot-1' }],
+    ['relay.create', { botId: 'bot-1', mode: 'orca' }]
+  ])
+  assert.equal(s.state.busy, null)
+})
+
+test('adds WhatsApp, then people and groups in one save; a wrong number is caught before', async () => {
+  let view = linked([])
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.saveConnector': () => {
+      view = linked([wa({ seenGroups: [{ id: '1203@g.us', name: 'Family', lastSeen: 1 }] })])
+      return view
+    }
+  })
+  await s.refresh()
+  assert.ok(await s.addWhatsApp())
+  assert.deepEqual(asked[1], ['relay.saveConnector', { botId: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true }])
+  const c = s.connector('whatsapp')!
+  s.edit(c, { personInput: 'not a number' })
+  s.addPerson(c)
+  assert.ok(s.draft(c).personError)
+  s.edit(c, { personInput: '+1 555 010 0100, +44 7700 900123' })
+  s.addPerson(c)
+  assert.deepEqual(s.draft(c).allowed, ['15550100100', '447700900123'])
+  s.edit(c, { groupMode: 'mentions' })
+  s.toggleGroup(c, '1203@g.us', true)
+  assert.ok(await s.saveDraft(c))
+  assert.deepEqual(asked.at(-1), [
+    'relay.saveConnector',
+    { botId: 'bot-1', id: 'whatsapp', allowed: ['15550100100', '447700900123'], groups: 'mentions', allowedGroups: ['1203@g.us'] }
+  ])
+})
+
+test('the webhook paste box saves a URL or a secret, and refuses anything else', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.saveSettings': () => linked([]) })
+  await s.refresh()
+  assert.ok(!(await s.pasteWebhook('just text')))
+  assert.equal(s.state.pasteNote?.tone, 'danger')
+  assert.ok(await s.pasteWebhook('https://hooks.example/abc'))
+  assert.ok(await s.pasteWebhook('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'))
+  assert.deepEqual(asked.slice(1), [
+    ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/abc' }],
+    ['relay.saveSettings', { botId: 'bot-1', webhookSigningKey: 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw' }]
+  ])
+  assert.equal(s.state.paste, '')
+})
+
+test('a connector of your own: checked, then sent with its command line split', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.saveConnector': () => linked([]) })
+  await s.refresh()
+  s.set({ custom: { open: true, id: 'signal', channel: 'Signal', command: '', allowed: '', error: null } })
+  assert.ok(!(await s.addCustom()))
+  assert.match(s.state.custom.error ?? '', /Command/)
+  s.set({ custom: { ...s.state.custom, command: 'node "C:\\\\my bridge\\\\main.js"', allowed: '+15550100' } })
+  assert.ok(await s.addCustom())
+  assert.deepEqual(asked.at(-1), [
+    'relay.saveConnector',
+    { botId: 'bot-1', id: 'signal', custom: { channel: 'signal', command: ['node', 'C:\\\\my bridge\\\\main.js'] }, allowed: ['+15550100'], enabled: true }
+  ])
+  assert.equal(s.state.custom.open, false)
+})
+
+test('an error stays on screen; another bot starts clean', async () => {
+  let view = linked([wa()])
+  const { s } = store({
+    'relay.view': () => view,
+    'relay.removeConnector': () => {
+      throw new Error('The relay refused: busy')
+    }
+  })
+  await s.refresh()
+  s.set({ tab: 'whatsapp' })
+  s.edit(s.connector('whatsapp')!, { personInput: '1555' })
+  assert.ok(!(await s.remove(s.connector('whatsapp')!)))
+  assert.deepEqual([s.state.toast?.tone, s.state.toast?.text], ['danger', 'The relay refused: busy'])
+  view = { ...linked([]), bot: { id: 'bot-2', name: 'Other' } } as View
+  await s.refresh()
+  assert.equal(s.state.tab, 'home')
+  assert.deepEqual(s.state.drafts, {})
+  assert.equal(s.state.toast, null)
+})
+
+test('a Telegram token is checked before it can be saved', async () => {
+  const { s, asked } = store({
+    'relay.view': () => linked([]),
+    'relay.checkTelegram': ({ token }: { token: string }) => (token.startsWith('1') ? { ok: true, username: 'nova_bot', name: 'Nova' } : { ok: false, reason: 'no' }),
+    'relay.saveConnector': () => linked([telegram()])
+  })
+  await s.refresh()
+  s.set({ tgToken: '123456:abc' })
+  assert.ok(await s.checkTelegram('123456:abc', 'new'))
+  assert.deepEqual(s.state.tgCheck, { status: 'ok', text: '@nova_bot (Nova)', for: 'new' })
+  assert.ok(await s.addTelegram())
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', preset: 'telegram', token: '123456:abc', allowed: [], enabled: true }])
+  assert.equal(s.state.tgToken, '')
+})

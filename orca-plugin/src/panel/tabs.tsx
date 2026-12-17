@@ -1,0 +1,1259 @@
+/** @jsxImportSource preact */
+// The panel's views: the header, the tab bar and one view per tab (Home, WhatsApp, Telegram,
+// Custom, Service, Settings). They read the store's state and call its actions.
+import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, SeenGroup } from '../protocol'
+import {
+  ago,
+  checklist,
+  connectorsOn,
+  dirty,
+  groupsSupported,
+  health,
+  tabHealth,
+  TABS,
+  type Linked,
+  type TabId,
+  type Unlinked
+} from './logic'
+import {
+  Button,
+  Card,
+  Choices,
+  Disclosure,
+  Dot,
+  Empty,
+  ErrorState,
+  ExternalLink,
+  Facts,
+  Field,
+  Icon,
+  IconButton,
+  Loading,
+  Mark,
+  Note,
+  Pill,
+  QrCode,
+  SecretField,
+  Segmented,
+  Spinner,
+  Steps,
+  Switch,
+  TextInput,
+  useStore,
+  type Tone
+} from './ui'
+
+// --- Header and tabs --------------------------------------------------------------------------
+
+function relayTone(v: Linked): { tone: Tone; text: string } {
+  if (v.relay) return { tone: 'ok', text: 'running' }
+  if (v.link.running) return { tone: 'bad', text: 'not answering' }
+  return { tone: 'warn', text: 'stopped' }
+}
+
+const initial = (name: string) => name.slice(0, 1).toUpperCase()
+
+function Header() {
+  const s = useStore()
+  const v = s.state.view
+  if (v?.focus !== 'bot') return null
+  const status = v.link ? relayTone(v) : { tone: 'off' as Tone, text: 'not set up' }
+  return (
+    <header class="top">
+      <div class="avatar" aria-hidden="true">
+        {initial(v.bot.name)}
+      </div>
+      <div class="top-text">
+        <div class="top-name">{v.bot.name}</div>
+        <div class="top-sub">
+          <Pill tone={status.tone}>Relay {status.text}</Pill>
+        </div>
+      </div>
+      <IconButton icon="refresh" label="Refresh" onClick={() => s.refresh()} />
+    </header>
+  )
+}
+
+function TabIcon({ id }: { id: TabId }) {
+  if (id === 'telegram' || id === 'whatsapp') return <Mark channel={id} size={18} />
+  return <Icon name={id} size={18} />
+}
+
+/** The tab bar: an icon per tab, with a dot when a tab's channels or settings need a look. */
+function TabBar() {
+  const s = useStore()
+  const v = s.state.view
+  const relay = v?.focus === 'bot' && v.link ? v.relay : null
+  const move = (e: KeyboardEvent, from: TabId) => {
+    const step = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0
+    if (!step) return
+    e.preventDefault()
+    const i = TABS.findIndex((t) => t.id === from)
+    const next = TABS[(i + step + TABS.length) % TABS.length].id
+    s.setTab(next)
+    queueMicrotask(() => document.getElementById(`tab-${next}`)?.focus())
+  }
+  return (
+    <nav class="tabs" role="tablist" aria-label="Relay sections">
+      {TABS.map((t) => {
+        const on = s.state.tab === t.id
+        const hl = t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? tabHealth(relay, t.id) : null
+        const flag = hl?.tone ?? (t.id === 'settings' && relay && !relay.webhook.configured ? 'warn' : null)
+        return (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            id={`tab-${t.id}`}
+            aria-selected={on ? 'true' : 'false'}
+            aria-controls="tabpanel"
+            tabIndex={on ? 0 : -1}
+            class={`tab${on ? ' is-on' : ''}`}
+            title={t.label}
+            onClick={() => s.setTab(t.id)}
+            onKeyDown={(e) => move(e, t.id)}
+          >
+            <span class="tab-icon">
+              <TabIcon id={t.id} />
+              {flag ? <Dot tone={flag} /> : null}
+            </span>
+            <span class="tab-label">{t.label}</span>
+          </button>
+        )
+      })}
+    </nav>
+  )
+}
+
+// --- Setting the relay up ---------------------------------------------------------------------
+
+function InstallCard({ v }: { v: Unlinked | Linked }) {
+  const s = useStore()
+  const { setup } = v
+  const missing = !setup.binary
+  const update = (!!setup.binary && !setup.binaryVersion) || !!setup.updateAvailable
+  if (!missing && !update) return null
+  return (
+    <Card title={missing ? 'Install orca-relay' : 'Update orca-relay'} icon="download">
+      <div class="stack">
+        <p class="muted">
+          {missing
+            ? `One click downloads release ${setup.version} from GitHub, checks its SHA-256 and installs it for your user.`
+            : `Release ${setup.version} is ready${setup.binaryVersion ? ` (you have ${setup.binaryVersion})` : ''}. Relays this panel runs restart on it.`}
+        </p>
+        {setup.canInstall ? (
+          <div class="row">
+            <Button icon="download" variant="primary" busy="install" onClick={() => s.install(!missing)}>
+              {missing ? 'Install orca-relay' : `Update to ${setup.version}`}
+            </Button>
+          </div>
+        ) : (
+          <Note tone="warn">There is no release build for this computer: build orca-relay from source.</Note>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+const MODES: { value: RelayMode; title: string; text: string; icon: string }[] = [
+  { value: 'service', title: 'At logon', text: 'Runs as a service. Keeps receiving messages while Orca is closed.', icon: 'power' },
+  { value: 'orca', title: 'Inside Orca', text: 'Starts and stops with Orca. Messages wait at WhatsApp meanwhile.', icon: 'bot' }
+]
+
+function RemoteLink() {
+  const s = useStore()
+  return (
+    <Disclosure icon="link" title="Relay on another machine">
+      <Field label="Relay URL" hint="https for another machine; http only for this one.">
+        <TextInput value={s.state.remoteUrl} onInput={(x) => s.set({ remoteUrl: x })} label="Relay URL" placeholder="https://relay.example.com" mono />
+      </Field>
+      <SecretField
+        label="Admin token"
+        value={s.state.remoteToken}
+        onInput={(x) => s.set({ remoteToken: x })}
+        onEnter={() => s.linkRemote()}
+        hint="The relay's api.admin_token. Orca keeps it encrypted; it is never shown again."
+      />
+      <div class="row">
+        <Button icon="link" busy="remote" disabled={s.state.remoteToken.trim().length < 32} onClick={() => s.linkRemote()}>
+          Link relay
+        </Button>
+      </div>
+    </Disclosure>
+  )
+}
+
+function SetupHome({ v }: { v: Unlinked }) {
+  const s = useStore()
+  const { bot, setup } = v
+  const ready = !!setup.binary && !!setup.binaryVersion
+  return (
+    <div class="stack-lg">
+      <Empty
+        art={
+          <div class="hero-marks">
+            <Mark channel="whatsapp" size={34} />
+            <Icon name="link" size={18} class="muted" />
+            <div class="avatar avatar-lg">{initial(bot.name)}</div>
+            <Icon name="link" size={18} class="muted" />
+            <Mark channel="custom" size={34} />
+          </div>
+        }
+        title={`Connect ${bot.name} to your phone`}
+        text="A relay brings WhatsApp messages (and those of your own connectors) to this bot and sends its answers back."
+      />
+      <Steps
+        steps={[
+          { done: ready, title: setup.binary ? 'orca-relay installed' : 'Install orca-relay' },
+          { done: false, title: 'Set up the relay' },
+          { done: false, title: 'Connect WhatsApp and the webhook' }
+        ]}
+      />
+      <InstallCard v={v} />
+      {setup.candidates.length > 0 ? (
+        <Card title="Relays already running here" icon="service">
+          <div class="list">
+            {setup.candidates.map((c) => (
+              <button key={c.url} type="button" class="list-row" disabled={!!s.state.busy} onClick={() => void s.pair(c.url)}>
+                <Icon name="service" size={18} />
+                <span class="grow">
+                  <strong>{c.botName}</strong>
+                  <span class="muted small">
+                    {c.url} · v{c.version}
+                  </span>
+                </span>
+                {s.state.busy === `pair:${c.url}` ? (
+                  <Spinner />
+                ) : (
+                  <span class="link-like">
+                    Use <Icon name="chevron" size={14} />
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </Card>
+      ) : null}
+      {ready ? (
+        <Card title={`Set up a relay for ${bot.name}`} icon="sparkle">
+          <div class="stack">
+            <Choices label="How the relay runs" options={MODES} value={s.state.setupMode} onChange={(m) => s.set({ setupMode: m })} />
+            <div class="row">
+              <Button icon="play" variant="primary" busy="create" onClick={() => s.create()}>
+                Set up relay
+              </Button>
+            </div>
+            <p class="muted small">Its own settings, port and storage. You can switch how it runs later.</p>
+          </div>
+        </Card>
+      ) : null}
+      <RemoteLink />
+    </div>
+  )
+}
+
+function NeedRelay({ what }: { what: string }) {
+  const s = useStore()
+  return (
+    <Empty art={<Icon name="service" size={28} />} title="Set the relay up first" text={`${what} needs this bot's relay. Home sets it up in two clicks.`}>
+      <Button icon="home" variant="primary" onClick={() => s.setTab('home')}>
+        Go to Home
+      </Button>
+    </Empty>
+  )
+}
+
+function RelayDown({ v }: { v: Linked }) {
+  const s = useStore()
+  return (
+    <Empty
+      art={<Icon name="power" size={28} />}
+      title={v.link.running ? 'The relay does not answer' : 'The relay is stopped'}
+      text={v.error ?? 'Start it to see and change its channels.'}
+    >
+      {v.link.mode ? (
+        <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
+          Start relay
+        </Button>
+      ) : (
+        <Button icon="service" onClick={() => s.setTab('service')}>
+          Service tab
+        </Button>
+      )}
+    </Empty>
+  )
+}
+
+// --- Home -------------------------------------------------------------------------------------
+
+function Home({ v }: { v: Linked }) {
+  const s = useStore()
+  const relay = v.relay
+  const list = checklist(v)
+  const left = list.filter((x) => !x.done)
+  const problems = (relay?.connectors ?? []).filter((c) => health(c).tone === 'bad')
+  const summary: { tone: Tone; title: string; text: string } = !relay
+    ? { tone: 'warn', title: v.link.running ? 'Relay not answering' : 'Relay stopped', text: v.error ?? 'Messages wait at WhatsApp until it runs again.' }
+    : problems.length
+      ? {
+          tone: 'bad',
+          title: `${problems.length} channel${problems.length > 1 ? 's need' : ' needs'} attention`,
+          text: problems.map((c) => `${c.id}: ${c.detail ?? health(c).label}`).join(' · ')
+        }
+      : relay.webhook.lastDelivered === false
+        ? { tone: 'bad', title: 'The last webhook call failed', text: 'Check the webhook URL and that its automation is on.' }
+        : left.length
+          ? { tone: 'warn', title: `${left.length} step${left.length > 1 ? 's' : ''} left`, text: 'Finish the setup below and the bot can talk on your phone.' }
+          : { tone: 'ok', title: 'All good', text: 'Messages reach the bot and its answers go out.' }
+  const custom = connectorsOn(relay, 'custom')
+  return (
+    <div class="stack-lg">
+      <div class={`hero hero-${summary.tone}`}>
+        <div class="hero-icon">
+          <Icon name={summary.tone === 'ok' ? 'shield' : 'alert'} size={22} />
+        </div>
+        <div class="grow">
+          <h2>{summary.title}</h2>
+          <p>{summary.text}</p>
+        </div>
+        {!relay && v.link.mode ? (
+          <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
+            Start
+          </Button>
+        ) : null}
+      </div>
+      <InstallCard v={v} />
+      {left.length ? (
+        <Card title="Setup" icon="check">
+          <ul class="checklist">
+            {list.map((x) => (
+              <li key={x.id} class={x.done ? 'is-done' : ''}>
+                <span class="check-box">{x.done ? <Icon name="check" size={12} /> : null}</span>
+                <span class="grow">{x.label}</span>
+                {x.done ? null : (
+                  <button type="button" class="link-like" onClick={() => s.setTab(x.tab)}>
+                    Set up <Icon name="chevron" size={14} />
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      ) : null}
+      <h4 class="section-title">Channels</h4>
+      <div class="tiles">
+        <Tile relay={relay} tab="whatsapp" name="WhatsApp" />
+        <Tile relay={relay} tab="telegram" name="Telegram" />
+        {custom.map((c) => (
+          <button key={c.id} type="button" class="tile" onClick={() => s.setTab('custom')}>
+            <Mark channel="custom" size={28} />
+            <span class="tile-name">{c.id}</span>
+            <span class="tile-state">
+              <Dot tone={health(c).tone} />
+              {health(c).label}
+            </span>
+            <span class="tile-sub muted">{c.channel}</span>
+          </button>
+        ))}
+        {custom.length === 0 ? (
+          <button type="button" class="tile is-empty" onClick={() => s.setTab('custom')}>
+            <Mark channel="custom" size={28} />
+            <span class="tile-name">Your own</span>
+            <span class="tile-state muted">
+              <Icon name="plus" size={12} />
+              Add a connector
+            </span>
+          </button>
+        ) : null}
+      </div>
+      {relay ? (
+        <Card title="Activity" icon="clock">
+          <Facts
+            items={[
+              {
+                label: 'Webhook',
+                value: relay.webhook.configured
+                  ? relay.webhook.lastDelivered === false
+                    ? 'Last call failed'
+                    : relay.settings.webhookSigned
+                      ? 'Set, signed'
+                      : 'Set, not signed'
+                  : 'Not set',
+                tone: relay.webhook.configured ? (relay.webhook.lastDelivered === false ? 'bad' : 'ok') : 'warn'
+              },
+              { label: 'Last call', value: relay.webhook.lastAttempt ? ago(Date.parse(relay.webhook.lastAttempt), s.state.now) : 'None yet' },
+              { label: 'Waiting messages', value: String(relay.pending.buffered), tone: relay.pending.buffered > 0 ? 'warn' : undefined }
+            ]}
+          />
+        </Card>
+      ) : null}
+    </div>
+  )
+}
+
+function Tile({ relay, tab, name }: { relay: RelayInfo | null; tab: 'telegram' | 'whatsapp'; name: string }) {
+  const s = useStore()
+  const list = connectorsOn(relay, tab)
+  const hl = tabHealth(relay, tab)
+  const people = list.reduce((n, c) => n + c.allowed.length, 0)
+  return (
+    <button type="button" class={`tile${list.length ? '' : ' is-empty'}`} onClick={() => s.setTab(tab)}>
+      <Mark channel={tab} size={28} />
+      <span class="tile-name">{name}</span>
+      {hl ? (
+        <span class="tile-state">
+          <Dot tone={hl.tone} />
+          {hl.label}
+        </span>
+      ) : (
+        <span class="tile-state muted">
+          <Icon name="plus" size={12} />
+          Connect
+        </span>
+      )}
+      {list.length ? (
+        <span class="tile-sub muted">
+          <Icon name="users" size={12} />
+          {people === 0 ? 'Nobody allowed' : `${people} allowed`}
+        </span>
+      ) : null}
+    </button>
+  )
+}
+
+// --- A connector's settings -------------------------------------------------------------------
+
+function ConnectorHead({ relay, c, title, kind }: { relay: RelayInfo; c: Connector; title: string; kind: string }) {
+  const s = useStore()
+  const hl = health(c)
+  const locked = c.envManaged || !relay.editable
+  return (
+    <div class="conn-head">
+      <Mark channel={c.preset === 'telegram' ? 'telegram' : c.preset ? 'whatsapp' : 'custom'} size={36} />
+      <div class="grow">
+        <div class="conn-title">{title}</div>
+        <div class="muted small">{kind}</div>
+      </div>
+      <div class="conn-side">
+        <Pill tone={hl.tone}>{hl.label}</Pill>
+        <Switch label="On" checked={c.enabled} onChange={(on) => s.setEnabled(c, on)} disabled={locked} />
+      </div>
+    </div>
+  )
+}
+
+function People({ c, locked }: { c: Connector; locked: boolean }) {
+  const s = useStore()
+  const d = s.draft(c)
+  const telegram = c.channel === 'telegram'
+  const whatsapp = c.channel === 'whatsapp'
+  return (
+    <Card title="Who can talk" icon="users" extra={d.allowed.length ? <span class="count">{d.allowed.length}</span> : null}>
+      <div class="stack">
+        {d.allowed.length === 0 ? (
+          <Note tone="warn">
+            {telegram
+              ? 'Nobody yet: the bot ignores every message until you add someone. Message the bot on Telegram: it answers with your user id.'
+              : whatsapp
+                ? 'Nobody yet: the bot ignores every message until you add the phone numbers that may talk to it.'
+                : 'Nobody yet: add the ids that may talk to the bot.'}
+          </Note>
+        ) : (
+          <div class="chips">
+            {d.allowed.map((p) => (
+              <span key={p} class="chip">
+                <Icon name="users" size={12} />
+                <span class="mono">{whatsapp ? `+${p}` : p}</span>
+                {locked ? null : (
+                  <button type="button" class="chip-x" aria-label={`Remove ${p}`} title="Remove" disabled={!!s.state.busy} onClick={() => s.removePerson(c, p)}>
+                    <Icon name="x" size={12} />
+                  </button>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
+        {locked ? null : (
+          <Field
+            label={telegram ? 'Add a Telegram user id' : whatsapp ? 'Add a phone number' : 'Add someone'}
+            hint={
+              telegram
+                ? 'Digits only. Several at once: separate them with commas.'
+                : whatsapp
+                  ? 'With the country code; spaces and dashes are fine. Several at once: separate them with commas.'
+                  : 'The id the connector uses for a sender.'
+            }
+            error={d.personError}
+          >
+            <div class="input-row">
+              <TextInput
+                value={d.personInput}
+                onInput={(x) => s.edit(c, { personInput: x, personError: null })}
+                label={telegram ? 'Telegram user id' : whatsapp ? 'Phone number' : 'Id'}
+                placeholder={telegram ? '123456789' : whatsapp ? '+1 555 010 0100' : 'id'}
+                onEnter={() => s.addPerson(c)}
+                mono
+              />
+              <Button icon="plus" disabled={!d.personInput.trim()} onClick={() => s.addPerson(c)}>
+                Add
+              </Button>
+            </div>
+          </Field>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+const GROUP_MODES: { value: GroupMode; label: string }[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'mentions', label: 'When mentioned' },
+  { value: 'all', label: 'Every message' }
+]
+
+function groupChoices(c: Connector, ticked: string[]): SeenGroup[] {
+  const seen = c.seenGroups ?? []
+  const missing = [...c.groups.allowed, ...ticked]
+    .filter((id, i, all) => all.indexOf(id) === i && !seen.some((g) => g.id === id))
+    .map((id) => ({ id, lastSeen: 0 }))
+  return [...seen, ...missing]
+}
+
+function Groups({ c, locked }: { c: Connector; locked: boolean }) {
+  const s = useStore()
+  if (!groupsSupported(c)) return null
+  const d = s.draft(c)
+  const telegram = c.channel === 'telegram'
+  const choices = groupChoices(c, d.groups)
+  return (
+    <Card title="Groups" icon="group">
+      <div class="stack">
+        <Segmented label="When the bot reads groups" options={GROUP_MODES} value={d.groupMode} onChange={(m) => s.edit(c, { groupMode: m })} disabled={locked} />
+        {d.groupMode === 'off' ? (
+          <p class="muted small">The bot stays out of group chats.</p>
+        ) : (
+          <div class="stack">
+            <p class="muted small">
+              {d.groupMode === 'mentions'
+                ? 'In the groups ticked below, the bot reads only messages that mention it or reply to it.'
+                : 'In the groups ticked below, the bot reads every message.'}
+            </p>
+            {choices.length === 0 ? (
+              <Note tone="info">Add the bot to a group and send a message there: the group shows up here to tick.</Note>
+            ) : (
+              <div class="list">
+                {choices.map((g) => (
+                  <label key={g.id} class="list-row check-row">
+                    <input
+                      type="checkbox"
+                      checked={d.groups.includes(g.id)}
+                      disabled={locked || !!s.state.busy}
+                      onChange={(e) => s.toggleGroup(c, g.id, e.currentTarget.checked)}
+                    />
+                    <Icon name="group" size={16} />
+                    <span class="grow">
+                      <strong>{g.name ?? g.id}</strong>
+                      {g.name ? <span class="muted small mono">{g.id}</span> : null}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {locked ? null : (
+              <Field label="Add a group by id" error={d.groupError}>
+                <div class="input-row">
+                  <TextInput
+                    value={d.groupInput}
+                    onInput={(x) => s.edit(c, { groupInput: x, groupError: null })}
+                    label="Group id"
+                    placeholder={telegram ? '-1001234567890' : '120363000000000000@g.us'}
+                    onEnter={() => s.addGroup(c)}
+                    mono
+                  />
+                  <Button icon="plus" disabled={!d.groupInput.trim()} onClick={() => s.addGroup(c)}>
+                    Add
+                  </Button>
+                </div>
+              </Field>
+            )}
+            <Switch label="Anyone in these groups may talk to the bot" checked={d.anyone} onChange={(on) => s.edit(c, { anyone: on })} disabled={locked} />
+            {telegram && d.groupMode === 'all' ? <Note tone="info">To read every message, turn privacy mode off with /setprivacy in @BotFather.</Note> : null}
+          </div>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function SaveBar({ c }: { c: Connector }) {
+  const s = useStore()
+  if (!dirty(c, s.state.drafts[c.id])) return null
+  return (
+    <div class="savebar" role="region" aria-label="Unsaved changes">
+      <span class="grow">
+        <Dot tone="warn" />
+        Unsaved changes
+      </span>
+      <Button variant="ghost" small onClick={() => s.discard(c)}>
+        Discard
+      </Button>
+      <Button icon="check" variant="primary" small busy={`save:${c.id}`} onClick={() => s.saveDraft(c)}>
+        Save
+      </Button>
+    </div>
+  )
+}
+
+function RemoveChannel({ c, locked }: { c: Connector; locked: boolean }) {
+  const s = useStore()
+  if (locked) return null
+  return (
+    <Disclosure icon="trash" title={`Remove ${c.id}`}>
+      <p class="muted small">
+        {c.channel === 'whatsapp'
+          ? 'The channel leaves the relay. Its WhatsApp session stays on disk, so adding it again may not need a new QR code.'
+          : 'The channel leaves the relay; you can add it again later.'}
+      </p>
+      <div class="row">
+        <Button icon="trash" variant="danger" busy={`remove:${c.id}`} onClick={() => s.remove(c)}>
+          Remove {c.id}
+        </Button>
+      </div>
+    </Disclosure>
+  )
+}
+
+function Locks({ c, relay }: { c: Connector; relay: RelayInfo }) {
+  if (c.envManaged) return <Note tone="info">Set by RELAY_* variables on the relay's machine: change it there.</Note>
+  if (!relay.editable) return <Note tone="info">Read only: {relay.readOnly ?? 'the relay cannot change its settings'}.</Note>
+  return null
+}
+
+const Problem = ({ c, skip }: { c: Connector; skip?: string }) =>
+  c.enabled && c.detail && c.state !== 'connected' && c.state !== skip ? <Note tone="danger">{c.detail}</Note> : null
+
+// --- WhatsApp ---------------------------------------------------------------------------------
+
+const WA_PRESETS: { value: Preset; title: string; text: string; badge?: string }[] = [
+  { value: 'whatsmeow', title: 'whatsmeow', text: 'A small separate program that comes with orca-relay. Takes part in groups.', badge: 'Recommended' },
+  { value: 'whatsapp-rust', title: 'Built in', text: 'Inside orca-relay itself. Experimental on Windows and macOS; no groups.' }
+]
+
+function WhatsApp({ v }: { v: Linked }) {
+  const s = useStore()
+  const relay = v.relay
+  if (!relay) return <RelayDown v={v} />
+  const list = connectorsOn(relay, 'whatsapp')
+  if (list.length === 0) {
+    return (
+      <div class="stack-lg">
+        <Empty
+          art={<Mark channel="whatsapp" size={44} />}
+          title="Connect WhatsApp"
+          text="The bot uses a WhatsApp account as a linked device, like WhatsApp Web. A spare number is best."
+        />
+        <Steps
+          steps={[
+            { done: false, title: 'Pick the connector and add it' },
+            { done: false, title: 'Scan the QR code from the phone' },
+            { done: false, title: 'Allow the numbers that may talk' }
+          ]}
+        />
+        <Card title="Connector" icon="custom">
+          <div class="stack">
+            <Choices label="WhatsApp connector" options={WA_PRESETS} value={s.state.waPreset} onChange={(p) => s.set({ waPreset: p })} />
+            <div class="row">
+              <Button icon="qr" variant="primary" busy="add:whatsapp" disabled={!relay.editable} onClick={() => s.addWhatsApp()}>
+                Add WhatsApp
+              </Button>
+            </div>
+          </div>
+        </Card>
+      </div>
+    )
+  }
+  return (
+    <div class="stack-lg">
+      {list.map((c) => (
+        <WhatsAppConnector key={c.id} relay={relay} c={c} />
+      ))}
+    </div>
+  )
+}
+
+function Pairing({ c }: { c: Connector }) {
+  const s = useStore()
+  if (!c.enabled || c.state !== 'pairing') return null
+  const p = s.state.pairing[c.id]
+  const byCode = p?.kind === 'code'
+  return (
+    <Card title="Link the phone" icon="qr">
+      <div class="pair">
+        {p?.qr ? (
+          <QrCode size={p.qr.size} path={p.qr.path} label="WhatsApp pairing QR code" />
+        ) : byCode && p.value ? (
+          <div class="pair-code mono" aria-label="Pairing code">
+            {p.value}
+          </div>
+        ) : (
+          <div class="qr qr-wait">
+            <Spinner />
+            <span class="muted small">Waiting for the code...</span>
+          </div>
+        )}
+        <ol class="howto">
+          <li>Open WhatsApp on the phone.</li>
+          <li>
+            <strong>Settings › Linked devices › Link a device</strong>
+            {byCode ? ', then Link with phone number instead.' : '.'}
+          </li>
+          <li>{byCode ? 'Type the code above.' : 'Point the phone at this code. It renews by itself.'}</li>
+        </ol>
+      </div>
+    </Card>
+  )
+}
+
+function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
+  const locked = c.envManaged || !relay.editable
+  return (
+    <div class="stack-lg">
+      <ConnectorHead relay={relay} c={c} title="WhatsApp" kind={c.preset === 'whatsmeow' ? 'whatsmeow connector' : 'Built-in connector (experimental)'} />
+      <Locks c={c} relay={relay} />
+      <Pairing c={c} />
+      <Problem c={c} skip="pairing" />
+      {c.state === 'loggedOut' ? (
+        <Note tone="danger">The phone unlinked this device. Turn the channel off and on again to get a new QR code.</Note>
+      ) : null}
+      <People c={c} locked={locked} />
+      <Groups c={c} locked={locked} />
+      {c.lastInbound ? <p class="muted small">Last message {ago(Date.parse(c.lastInbound), Date.now())}.</p> : null}
+      <RemoveChannel c={c} locked={locked} />
+      <SaveBar c={c} />
+    </div>
+  )
+}
+
+// --- Telegram ---------------------------------------------------------------------------------
+
+function TokenField({ target, onSubmit, saved }: { target: string; onSubmit: () => void; saved?: boolean }) {
+  const s = useStore()
+  const check = s.state.tgCheck.for === target ? s.state.tgCheck : { status: 'idle' as const, text: '' }
+  return (
+    <SecretField
+      label="Bot token"
+      value={s.state.tgToken}
+      saved={saved}
+      onInput={(x) => {
+        s.set({ tgToken: x })
+        void s.checkTelegram(x, target)
+      }}
+      onEnter={onSubmit}
+      placeholder="123456789:AA..."
+      status={
+        check.status === 'idle'
+          ? null
+          : { kind: check.status, text: check.status === 'ok' ? <>Telegram knows this bot: <strong>{check.text}</strong></> : check.text }
+      }
+      hint="Paste it: Telegram checks it at once. Kept only by the relay, never shown again."
+    />
+  )
+}
+
+function Telegram({ v }: { v: Linked }) {
+  const s = useStore()
+  const relay = v.relay
+  if (!relay) return <RelayDown v={v} />
+  const list = connectorsOn(relay, 'telegram')
+  if (list.length === 0) {
+    const ok = s.state.tgCheck.status === 'ok' && s.state.tgCheck.for === 'new'
+    return (
+      <div class="stack-lg">
+        <Empty art={<Mark channel="telegram" size={44} />} title="Connect Telegram" text="The bot answers in Telegram chats with a bot token from @BotFather." />
+        <Card>
+          <div class="stack">
+            <ol class="howto">
+              <li>
+                Open <ExternalLink href="https://t.me/BotFather">@BotFather</ExternalLink>, send <code>/newbot</code> and copy the token.
+              </li>
+              <li>Paste it below and press Connect.</li>
+            </ol>
+            <TokenField target="new" onSubmit={() => ok && s.addTelegram()} />
+            <div class="row">
+              <Button icon="link" variant="primary" busy="add:telegram" disabled={!ok || !relay.editable} onClick={() => s.addTelegram()}>
+                Connect Telegram
+              </Button>
+            </div>
+          </div>
+        </Card>
+      </div>
+    )
+  }
+  return (
+    <div class="stack-lg">
+      {list.map((c) => (
+        <TelegramConnector key={c.id} relay={relay} c={c} />
+      ))}
+    </div>
+  )
+}
+
+function TelegramConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
+  const s = useStore()
+  const locked = c.envManaged || !relay.editable
+  const replacing = s.state.tgReplace === c.id
+  const ok = s.state.tgCheck.status === 'ok' && s.state.tgCheck.for === c.id
+  const reset = { tgReplace: null, tgToken: '', tgCheck: { status: 'idle' as const, text: '' } }
+  return (
+    <div class="stack-lg">
+      <ConnectorHead relay={relay} c={c} title="Telegram" kind="Built-in connector" />
+      <Locks c={c} relay={relay} />
+      <Problem c={c} />
+      <People c={c} locked={locked} />
+      <Groups c={c} locked={locked} />
+      <Card title="Bot token" icon="key">
+        {replacing ? (
+          <div class="stack">
+            <TokenField target={c.id} saved={c.secrets.token} onSubmit={() => ok && s.replaceToken(c)} />
+            <div class="row">
+              <Button icon="check" variant="primary" busy={`token:${c.id}`} disabled={!ok} onClick={() => s.replaceToken(c)}>
+                Replace token
+              </Button>
+              <Button variant="ghost" onClick={() => s.set(reset)}>
+                Cancel
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div class="row between">
+            {c.secrets.token ? (
+              <span class="ok-text">
+                <Icon name="check" size={14} />
+                Saved, hidden
+              </span>
+            ) : (
+              <span class="bad-text">
+                <Icon name="alert" size={14} />
+                Missing
+              </span>
+            )}
+            {locked ? null : (
+              <Button small icon="key" onClick={() => s.set({ ...reset, tgReplace: c.id })}>
+                {c.secrets.token ? 'Replace' : 'Add token'}
+              </Button>
+            )}
+          </div>
+        )}
+      </Card>
+      <RemoveChannel c={c} locked={locked} />
+      <SaveBar c={c} />
+    </div>
+  )
+}
+
+// --- Custom connectors ------------------------------------------------------------------------
+
+function Custom({ v }: { v: Linked }) {
+  const s = useStore()
+  const relay = v.relay
+  if (!relay) return <RelayDown v={v} />
+  const list = connectorsOn(relay, 'custom')
+  const f = s.state.custom
+  const local = v.link.kind === 'local'
+  const setF = (patch: Partial<typeof f>) => s.set({ custom: { ...f, error: null, ...patch } })
+  const open = (
+    <Button icon="plus" variant={list.length ? 'secondary' : 'primary'} disabled={!relay.editable} onClick={() => setF({ open: true })}>
+      Add a connector
+    </Button>
+  )
+  return (
+    <div class="stack-lg">
+      {list.length === 0 && !f.open ? (
+        <Empty
+          art={<Mark channel="custom" size={44} />}
+          title="Your own connectors"
+          text="Bring another messenger (Signal, Matrix, Slack...) with a connector program of your own. It speaks the orca-relay connector protocol on stdin and stdout."
+        >
+          {local ? open : null}
+        </Empty>
+      ) : null}
+      {list.map((c) => (
+        <CustomConnector key={c.id} relay={relay} c={c} />
+      ))}
+      {!local ? (
+        <Note tone="info">Connectors of your own are added on the relay's machine: a relay on another machine never runs a program it is sent.</Note>
+      ) : f.open ? (
+        <Card title="Add a connector" icon="plus">
+          <div class="stack">
+            <div class="grid2">
+              <Field label="Id" hint="Names it in relay.toml.">
+                <TextInput value={f.id} onInput={(x) => setF({ id: x })} label="Connector id" placeholder="signal" mono />
+              </Field>
+              <Field label="Channel" hint="What bots name in replies.">
+                <TextInput value={f.channel} onInput={(x) => setF({ channel: x })} label="Channel" placeholder="signal" mono />
+              </Field>
+            </div>
+            <Field label="Command" hint="The program and its arguments. Quote a path with spaces.">
+              <TextInput value={f.command} onInput={(x) => setF({ command: x })} label="Command" placeholder="node C:\bridges\signal\main.js" mono />
+            </Field>
+            <Field label="Who may talk" hint="Optional now: one id per line, or later on this tab.">
+              <textarea class="input mono" rows={2} aria-label="Who may talk" value={f.allowed} onInput={(e) => setF({ allowed: e.currentTarget.value })} />
+            </Field>
+            {f.error ? <Note tone="danger">{f.error}</Note> : null}
+            <div class="row">
+              <Button icon="plus" variant="primary" busy="add:custom" onClick={() => s.addCustom()}>
+                Add connector
+              </Button>
+              <Button variant="ghost" onClick={() => setF({ open: false })}>
+                Cancel
+              </Button>
+            </div>
+            <p class="muted small">
+              Test it first with <code>orca-relay conformance -- &lt;command&gt;</code>.
+            </p>
+          </div>
+        </Card>
+      ) : list.length ? (
+        <div class="row">{open}</div>
+      ) : null}
+    </div>
+  )
+}
+
+function CustomConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
+  const locked = c.envManaged || !relay.editable
+  return (
+    <div class="stack-lg">
+      <ConnectorHead relay={relay} c={c} title={c.id} kind={`${c.kind} connector · channel ${c.channel}`} />
+      <Locks c={c} relay={relay} />
+      <Problem c={c} />
+      <People c={c} locked={locked} />
+      <Groups c={c} locked={locked} />
+      <RemoveChannel c={c} locked={locked} />
+      <SaveBar c={c} />
+    </div>
+  )
+}
+
+// --- Service ----------------------------------------------------------------------------------
+
+function Service({ v }: { v: Linked | Unlinked }) {
+  const s = useStore()
+  if (!v.link) {
+    return (
+      <div class="stack-lg">
+        <InstallCard v={v} />
+        <Program v={v} />
+        <NeedRelay what="Running the relay" />
+      </div>
+    )
+  }
+  const lv = v as Linked
+  const { link, relay } = lv
+  const status = relayTone(lv)
+  return (
+    <div class="stack-lg">
+      <Card title="Relay" icon="service">
+        <div class="stack">
+          <div class="row between">
+            <div class="big-status">
+              <Dot tone={status.tone} />
+              <strong>{status.text[0].toUpperCase() + status.text.slice(1)}</strong>
+              {relay ? <span class="muted small">v{relay.version}</span> : null}
+            </div>
+            {link.mode ? (
+              relay ? (
+                <Button icon="stop" busy="stop" onClick={() => s.stop()}>
+                  Stop
+                </Button>
+              ) : (
+                <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
+                  Start
+                </Button>
+              )
+            ) : null}
+          </div>
+          <Facts
+            items={[
+              { label: 'Address', value: <span class="mono">{link.url}</span> },
+              { label: 'Found', value: link.kind === 'local' ? 'On this computer' : 'Linked by URL and token' },
+              relay ? { label: 'Waiting messages', value: String(relay.pending.buffered) } : null
+            ]}
+          />
+          {lv.error ? <Note tone="danger">{lv.error}</Note> : null}
+        </div>
+      </Card>
+      {link.mode ? (
+        <Card title="How it runs" icon="power">
+          <div class="stack">
+            <Choices label="How the relay runs" options={MODES} value={link.mode} onChange={(m) => s.setMode(m)} busyPrefix="mode:" />
+            <p class="muted small">Switching moves the same relay: same channels, same settings.</p>
+          </div>
+        </Card>
+      ) : (
+        <Card title="Link" icon="link">
+          <div class="stack">
+            <p class="muted small">
+              {link.kind === 'remote'
+                ? 'Forgetting the relay removes its URL and admin token from Orca. The relay keeps running.'
+                : `This panel did not set this relay up. Unlinking keeps it running; it stops serving ${lv.bot.name}.`}
+            </p>
+            <div class="row">
+              <Button icon="unlink" variant="danger" busy="unlink" onClick={() => s.unlink()}>
+                {link.kind === 'remote' ? 'Forget relay' : 'Unlink relay'}
+              </Button>
+            </div>
+          </div>
+        </Card>
+      )}
+      <InstallCard v={v} />
+      <Program v={v} />
+    </div>
+  )
+}
+
+function Program({ v }: { v: Linked | Unlinked }) {
+  const { setup } = v
+  if (!setup.binary) return null
+  return (
+    <Card title="orca-relay program" icon="terminal">
+      <Facts
+        items={[
+          {
+            label: 'Installed',
+            value: setup.binaryVersion ? `v${setup.binaryVersion}` : 'too old',
+            tone: setup.binaryVersion && !setup.updateAvailable ? 'ok' : 'warn'
+          },
+          { label: 'Latest', value: `v${setup.version}` },
+          { label: 'Path', value: <span class="mono small">{setup.binary}</span> }
+        ]}
+      />
+    </Card>
+  )
+}
+
+// --- Settings ---------------------------------------------------------------------------------
+
+function Settings({ v }: { v: Linked }) {
+  const relay = v.relay
+  if (!relay) return <RelayDown v={v} />
+  return (
+    <div class="stack-lg">
+      <Webhook v={v} relay={relay} />
+      <Behavior relay={relay} />
+    </div>
+  )
+}
+
+function StatusRow({ label, tone, text }: { label: string; tone: Tone; text: string }) {
+  return (
+    <div class="status-row">
+      <span class="muted">{label}</span>
+      <span>
+        <Dot tone={tone} />
+        {text}
+      </span>
+    </div>
+  )
+}
+
+const SETUP_GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca'
+
+function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
+  const s = useStore()
+  const fromEnv = relay.settings.envManaged.some((k) => k.startsWith('RELAY_WEBHOOK'))
+  const urlSet = relay.webhook.configured
+  const signed = relay.settings.webhookSigned
+  const failed = relay.webhook.lastDelivered === false
+  const n = s.state.pasteNote
+  return (
+    <Card title="Webhook" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Not set'}</Pill>}>
+      <div class="stack">
+        <p class="muted small">Where the relay delivers messages: {v.bot.name}'s webhook automation in Orca.</p>
+        <div class="status-rows">
+          <StatusRow label="URL" tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'} text={urlSet ? (failed ? 'Saved, last call failed' : 'Saved') : 'Not set yet'} />
+          <StatusRow label="Signing secret" tone={signed ? 'ok' : 'off'} text={signed ? 'Saved: calls are signed' : 'Not set (recommended)'} />
+        </div>
+        {fromEnv ? (
+          <Note tone="info">Set by RELAY_WEBHOOK_* variables on the relay's machine: change it there.</Note>
+        ) : (
+          <div class="stack">
+            <WebhookAutomation v={v} />
+            <div class="field-label">
+              <span class="step-num">2</span>
+              Paste the URL, then the signing secret
+            </div>
+            <p class="muted small">
+              On the webhook in <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>: <strong>Copy URL</strong>, paste it here. Then
+              (recommended) <strong>Add signing secret… › Standard Webhooks</strong>, copy the secret Orca makes and paste it here too.
+            </p>
+            <div class={`paste${s.state.busy === 'webhook' ? ' is-busy' : ''}${n?.tone === 'danger' ? ' has-error' : ''}`}>
+              <Icon name="paste" size={18} />
+              <TextInput
+                value={s.state.paste}
+                onInput={(x) => s.set({ paste: x, pasteNote: null })}
+                label="Webhook URL or signing secret"
+                type="password"
+                placeholder="Paste the URL or the whsec_ secret"
+                onPaste={(t) => void s.pasteWebhook(t)}
+                onEnter={() => void s.pasteWebhook(s.state.paste)}
+                disabled={!relay.editable || !!s.state.busy}
+                mono
+              />
+              {s.state.busy === 'webhook' ? <Spinner /> : null}
+            </div>
+            {n?.tone === 'danger' ? (
+              <div class="field-error" role="alert">
+                <Icon name="alert" size={13} />
+                {n.text}
+              </div>
+            ) : (
+              <div class="field-hint">{n?.text ?? 'Recognised and saved as soon as you paste. Hidden once saved.'}</div>
+            )}
+          </div>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+/** Step 1: the bot's webhook automation in Orca, made with one press when it has none. */
+function WebhookAutomation({ v }: { v: Linked }) {
+  const s = useStore()
+  const { status, info } = s.state.hooks
+  const hook = info?.hooks[0]
+  return (
+    <div class="stack">
+      <div class="field-label">
+        <span class={`step-num${hook ? ' is-done' : ''}`}>{hook ? <Icon name="check" size={12} /> : '1'}</span>
+        Webhook automation in Orca
+      </div>
+      {status !== 'ready' ? (
+        <div class="field-hint">
+          <Spinner small />
+          Asking Orca...
+        </div>
+      ) : hook ? (
+        <div class="hook">
+          <Icon name="webhook" size={16} />
+          <span class="grow">
+            <strong>{hook.automation ?? 'Webhook'}</strong>
+            <span class="muted small">{hook.state ?? 'In Orca'}</span>
+          </span>
+          <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} />
+        </div>
+      ) : info?.available ? (
+        <div class="stack">
+          <p class="muted small">
+            {v.bot.name} has no webhook yet. One press makes the automation "Messenger inbox": each message starts a run in {v.bot.name}'s Chat.
+          </p>
+          <div class="row">
+            <Button icon="sparkle" variant="primary" busy="mkhook" onClick={() => s.createWebhook()}>
+              Create webhook in Orca
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Note tone="info">
+          Orca's command line did not answer{info?.error ? ` (${info.error})` : ''}. Ask {v.bot.name} to make an automation that starts on{' '}
+          <code>webhook.call</code>, or see <ExternalLink href={SETUP_GUIDE}>the setup guide</ExternalLink>.
+        </Note>
+      )}
+    </div>
+  )
+}
+
+const WAITS = [0, 3000, 8000, 15000, 30000]
+
+function Behavior({ relay }: { relay: RelayInfo }) {
+  const s = useStore()
+  const { echo, quietMs, envManaged } = relay.settings
+  const locked = !relay.editable
+  const waits = WAITS.includes(quietMs) ? WAITS : [...WAITS, quietMs].sort((a, b) => a - b)
+  return (
+    <Card title="Behavior" icon="settings">
+      <div class="stack">
+        <Switch
+          label="Reply to voice notes with their transcript"
+          checked={echo}
+          onChange={(on) => s.saveSettings('echo', { echo: on }, on ? 'Transcripts are echoed.' : 'Transcripts are no longer echoed.')}
+          disabled={locked || envManaged.includes('RELAY_TRANSCRIPT_ECHO')}
+        />
+        <Field label="Wait for more messages before sending them to the bot" hint="Messages sent in a row reach the bot as one. 8 s is the default.">
+          <Segmented
+            label="Wait time"
+            options={waits.map((ms) => ({ value: String(ms), label: ms === 0 ? 'No wait' : `${ms / 1000} s` }))}
+            value={String(quietMs)}
+            onChange={(x) => s.saveSettings('quiet', { quietMs: Number(x) }, 'Saved. The relay restarted its channels.')}
+            disabled={locked || envManaged.includes('RELAY_DEBOUNCE_MS')}
+          />
+        </Field>
+        {envManaged.length ? <Note tone="info">Set by {envManaged.join(' and ')} on the relay's machine: change it there.</Note> : null}
+      </div>
+    </Card>
+  )
+}
+
+// --- The panel --------------------------------------------------------------------------------
+
+function Toast() {
+  const s = useStore()
+  const t = s.state.toast
+  if (!t) return null
+  return (
+    <div class={`toast toast-${t.tone}`} role={t.tone === 'danger' ? 'alert' : 'status'}>
+      <Icon name={t.tone === 'success' ? 'check' : t.tone === 'danger' ? 'alert' : 'info'} />
+      <span class="grow">{t.text}</span>
+      <button type="button" class="icon-btn" aria-label="Dismiss" onClick={() => s.set({ toast: null })}>
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+  )
+}
+
+function Body() {
+  const s = useStore()
+  const v = s.state.view
+  if (v === null) return <Loading />
+  if (v.focus === 'none') return <Empty art={<Icon name="bot" size={30} />} title="Select a bot" text="Pick a bot in the left sidebar to connect it to WhatsApp and your other channels." />
+  if (v.focus === 'unknown') return <ErrorState title="No bot selected" text={v.reason} onRetry={() => s.refresh()} />
+  const tab = s.state.tab
+  let content
+  if (!v.link) {
+    content = tab === 'home' ? <SetupHome v={v} /> : tab === 'service' ? <Service v={v} /> : <NeedRelay what={TABS.find((t) => t.id === tab)?.label ?? 'This'} />
+  } else {
+    const lv = v as Linked
+    content =
+      tab === 'home' ? (
+        <Home v={lv} />
+      ) : tab === 'whatsapp' ? (
+        <WhatsApp v={lv} />
+      ) : tab === 'telegram' ? (
+        <Telegram v={lv} />
+      ) : tab === 'custom' ? (
+        <Custom v={lv} />
+      ) : tab === 'service' ? (
+        <Service v={lv} />
+      ) : (
+        <Settings v={lv} />
+      )
+  }
+  return (
+    <>
+      <TabBar />
+      <div id="tabpanel" role="tabpanel" aria-labelledby={`tab-${tab}`} class="body">
+        {content}
+      </div>
+    </>
+  )
+}
+
+export function App() {
+  return (
+    <div class="app">
+      <Header />
+      <Body />
+      <Toast />
+    </div>
+  )
+}

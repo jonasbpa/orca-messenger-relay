@@ -1,0 +1,18 @@
+{
+  "name": "orca-relay-plugin-panel",
+  "version": "0.2.1",
+  "private": true,
+  "description": "Builds the Messenger Relay plugin panel (Preact) into panel/panel.js",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "scripts": {
+    "build": "esbuild src/panel/main.tsx --bundle --format=esm --target=es2022 --minify --legal-comments=eof --charset=utf8 --outfile=panel/panel.js"
+  },
+  "dependencies": {
+    "preact": "11.3.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
