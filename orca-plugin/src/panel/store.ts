@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { Bot, Connector, ConnectorEdit, Pairing, Preset, RelayMode, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
+import type { Bot, Connector, ConnectorEdit, NewInvite, Pairing, Preset, RelayMode, RequestItem, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkGroup,
@@ -13,7 +13,7 @@ import {
   type Draft,
   type TabId
 } from './logic'
-import { manualRequest, webhookPrompt } from '../inbox'
+import { webhookPrompt } from '../inbox'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -56,8 +56,8 @@ export type State = {
   pasteNote: { tone: 'danger' | 'info'; text: string } | null
   /** The webhook prompt was copied (this panel run). */
   asked: boolean
-  /** The manual webhook steps are open. */
-  manual: boolean
+  /** Invites made in this panel run, by connector id (the code is shown only here). */
+  invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
   /** A signing secret made here, shown until the panel closes so it can be copied into Orca. */
@@ -91,7 +91,7 @@ export function initial(): State {
     pasteNote: null,
     custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
     asked: false,
-    manual: false,
+    invites: {},
     confirmRemove: false,
     secret: null,
     hooks: { status: 'idle', info: null },
@@ -493,11 +493,52 @@ export class Store {
     this.toast(ok ? 'success' : 'danger', ok ? `Prompt copied: paste it into ${bot.name}'s chat.` : 'Could not copy the prompt.')
   }
 
-  /** Copies the rest of Orca's "Set up a webhook that" sentence, for the manual way. */
-  async copyManual(): Promise<void> {
-    const ok = (await this.bridge.copy?.(manualRequest())) ?? false
-    if (ok) this.set({ asked: true })
-    this.toast(ok ? 'success' : 'danger', ok ? 'Copied: paste it after "Set up a webhook that" in the chat.' : 'Could not copy.')
+  /** A one-time invite for a channel; its link (or code) shows until the panel closes. */
+  async makeInvite(c: Connector): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return false
+    const invite = (await this.run(`invite:${c.id}`, () =>
+      this.bridge.request('relay.invite', { botId: bot.id, id: c.id }, EDIT)
+    )) as NewInvite | null
+    if (!invite) return false
+    this.set({ invites: { ...this.state.invites, [c.id]: invite } })
+    await this.refresh()
+    return true
+  }
+
+  revokeInvite(c: Connector, invite: string): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(`revoke:${invite}`, () => this.bridge.request('relay.revokeInvite', { botId: bot.id, id: c.id, invite }, EDIT), 'Invite revoked.')
+  }
+
+  /** Lets a request in: a person joins who may talk; a group joins the allowed groups (with
+   *  groups turned on, only when mentioned, if they were off). */
+  allowRequest(c: Connector, r: RequestItem): Promise<boolean> {
+    if (r.kind === 'person') {
+      const allowed = c.allowed.includes(r.id) ? c.allowed : [...c.allowed, r.id]
+      return this.save(`allow:${r.id}`, { id: c.id, allowed }, `${r.name ?? r.id} may talk to the bot now.`)
+    }
+    const allowedGroups = c.groups.allowed.includes(r.id) ? c.groups.allowed : [...c.groups.allowed, r.id]
+    return this.save(
+      `allow:${r.id}`,
+      { id: c.id, allowedGroups, ...(c.groups.mode === 'off' ? { groups: 'mentions' as const } : {}) },
+      `${r.name ?? 'The group'} is allowed now.`
+    )
+  }
+
+  markRequest(c: Connector, r: RequestItem, action: 'ignore' | 'unignore' | 'forget'): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act(
+      `mark:${r.id}`,
+      () => this.bridge.request('relay.markRequest', { botId: bot.id, id: c.id, kind: r.kind, request: r.id, action }, EDIT),
+      action === 'ignore' ? 'Ignored: it stays quiet.' : action === 'unignore' ? 'Back in the requests.' : 'Forgotten.'
+    )
+  }
+
+  setAutoLeave(c: Connector, on: boolean): Promise<boolean> {
+    return this.save(`autoleave:${c.id}`, { id: c.id, autoLeave: on }, on ? 'The bot leaves groups you have not allowed.' : 'Auto-leave is off.')
   }
 
   /** Removes the relay the panel set up for this bot (after the owner confirmed). */

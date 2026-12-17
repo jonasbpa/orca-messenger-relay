@@ -165,9 +165,6 @@ test('delivery: a test message, the webhook prompt, and a signing secret made he
   assert.match(copied[0], /orca automations create --bot "Nova" --name "Messenger inbox"/)
   assert.match(copied[0], /do not make a second one/)
   copied.length = 0
-  await s.copyManual()
-  assert.match(copied[0], /^starts an automation named "Messenger inbox" in this chat/)
-  copied.length = 0
   assert.ok(await s.makeSecret())
   const secret = s.state.secret ?? ''
   assert.match(secret, /^whsec_[A-Za-z0-9+/]{43}=$/)
@@ -176,4 +173,24 @@ test('delivery: a test message, the webhook prompt, and a signing secret made he
   assert.deepEqual(copied, [secret])
   assert.equal(s.state.toast?.text, 'Signing secret copied.')
   assert.notEqual(newSecret(), newSecret())
+})
+
+test('requests: allow a person or a group, ignore; an invite shows once', async () => {
+  const req = (kind: 'person' | 'group', id: string) => ({ kind, id, name: 'Ana', firstSeen: 1, lastSeen: 2, count: 1, ignored: false, left: false })
+  const c = telegram({ requests: [req('person', '7'), req('group', '-100')] })
+  const { s, asked } = store({
+    'relay.view': () => linked([c]),
+    'relay.saveConnector': () => linked([c]),
+    'relay.markRequest': () => linked([c]),
+    'relay.invite': () => ({ code: 'Abc123Def456', link: 'https://t.me/nova_bot?start=Abc123Def456', expires: 'x' })
+  })
+  await s.refresh()
+  assert.ok(await s.allowRequest(c, req('person', '7')))
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', allowed: ['42', '7'] }])
+  assert.ok(await s.allowRequest(c, req('group', '-100')))
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', allowedGroups: ['-100'], groups: 'mentions' }])
+  assert.ok(await s.markRequest(c, req('person', '7'), 'ignore'))
+  assert.deepEqual(asked.at(-1), ['relay.markRequest', { botId: 'bot-1', id: 'telegram', kind: 'person', request: '7', action: 'ignore' }])
+  assert.ok(await s.makeInvite(c))
+  assert.equal(s.state.invites.telegram.link, 'https://t.me/nova_bot?start=Abc123Def456')
 })

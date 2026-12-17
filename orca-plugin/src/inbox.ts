@@ -34,13 +34,3 @@ export function webhookPrompt(botName: string): string {
   ].join('\n')
 }
 
-/**
- * The manual way, in Orca's own UI: "Add apps to <bot>" > "Add Webhooks" > "Add in chat" starts the
- * message "Set up a webhook that " in the bot's chat; this is the rest of that sentence.
- */
-export function manualRequest(): string {
-  return (
-    `starts an automation named "${INBOX_NAME}" in this chat on each call (group calls with the same body.messageId), ` +
-    `with this prompt: ${INBOX_PROMPT}`
-  )
-}

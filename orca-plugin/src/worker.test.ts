@@ -406,3 +406,18 @@ test("Orca's CLI is found by absolute path, never as a bare name next to Orca.ex
   const run = sys.runs.find((r) => r.args[0] === 'webhooks')
   assert.equal(run?.program, 'C:\\Orca\\resources\\bin\\orca.exe')
 })
+
+test('invites and requests go to the bot relay', async () => {
+  const { relay, sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  const worker = await mount(host('bot'))
+  const invite = await worker.request('relay.invite', { botId: BOT.id, id: 'telegram' })
+  assert.deepEqual(invite, { code: 'Abc123Def456', link: 'https://t.me/nova_bot?start=Abc123Def456', expires: '2026-12-18T00:00:00Z', qr: { size: 21, path: 'M0 0h7v1h-7z' } })
+  await worker.request('relay.markRequest', { botId: BOT.id, id: 'telegram', kind: 'person', request: '7', action: 'ignore' })
+  await worker.request('relay.markRequest', { botId: BOT.id, id: 'telegram', kind: 'group', request: '-100', action: 'forget' })
+  const puts = relay.calls.filter((c) => c.method === 'PUT' && c.path === '/v1/connectors/telegram/requests').map((c) => c.body)
+  assert.deepEqual(puts, [
+    { kind: 'person', id: '7', ignored: true },
+    { kind: 'group', id: '-100', forget: true }
+  ])
+})

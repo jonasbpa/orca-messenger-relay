@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 // The panel's views: the header, the tab bar and one view per tab (Home, WhatsApp, Telegram,
 // Custom, Service, Settings). They read the store's state and call its actions.
-import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, SeenGroup } from '../protocol'
+import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
 import {
   ago,
   checklist,
@@ -10,6 +10,7 @@ import {
   groupsSupported,
   health,
   problemText,
+  tabOf,
   tabHealth,
   TABS,
   type Linked,
@@ -104,6 +105,8 @@ function TabBar() {
         const on = s.state.tab === t.id
         const hl = t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? tabHealth(relay, t.id) : null
         const flag = hl?.tone ?? (t.id === 'settings' && relay && !relay.webhook.configured ? 'warn' : null)
+        const waiting =
+          t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? connectorsOn(relay, t.id).reduce((n, c) => n + pending(c).length, 0) : 0
         return (
           <button
             key={t.id}
@@ -120,7 +123,7 @@ function TabBar() {
           >
             <span class="tab-icon">
               <TabIcon id={t.id} />
-              {flag ? <Dot tone={flag} /> : null}
+              {waiting > 0 ? <span class="tab-count">{waiting > 9 ? '9+' : waiting}</span> : flag ? <Dot tone={flag} /> : null}
             </span>
             <span class="tab-label">{t.label}</span>
           </button>
@@ -353,6 +356,7 @@ function Home({ v }: { v: Linked }) {
       </div>
       {relay && !relay.webhook.configured ? <FinishWebhook v={v} /> : null}
       {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
+      {relay ? <RequestsWaiting relay={relay} /> : null}
       <InstallCard v={v} />
       {relay && left.length ? (
         <Card title="Setup" icon="check">
@@ -446,8 +450,7 @@ function FinishWebhook({ v }: { v: Linked }) {
       <div class="stack">
         <ol class="howto">
           <li>
-            Copy the prompt and paste it into {v.bot.name}'s chat: it makes the webhook "Messenger inbox" (or do it manually: steps on the Settings
-            tab).
+            Copy the prompt and paste it into {v.bot.name}'s chat: it makes the webhook "Messenger inbox".
           </li>
           <li>
             Press <strong>Copy URL</strong> on that card in the chat, and paste it on the Settings tab.
@@ -460,6 +463,34 @@ function FinishWebhook({ v }: { v: Linked }) {
           <Button icon="settings" onClick={() => s.setTab('settings')}>
             Paste the URL
           </Button>
+        </div>
+      </div>
+    </section>
+  )
+}
+
+/** Home: requests waiting, per channel. */
+function RequestsWaiting({ relay }: { relay: RelayInfo }) {
+  const s = useStore()
+  const rows = relay.connectors.map((c) => ({ c, n: pending(c).length })).filter((x) => x.n > 0)
+  if (!rows.length) return null
+  const total = rows.reduce((n, x) => n + x.n, 0)
+  return (
+    <section class="card card-warn">
+      <header class="card-head">
+        <h3>
+          <Icon name="bell" />
+          {total} {total === 1 ? 'request' : 'requests'} waiting
+        </h3>
+      </header>
+      <div class="stack">
+        <p class="muted small">People or groups wrote to the bot without being allowed. Nothing of it reached the bot.</p>
+        <div class="row">
+          {rows.map(({ c, n }) => (
+            <Button key={c.id} small onClick={() => s.setTab(tabOf(c))}>
+              {c.id}: {n}
+            </Button>
+          ))}
         </div>
       </div>
     </section>
@@ -634,6 +665,141 @@ function groupChoices(c: Connector, ticked: string[]): SeenGroup[] {
   return [...seen, ...missing]
 }
 
+/** Pending requests of a channel: who is waiting (not ignored, the bot still in the group). */
+export function pending(c: Connector): RequestItem[] {
+  return (c.requests ?? []).filter((r) => !r.ignored && !r.left)
+}
+
+function who(r: RequestItem): string {
+  if (r.kind === 'group') return r.name ?? r.id
+  return [r.name, r.username ? `@${r.username}` : null].filter(Boolean).join(' ') || r.id
+}
+
+/** People and groups that wrote to the bot without being allowed. Their text is untrusted:
+ *  shown as plain text only. */
+function Requests({ c, locked }: { c: Connector; locked: boolean }) {
+  const s = useStore()
+  const all = c.requests ?? []
+  if (!c.strangersSupported && all.length === 0) return null
+  const open = pending(c)
+  const ignored = all.filter((r) => r.ignored)
+  const left = all.filter((r) => r.left && !r.ignored)
+  return (
+    <Card title="Requests" icon="bell" extra={open.length ? <span class="count count-warn">{open.length}</span> : null}>
+      <div class="stack">
+        {open.length === 0 ? (
+          <p class="muted small">Nobody is waiting. People who write to the bot without being allowed, and groups it is added to, show up here.</p>
+        ) : (
+          <div class="list">
+            {open.map((r) => (
+              <div key={`${r.kind}:${r.id}`} class="list-row request">
+                <Icon name={r.kind === 'group' ? 'group' : 'users'} size={16} />
+                <span class="grow">
+                  <strong>{who(r)}</strong>
+                  <span class="muted small mono">{r.id}</span>
+                  {r.preview ? <span class="preview small" title="What they wrote (untrusted)">“{r.preview}”</span> : null}
+                  <span class="muted small">
+                    {r.count} {r.count === 1 ? 'message' : 'messages'} · first {ago(r.firstSeen, s.state.now)}
+                  </span>
+                </span>
+                {locked ? null : (
+                  <span class="row">
+                    <Button icon="check" variant="primary" small busy={`allow:${r.id}`} onClick={() => s.allowRequest(c, r)}>
+                      Allow
+                    </Button>
+                    <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'ignore')}>
+                      Ignore
+                    </Button>
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {left.length ? (
+          <p class="muted small">
+            Left: {left.map(who).join(', ')} (auto-leave). To bring the bot back, allow the group and add the bot to it again.
+          </p>
+        ) : null}
+        {ignored.length ? (
+          <Disclosure icon="x" title={`Ignored (${ignored.length})`}>
+            <div class="list">
+              {ignored.map((r) => (
+                <div key={`${r.kind}:${r.id}`} class="list-row request">
+                  <Icon name={r.kind === 'group' ? 'group' : 'users'} size={16} />
+                  <span class="grow">
+                    <strong>{who(r)}</strong>
+                    <span class="muted small mono">{r.id}</span>
+                  </span>
+                  <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'unignore')}>
+                    Undo
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </Disclosure>
+        ) : null}
+      </div>
+    </Card>
+  )
+}
+
+/** One-time invites: a link (Telegram, or WhatsApp once the number is known) or a code to send. */
+function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
+  const s = useStore()
+  if (!c.strangersSupported || locked) return null
+  const made = s.state.invites[c.id]
+  const open = c.invites ?? []
+  const telegram = c.channel === 'telegram'
+  return (
+    <Card title="Invite someone" icon="link">
+      <div class="stack">
+        <p class="muted small">
+          {telegram
+            ? 'A one-time link: whoever opens it and presses Start may talk to the bot, and gets a short welcome.'
+            : 'A one-time code: whoever sends it as their first message may talk to the bot, and gets a short welcome.'}{' '}
+          It works once and expires in 24 hours.
+        </p>
+        {made ? (
+          <div class="invite">
+            {made.qr ? <QrCode size={made.qr.size} path={made.qr.path} label="Invite link QR code" /> : null}
+            <div class="secret-out">
+              <code class="mono">{made.link ?? made.code}</code>
+              <Button icon="copy" small onClick={() => s.copy(made.link ?? made.code, made.link ? 'Invite link' : 'Invite code')}>
+                Copy
+              </Button>
+            </div>
+            {made.link ? null : (
+              <p class="muted small">Ask them to send this code as their first message to the bot's WhatsApp number.</p>
+            )}
+          </div>
+        ) : null}
+        <div class="row">
+          <Button icon="plus" variant={made ? 'secondary' : 'primary'} busy={`invite:${c.id}`} onClick={() => s.makeInvite(c)}>
+            {made ? 'Make another' : telegram ? 'Make an invite link' : 'Make an invite code'}
+          </Button>
+        </div>
+        {open.length ? (
+          <div class="list">
+            {open.map((i) => (
+              <div key={i.id} class="list-row request">
+                <Icon name="key" size={16} />
+                <span class="grow">
+                  <strong class="mono">…{i.hint}</strong>
+                  <span class="muted small">expires {new Date(i.expires).toLocaleString()}</span>
+                </span>
+                <Button small variant="ghost" busy={`revoke:${i.id}`} onClick={() => s.revokeInvite(c, i.id)}>
+                  Revoke
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </Card>
+  )
+}
+
 function Groups({ c, locked }: { c: Connector; locked: boolean }) {
   const s = useStore()
   if (!groupsSupported(c)) return null
@@ -644,6 +810,20 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
     <Card title="Groups" icon="group">
       <div class="stack">
         <Segmented label="When the bot reads groups" options={GROUP_MODES} value={d.groupMode} onChange={(m) => s.edit(c, { groupMode: m })} disabled={locked} />
+        {c.leaveGroupsSupported ? (
+          <Switch
+            label={`Leave groups you have not allowed after ${c.autoLeaveMinutes ?? 10} minutes`}
+            checked={c.autoLeaveMinutes != null}
+            onChange={(on) => s.setAutoLeave(c, on)}
+            disabled={locked}
+          />
+        ) : null}
+        {telegram ? (
+          <Note tone="info">
+            In @BotFather, <code>/setjoingroups</code> stops others from adding the bot to groups, and <code>/setprivacy</code> decides whether it sees
+            every group message or only those meant for it.
+          </Note>
+        ) : null}
         {d.groupMode === 'off' ? (
           <p class="muted small">The bot stays out of group chats.</p>
         ) : (
@@ -856,7 +1036,9 @@ function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
       {c.state === 'loggedOut' ? (
         <Note tone="danger">The phone unlinked this device. Turn the channel off and on again to get a new QR code.</Note>
       ) : null}
+      <Requests c={c} locked={locked} />
       <People c={c} locked={locked} />
+      <InviteCard c={c} locked={locked} />
       <Groups c={c} locked={locked} />
       {c.lastInbound ? <p class="muted small">Last message {ago(Date.parse(c.lastInbound), Date.now())}.</p> : null}
       <RemoveChannel c={c} locked={locked} />
@@ -941,7 +1123,9 @@ function TelegramConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
       <ConnectorHead relay={relay} c={c} title="Telegram" kind="Built-in connector" />
       <Locks c={c} relay={relay} />
       <Problem c={c} />
+      <Requests c={c} locked={locked} />
       <People c={c} locked={locked} />
+      <InviteCard c={c} locked={locked} />
       <Groups c={c} locked={locked} />
       <Card title="Bot token" icon="key">
         {replacing ? (
@@ -1060,7 +1244,9 @@ function CustomConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
       <ConnectorHead relay={relay} c={c} title={c.id} kind={`${c.kind} connector · channel ${c.channel}`} />
       <Locks c={c} relay={relay} />
       <Problem c={c} />
+      <Requests c={c} locked={locked} />
       <People c={c} locked={locked} />
+      <InviteCard c={c} locked={locked} />
       <Groups c={c} locked={locked} />
       <RemoveChannel c={c} locked={locked} />
       <SaveBar c={c} />
@@ -1381,55 +1567,23 @@ function WebhookAutomation({ v }: { v: Linked }) {
   )
 }
 
-/** The two ways to make the webhook: a prompt for the bot, or by hand in Orca. The plugin never
- *  makes an automation itself. */
+/** The way to make the webhook: a prompt the owner pastes into the bot's chat (the plugin never
+ *  makes an automation itself). */
 function PromptSteps({ v }: { v: Linked }) {
   const s = useStore()
   const name = v.bot.name
   return (
     <div class="stack">
-      <div class="grid2 ways">
-        <div class="way">
-          <strong>
-            Copy prompt <Tag text="Recommended" />
-          </strong>
-          <span class="muted small">Paste it into {name}'s chat: {name} makes "Messenger inbox" there, with its Copy URL card.</span>
-          <Button icon="copy" variant="primary" small onClick={() => s.copyPrompt()}>
-            Copy prompt
-          </Button>
-        </div>
-        <div class="way">
-          <strong>Do it manually</strong>
-          <span class="muted small">Make the webhook yourself in Orca, step by step.</span>
-          <Button icon="list" small onClick={() => s.set({ manual: !s.state.manual })}>
-            {s.state.manual ? 'Hide the steps' : 'Show the steps'}
-          </Button>
-        </div>
+      <p class="muted small">
+        Copy the prompt and paste it into {name}'s chat: {name} makes the webhook "Messenger inbox" there, and its card in the chat has{' '}
+        <strong>Copy URL</strong>.
+      </p>
+      <div class="row">
+        <Button icon="copy" variant="primary" onClick={() => s.copyPrompt()}>
+          Copy prompt
+        </Button>
+        {s.state.asked ? <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} /> : null}
       </div>
-      {s.state.manual ? (
-        <ol class="howto">
-          <li>
-            In Orca open <strong>Add apps to {name}</strong>, choose <strong>Add Webhooks</strong>, then <strong>Add in chat</strong>. Orca starts the
-            message "Set up a webhook that " in {name}'s chat.
-          </li>
-          <li>
-            Paste the rest of the sentence after it and send:{' '}
-            <Button icon="copy" small onClick={() => s.copyManual()}>
-              Copy the rest
-            </Button>{' '}
-            (an automation named "Messenger inbox" in this chat, with its prompt).
-          </li>
-          <li>
-            When the "Messenger inbox" card shows in the chat, press <strong>Copy URL</strong> and paste it below (step 2).
-          </li>
-        </ol>
-      ) : null}
-      {s.state.asked ? (
-        <div class="row">
-          <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} />
-          <span class="muted small">Check again once the webhook is made.</span>
-        </div>
-      ) : null}
     </div>
   )
 }

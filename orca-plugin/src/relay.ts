@@ -1,5 +1,5 @@
 // The relay's admin API as the worker calls it. Pure apart from `fetch`, which tests replace.
-import type { ConnectorEdit, Pairing, RelayInfo, SettingsEdit, TokenCheck } from './protocol'
+import type { ConnectorEdit, NewInvite, Pairing, RelayInfo, SettingsEdit, TokenCheck } from './protocol'
 
 export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -125,6 +125,41 @@ export async function saveSettings(
 export async function sendTest(fetchImpl: Fetch, base: string, token: string): Promise<{ via: string }> {
   const body = (await call(fetchImpl, base, token, '/v1/test', { method: 'POST' })) as { via?: unknown }
   return { via: typeof body.via === 'string' ? body.via : 'unknown' }
+}
+
+export async function createInvite(fetchImpl: Fetch, base: string, token: string, id: string): Promise<NewInvite> {
+  const body = (await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}/invites`, { method: 'POST' })) as {
+    code?: unknown
+    link?: unknown
+    qr?: { size?: unknown; path?: unknown } | null
+    invite?: { expires?: unknown }
+  }
+  if (typeof body.code !== 'string') throw new RelayError('The relay made no invite.')
+  const out: NewInvite = {
+    code: body.code,
+    link: typeof body.link === 'string' ? body.link : null,
+    expires: typeof body.invite?.expires === 'string' ? body.invite.expires : ''
+  }
+  if (typeof body.qr?.size === 'number' && typeof body.qr.path === 'string') out.qr = { size: body.qr.size, path: body.qr.path }
+  return out
+}
+
+export async function revokeInvite(fetchImpl: Fetch, base: string, token: string, id: string, invite: string): Promise<void> {
+  await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}/invites/${encodeURIComponent(invite)}`, { method: 'DELETE' })
+}
+
+export async function markRequest(
+  fetchImpl: Fetch,
+  base: string,
+  token: string,
+  id: string,
+  body: { kind: string; id: string; ignored?: boolean; forget?: boolean }
+): Promise<void> {
+  await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}/requests`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body)
+  })
 }
 
 export async function removeConnector(fetchImpl: Fetch, base: string, token: string, id: string): Promise<void> {

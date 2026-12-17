@@ -79,6 +79,12 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
         relay.outbox = relay.outbox.filter((b) => b.id !== id)
         return json(200, { ok: true })
       }
+      const inv = /^\/v1\/connectors\/([^/]+)\/invites$/.exec(u.pathname)
+      if (method === 'POST' && inv) {
+        return json(200, { ok: true, code: 'Abc123Def456', link: 'https://t.me/nova_bot?start=Abc123Def456', invite: { expires: '2026-12-18T00:00:00Z' }, qr: { size: 21, path: 'M0 0h7v1h-7z' } })
+      }
+      const req = /^\/v1\/connectors\/([^/]+)\/requests$/.exec(u.pathname)
+      if (method === 'PUT' && req) return json(200, { ok: true })
       if (method === 'POST' && u.pathname === '/v1/test') {
         if (relay.info.webhook.configured) return json(200, { ok: true, via: 'webhook' })
         relay.outbox.push({ id: `test-${relay.outbox.length}`, channel: 'relay-test', chatId: 'relay-test', payload: { channel: 'relay-test' } })

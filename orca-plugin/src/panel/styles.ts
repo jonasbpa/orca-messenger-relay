@@ -340,10 +340,15 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .more > .stack { padding: 0 12px 12px; }
 .more > summary:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: inherit; }
 
-/* Two ways to make the webhook */
-.ways { gap: 8px; }
-.way { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); align-items: flex-start; }
-.way .badge { margin-left: 4px; }
+/* Requests and invites */
+.request { cursor: default; align-items: flex-start; }
+.request .grow { gap: 2px; }
+.preview { color: var(--fg); font-style: italic; overflow-wrap: anywhere; }
+.count-warn { background: color-mix(in srgb, var(--warn) var(--tint), transparent); color: var(--warn); }
+.tab-count { position: absolute; right: -9px; top: -6px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px; background: var(--warn); color: #fff; font-size: 9.5px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 0 0 2px var(--muted); }
+.tab.is-on .tab-count { box-shadow: 0 0 0 2px var(--card); }
+.invite { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.invite .secret-out { align-self: stretch; }
 
 /* Required steps */
 .card-warn { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); background: color-mix(in srgb, var(--warn) 6%, var(--card)); }

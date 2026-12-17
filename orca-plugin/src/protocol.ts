@@ -31,7 +31,36 @@ export type Connector = {
   detail?: string | null
   pairing?: boolean
   lastInbound?: string | null
+  /** The account the connector runs as (`@bot` on Telegram, a WhatsApp number). */
+  account?: string | null
+  /** The connector tells the relay about strangers (requests, invites). */
+  strangersSupported?: boolean
+  leaveGroupsSupported?: boolean
+  /** Minutes before leaving a group nobody allowed; null: auto-leave is off. */
+  autoLeaveMinutes?: number | null
+  requests?: RequestItem[]
+  invites?: InviteItem[]
 }
+
+/** Someone not allowed who wrote to the bot, or a group it is in. `preview` is untrusted. */
+export type RequestItem = {
+  kind: 'person' | 'group'
+  id: string
+  name?: string
+  username?: string
+  preview?: string
+  firstSeen: number
+  lastSeen: number
+  count: number
+  ignored: boolean
+  left: boolean
+}
+
+/** An open invite (never its code). */
+export type InviteItem = { id: string; hint: string; created: string; expires: string }
+
+/** A new invite: its code, shown once, and the link that carries it. */
+export type NewInvite = { code: string; link: string | null; qr?: { size: number; path: string }; expires: string }
 
 export type RelayInfo = {
   version: string
@@ -134,6 +163,8 @@ export type ConnectorEdit = {
   groups?: GroupMode
   allowedGroups?: string[]
   groupSenders?: 'allowed' | 'anyone'
+  autoLeave?: boolean
+  autoLeaveMinutes?: number
   /** Adding a connector of your own (instead of `preset`): its channel and the program that runs
    *  it. Only a relay on this machine takes it. */
   custom?: { channel: string; command: string[] }
@@ -173,6 +204,14 @@ declare module 'orca' {
     'relay.removeRelay': { input: BotInput; output: View }
     /** Sends a test message through the path messages take now. */
     'relay.test': { input: BotInput; output: { via: string } }
+    /** A one-time invite for a channel. */
+    'relay.invite': { input: BotInput & { id: string }; output: NewInvite }
+    'relay.revokeInvite': { input: BotInput & { id: string; invite: string }; output: View }
+    /** Ignores a request, takes the ignore back, or forgets it. */
+    'relay.markRequest': {
+      input: BotInput & { id: string; kind: 'person' | 'group'; request: string; action: 'ignore' | 'unignore' | 'forget' }
+      output: View
+    }
     /** Asks Telegram whether a bot token is valid (nothing is saved). */
     'relay.checkTelegram': { input: { token: string }; output: TokenCheck }
   }

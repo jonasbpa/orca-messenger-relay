@@ -27,6 +27,9 @@ import {
   checkTelegramToken,
   checkToken,
   connectors,
+  createInvite,
+  markRequest,
+  revokeInvite,
   olderVersion,
   pairing,
   RelayError,
@@ -550,6 +553,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
     const { via } = await sendTest(deps.sys.fetch, reach.url, reach.token)
     return { via }
+  })
+
+  orca.panels.handle('relay.invite', async ({ botId, id }) => {
+    const bot = await relays.selected(botId)
+    const reach = await relays.reach(bot)
+    if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
+    const invite = await createInvite(deps.sys.fetch, reach.url, reach.token, id)
+    relays.notify()
+    return invite
+  })
+
+  orca.panels.handle('relay.revokeInvite', async ({ botId, id, invite }) => {
+    const bot = await relays.selected(botId)
+    const reach = await relays.reach(bot)
+    if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
+    await revokeInvite(deps.sys.fetch, reach.url, reach.token, id, invite)
+    return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.markRequest', async ({ botId, id, kind, request, action }) => {
+    const bot = await relays.selected(botId)
+    const reach = await relays.reach(bot)
+    if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
+    const body = action === 'forget' ? { kind, id: request, forget: true } : { kind, id: request, ignored: action === 'ignore' }
+    await markRequest(deps.sys.fetch, reach.url, reach.token, id, body)
+    return relays.viewFor(bot)
   })
 
   orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
