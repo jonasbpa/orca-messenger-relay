@@ -215,11 +215,11 @@ function SetupHome({ v }: { v: Unlinked }) {
       />
       <InstallCard v={v} />
       {setup.candidates.length > 0 ? (
-        <Card title="Relays already running here" icon="service">
+        <Card title="Relays already running here" icon="relay">
           <div class="list">
             {setup.candidates.map((c) => (
               <button key={c.url} type="button" class="list-row" disabled={!!s.state.busy} onClick={() => void s.pair(c.url)}>
-                <Icon name="service" size={18} />
+                <Icon name="relay" size={18} />
                 <span class="grow">
                   <strong>{c.botName}</strong>
                   <span class="muted small">
@@ -259,7 +259,7 @@ function SetupHome({ v }: { v: Unlinked }) {
 function NeedRelay({ what }: { what: string }) {
   const s = useStore()
   return (
-    <Empty art={<Icon name="service" size={28} />} title="Set the relay up first" text={`${what} needs this bot's relay. Home sets it up in two clicks.`}>
+    <Empty art={<Icon name="relay" size={28} />} title="Set the relay up first" text={`${what} needs this bot's relay. Home sets it up in two clicks.`}>
       <Button icon="home" variant="primary" onClick={() => s.setTab('home')}>
         Go to Home
       </Button>

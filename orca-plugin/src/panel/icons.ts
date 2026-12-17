@@ -7,8 +7,10 @@ export type Shape = { d?: string; circle?: [number, number, number]; fill?: bool
 export const ICONS: Record<string, Shape[]> = {
   home: [{ d: 'M3 10.5 12 3l9 7.5' }, { d: 'M5.5 9v11h13V9' }, { d: 'M10 20v-6h4v6' }],
   custom: [{ d: 'M4 4h7v7H4z' }, { d: 'M13 13h7v7h-7z' }, { d: 'M4 13h7v7H4z' }, { d: 'M16.5 3.5v7M13 7h7' }],
-  // The relay's own icon: Lucide "waypoints" (ISC License, see THIRD_PARTY_NOTICES.md).
-  service: [
+  // The Service tab: a server.
+  service: [{ d: 'M4 4h16v6H4zM4 14h16v6H4z' }, { d: 'M8 7h.01M8 17h.01' }],
+  // The relay (the plugin's own icon): Lucide "waypoints" (ISC License, see THIRD_PARTY_NOTICES.md).
+  relay: [
     { d: 'm10.586 5.414-5.172 5.172' },
     { d: 'm18.586 13.414-5.172 5.172' },
     { d: 'M6 12h12' },
