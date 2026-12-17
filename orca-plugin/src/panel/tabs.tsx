@@ -340,7 +340,7 @@ function Home({ v }: { v: Linked }) {
         ) : null}
       </div>
       <InstallCard v={v} />
-      {left.length ? (
+      {relay && left.length ? (
         <Card title="Setup" icon="check">
           <ul class="checklist">
             {list.map((x) => (
@@ -357,6 +357,8 @@ function Home({ v }: { v: Linked }) {
           </ul>
         </Card>
       ) : null}
+      {relay ? (
+        <>
       <h4 class="section-title">Channels</h4>
       <div class="tiles">
         <Tile relay={relay} tab="whatsapp" name="WhatsApp" />
@@ -383,6 +385,8 @@ function Home({ v }: { v: Linked }) {
           </button>
         ) : null}
       </div>
+        </>
+      ) : null}
       {relay ? (
         <Card title="Activity" icon="clock">
           <Facts
