@@ -361,6 +361,54 @@ pub fn write(config: &Config, id: &str, edit: &Edit) -> Result<(), EditError> {
         .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
 }
 
+/// The new text of `relay.toml` without the connector `id`.
+pub fn apply_remove(text: &str, id: &str) -> Result<String, EditError> {
+    let mut doc: DocumentMut =
+        text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    let tables = doc
+        .get_mut("connector")
+        .and_then(Item::as_array_of_tables_mut)
+        .ok_or_else(|| EditError::Conflict(format!("connector {id} is not in relay.toml")))?;
+    let at = tables
+        .iter()
+        .position(|t| t.get("id").and_then(Item::as_str) == Some(id))
+        .ok_or_else(|| EditError::Conflict(format!("connector {id} is not in relay.toml")))?;
+    tables.remove(at);
+    if tables.is_empty() {
+        doc.remove("connector");
+    }
+    Ok(doc.to_string())
+}
+
+/// Removes a connector from the relay's `relay.toml` (refused for connectors the environment
+/// sets), checked and written like an edit. Its saved state (a WhatsApp session) stays in the
+/// state folder. The caller restarts the relay.
+pub fn remove(config: &Config, id: &str) -> Result<(), EditError> {
+    let file = config.file.as_deref().ok_or_else(|| {
+        EditError::Conflict(
+            "this relay runs without a relay.toml; its connectors come from RELAY_* variables".into(),
+        )
+    })?;
+    if !config.connectors.iter().any(|c| c.id == id) {
+        return Err(EditError::Conflict(format!("unknown connector {id}")));
+    }
+    if config.env_managed.iter().any(|m| m == id) {
+        return Err(EditError::Conflict(format!(
+            "connector {id} is set by RELAY_* variables (environment or .env); change it there"
+        )));
+    }
+    let file = &std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
+    let next = apply_remove(&text, id)?;
+    config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
+        let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
+        EditError::Invalid(e)
+    })?;
+    write_private(file, &next)
+        .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
+}
+
 /// The body of `PUT /v1/settings`: relay-wide behavior. What is left out stays.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -590,6 +638,18 @@ channel = "whatsapp"
 command = ["whatsmeow-connector"]
 settings = { allowed = ["15550100"] }
 "#;
+
+    #[test]
+    fn removes_a_connector_and_keeps_the_rest() {
+        let out = apply_remove(FILE, "whatsapp").unwrap();
+        assert!(!out.contains("whatsmeow-connector"), "{out}");
+        assert!(out.contains("# My relay. Keep this comment."));
+        assert!(out.contains("allowed = [\"42\"] # me"));
+        let none = apply_remove(&out, "telegram").unwrap();
+        assert!(!none.contains("[[connector]]"), "{none}");
+        assert!(none.contains("bot_name = \"Nova\""));
+        assert!(matches!(apply_remove(FILE, "nope"), Err(EditError::Conflict(_))));
+    }
 
     #[test]
     fn edits_in_place_and_keeps_comments() {

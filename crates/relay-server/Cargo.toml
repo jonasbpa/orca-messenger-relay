@@ -22,6 +22,7 @@ base64.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
+qrcode.workspace = true
 relay-connector.workspace = true
 relay-core.workspace = true
 relay-store.workspace = true

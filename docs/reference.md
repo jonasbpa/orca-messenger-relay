@@ -147,9 +147,10 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
 | `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
 | `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders? }` | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
+| `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
 | `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey? }` | `{ ok, restarting }`, likewise |
 | `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `stopping` |
-| `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
+| `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value }, qr? }`; for a QR code `qr` is `{ size, path }`: SVG path data of its dark modules on a `size` × `size` grid (no quiet zone) |
 | `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
 | `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
 

@@ -116,7 +116,7 @@ pub fn router(core: Arc<Core>) -> Router {
     app.route("/v1/status", get(status))
         .route("/v1/shutdown", post(shutdown))
         .route("/v1/connectors", get(connectors))
-        .route("/v1/connectors/{id}", axum::routing::put(edit_connector))
+        .route("/v1/connectors/{id}", axum::routing::put(edit_connector).delete(remove_connector))
         .route("/v1/settings", axum::routing::put(edit_settings))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
@@ -469,6 +469,26 @@ async fn edit_connector(
     Ok(Json(json!({"ok": true, "restarting": true})))
 }
 
+/// Removes a connector from `relay.toml`, then restarts the connectors like an edit.
+async fn remove_connector(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::remove(&core.config, &id).map_err(|e| match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    })?;
+    core.audit.write("connector-removed", json!({"connector": id}));
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
 /// What changes, as server-sent events (`data:` lines of JSON), until the client goes or the
 /// relay stops. A client that falls behind skips what it missed and gets a `lagged` event.
 async fn events(
@@ -537,7 +557,37 @@ async fn pairing(
     let handle =
         core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
     let s = handle.snapshot();
-    Ok(Json(json!({"ok": true, "state": s.status.state, "pairing": s.pairing})))
+    // A QR code also comes drawn, as SVG path data of its dark modules, so a client needs no QR
+    // library to show it.
+    let qr = s.pairing.as_ref().filter(|p| p.kind == "qr").and_then(|p| qr_path(&p.value));
+    let mut body = json!({"ok": true, "state": s.status.state, "pairing": s.pairing});
+    if let Some((size, path)) = qr {
+        body["qr"] = json!({"size": size, "path": path});
+    }
+    Ok(Json(body))
+}
+
+/// A QR code as SVG path data: one `M x y h n v1 h -n z` rectangle per run of dark modules in a
+/// row, on a grid of `size` modules (no quiet zone).
+pub fn qr_path(value: &str) -> Option<(usize, String)> {
+    let code = qrcode::QrCode::new(value.as_bytes()).ok()?;
+    let size = code.width();
+    let mut path = String::new();
+    for y in 0..size {
+        let mut x = 0;
+        while x < size {
+            if code[(x, y)] != qrcode::Color::Dark {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < size && code[(x, y)] == qrcode::Color::Dark {
+                x += 1;
+            }
+            path.push_str(&format!("M{start} {y}h{}v1h-{}z", x - start, x - start));
+        }
+    }
+    Some((size, path))
 }
 
 /// A received file, for bots on another machine (inbox only).
@@ -561,4 +611,18 @@ async fn file(
         data,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qr_path;
+
+    #[test]
+    fn draws_a_qr_code_as_path_data() {
+        let (size, path) = qr_path("2@abc,def,ghi").unwrap();
+        // Version 1 is 21 modules wide; finder patterns start at the corners.
+        assert_eq!(size, 21);
+        assert!(path.starts_with("M0 0h7v1h-7z"), "{path}");
+        assert!(path.split('z').filter(|s| !s.is_empty()).all(|r| r.starts_with('M') && r.contains('h')));
+    }
 }

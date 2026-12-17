@@ -937,7 +937,42 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     assert!(after.contains(BOT_TOKEN));
     let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "7"]);
+
+    // Removing a connector: refused with the bot's token, then done with the admin token.
+    let done = tokio::spawn(relay_server::run(
+        reloaded,
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
+        std::future::pending(),
+    ));
+    wait_healthy(&base).await;
+    let res =
+        client.delete(format!("{base}/v1/connectors/telegram")).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client.delete(format!("{base}/v1/connectors/nope")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 409);
+    let res =
+        client.delete(format!("{base}/v1/connectors/telegram")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Restart);
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with("# kept comment"));
+    assert!(!after.contains("[[connector]]"), "{after}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn factory_of(mock: &Arc<Mock>) -> ConnectorFactory {
+    let m = mock.clone();
+    Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>))
+}
+
+async fn wait_healthy(base: &str) {
+    for _ in 0..100 {
+        if reqwest::get(format!("{base}/healthz")).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn group_message(id: &str, sender: &str, group: &str, text: &str, mentioned: bool) -> Inbound {
