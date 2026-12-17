@@ -83,6 +83,16 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
         if (!existing) relay.info.connectors.push(next)
         return json(200, { ok: true, restarting: true })
       }
+      if (method === 'DELETE' && m) {
+        const id = decodeURIComponent(m[1])
+        if (!relay.info.connectors.some((c) => c.id === id)) return json(409, { ok: false, error: `unknown connector ${id}` })
+        relay.info.connectors = relay.info.connectors.filter((c) => c.id !== id)
+        return json(200, { ok: true, restarting: true })
+      }
+      const p = /^\/v1\/connectors\/([^/]+)\/pairing$/.exec(u.pathname)
+      if (method === 'GET' && p) {
+        return json(200, { ok: true, state: 'pairing', pairing: { kind: 'qr', value: '2@abc' }, qr: { size: 21, path: 'M0 0h7v1h-7z' } })
+      }
       if (method === 'PUT' && u.pathname === '/v1/settings') {
         const edit = body as { echo?: boolean; quietMs?: number }
         if (edit.echo !== undefined) relay.info.settings.echo = edit.echo

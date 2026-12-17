@@ -23,8 +23,21 @@ import {
   type Managed
 } from './local'
 import type { Bot, ConnectorEdit, LinkInfo, SettingsEdit, Setup, View } from './protocol'
-import { checkToken, connectors, RelayError, relayUrl, saveConnector, saveSettings, waitForRestart } from './relay'
+import {
+  checkTelegramToken,
+  checkToken,
+  connectors,
+  olderVersion,
+  pairing,
+  RelayError,
+  relayUrl,
+  removeConnector,
+  saveConnector,
+  saveSettings,
+  waitForRestart
+} from './relay'
 import { pathsOf, realSys, type Sys } from './system'
+import { createWebhook, listWebhooks } from './webhooks'
 
 /** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
 const REMOTE = 'links'
@@ -149,10 +162,13 @@ class Relays {
 
   async setup(live: Instance[]): Promise<Setup> {
     const binary = await findBinary(deps.sys)
+    const found = binary ? await binaryVersion(deps.sys, binary) : null
+    const version = await pluginVersion()
     return {
       binary,
-      binaryVersion: binary ? await binaryVersion(deps.sys, binary) : null,
-      version: await pluginVersion(),
+      binaryVersion: found,
+      version,
+      updateAvailable: !!found && olderVersion(found, version),
       canInstall: releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
       candidates: live.filter((i) => !i.orcaBotId).map((i) => ({ url: i.url, botName: i.botName, version: i.version }))
     }
@@ -345,7 +361,26 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.install', async ({ botId }) => {
     const bot = await relays.selected(botId)
-    await installBinary(deps.sys, await pluginVersion())
+    // An update replaces the program the plugin's relays run: stop those first (a running
+    // program cannot be replaced on Windows), then start them again.
+    const live = await instances(deps.sys)
+    const running = Object.entries(await relays.managed()).filter(([, m]) =>
+      live.some((i) => samePath(i.configFile, m.configFile))
+    )
+    for (const [id, m] of running) await relays.stop(id, m)
+    try {
+      await installBinary(deps.sys, await pluginVersion())
+    } finally {
+      for (const [id, m] of running) {
+        try {
+          await relays.start(id, m)
+        } catch (err) {
+          orca.log(`could not start the relay of bot ${id} again: ${message(err)}`)
+        }
+      }
+    }
+    if (running.some(([id]) => id === bot.id)) await relays.waitForLocal(bot.id)
+    relays.notify()
     return relays.viewFor(bot)
   })
 
@@ -438,8 +473,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   })
 
-  orca.panels.handle('relay.saveConnector', (edit: ConnectorEdit): Promise<View> => {
+  orca.panels.handle('relay.saveConnector', async (edit: ConnectorEdit): Promise<View> => {
     const { botId, ...rest } = edit
+    if (rest.custom) {
+      // A command line goes only to a relay on this machine, with its session token.
+      const bot = await relays.selected(botId)
+      if ((await relays.reach(bot))?.kind !== 'local') {
+        throw new RelayError("A connector of your own is added on the relay's machine.", 'conflict')
+      }
+    }
     return relays.edited(botId, (url, token) => saveConnector(deps.sys.fetch, url, token, rest))
   })
 
@@ -447,6 +489,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { botId, ...rest } = edit
     return relays.edited(botId, (url, token) => saveSettings(deps.sys.fetch, url, token, rest))
   })
+
+  orca.panels.handle('relay.removeConnector', ({ botId, id }) =>
+    relays.edited(botId, (url, token) => removeConnector(deps.sys.fetch, url, token, id))
+  )
+
+  orca.panels.handle('relay.pairing', async ({ botId, id }) => {
+    const bot = await relays.selected(botId)
+    const reach = await relays.reach(bot)
+    if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
+    return pairing(deps.sys.fetch, reach.url, reach.token, id)
+  })
+
+  orca.panels.handle('relay.webhooks', async ({ botId }) => listWebhooks(deps.sys, (await relays.selected(botId)).name))
+
+  orca.panels.handle('relay.createWebhook', async ({ botId }) => {
+    const bot = await relays.selected(botId)
+    const before = await listWebhooks(deps.sys, bot.name)
+    if (before.hooks.length > 0) return before
+    await createWebhook(deps.sys, bot.name)
+    orca.log(`made the webhook automation of bot ${bot.id}`)
+    return listWebhooks(deps.sys, bot.name)
+  })
+
+  orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
 
   void relays.startAll()
 }

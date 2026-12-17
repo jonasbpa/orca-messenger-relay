@@ -108,6 +108,7 @@ test('a bot without a relay is offered the running ones and a setup', async () =
     binary: null,
     binaryVersion: null,
     version: '0.3.0',
+    updateAvailable: false,
     canInstall: true,
     candidates: [{ url: 'http://127.0.0.1:7790', botName: 'Demo', version: '0.3.0' }]
   })
@@ -288,4 +289,98 @@ test('acts only on the bot that is selected', async () => {
   const worker = await mount(host('project'))
   await assert.rejects(worker.request('relay.saveConnector', { botId: BOT.id, id: 'telegram', enabled: false }), /Another bot/)
   await assert.rejects(worker.request('relay.create', { botId: BOT.id, mode: 'orca' }), /Another bot/)
+})
+
+test('removes a channel, shows the pairing QR code and checks a Telegram token with Telegram', async () => {
+  const { relay, sys } = setUp(relayInfo([telegram(), { ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow' }), state: 'pairing' }]))
+  discover(sys, 7781, ADMIN, BOT.id)
+  const asked: string[] = []
+  sys.http.set('https://api.telegram.org/', async (url) => {
+    asked.push(url)
+    return url.includes(BOT_TOKEN)
+      ? new Response(JSON.stringify({ ok: true, result: { username: 'nova_bot', first_name: 'Nova' } }), { status: 200 })
+      : new Response(JSON.stringify({ ok: false }), { status: 401 })
+  })
+  const worker = await mount(host('bot'))
+
+  const p = await worker.request('relay.pairing', { botId: BOT.id, id: 'whatsapp' })
+  assert.deepEqual(p, { state: 'pairing', kind: 'qr', qr: { size: 21, path: 'M0 0h7v1h-7z' } })
+
+  assert.deepEqual(await worker.request('relay.checkTelegram', { token: BOT_TOKEN }), { ok: true, username: 'nova_bot', name: 'Nova' })
+  const wrong = await worker.request('relay.checkTelegram', { token: '123456:' + 'x'.repeat(30) })
+  assert.equal(wrong.ok, false)
+  // A text that is not a token never reaches Telegram, and no answer repeats a token.
+  const junk = await worker.request('relay.checkTelegram', { token: 'hello' })
+  assert.equal(junk.ok, false)
+  assert.equal(asked.length, 2)
+  assert.ok(!JSON.stringify([wrong, junk]).includes('x'.repeat(30)))
+
+  const after = await worker.request('relay.removeConnector', { botId: BOT.id, id: 'whatsapp' })
+  assert.ok(relay.calls.some((c) => c.method === 'DELETE' && c.path === '/v1/connectors/whatsapp'))
+  assert.ok(after.focus === 'bot' && after.link && after.relay?.connectors.every((c) => c.id !== 'whatsapp'))
+})
+
+test('a connector of your own goes only to a relay on this machine', async () => {
+  const { relay, sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  const worker = await mount(host('bot'))
+  await worker.request('relay.saveConnector', {
+    botId: BOT.id,
+    id: 'signal',
+    custom: { channel: 'signal', command: ['node', 'main.js'] },
+    allowed: [],
+    enabled: true
+  })
+  const put = relay.calls.find((c) => c.method === 'PUT' && c.path === '/v1/connectors/signal')
+  assert.deepEqual(put?.body, { allowed: [], enabled: true, channel: 'signal', command: ['node', 'main.js'] })
+
+  // The same bot with a relay on another machine: refused before anything is sent.
+  sys.files.delete('/disc/relay-7781.json')
+  const remote = fakeRelay()
+  sys.http.set('https://relay.example.com', remote.fetch)
+  await worker.request('relay.linkRemote', { botId: BOT.id, url: 'https://relay.example.com', token: ADMIN })
+  await assert.rejects(
+    worker.request('relay.saveConnector', { botId: BOT.id, id: 'x', custom: { channel: 'x', command: ['sh'] } }),
+    /relay's machine/
+  )
+  assert.ok(!remote.calls.some((c) => c.method === 'PUT'))
+})
+
+test("the webhook button makes the bot's automation with Orca's CLI, once", async () => {
+  const { sys } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  let made = false
+  const worker = await mount(host('bot'))
+  sys.answers.set('webhooks', { code: 0, stdout: JSON.stringify({ ok: true, result: { hooks: [] } }), stderr: '' })
+  assert.deepEqual(await worker.request('relay.webhooks', { botId: BOT.id }), { available: true, hooks: [], error: null })
+  sys.answers.set('automations', { code: 0, stdout: JSON.stringify({ ok: true, result: { id: 'a1' } }), stderr: '' })
+  const run = sys.run
+  sys.run = async (program, args, t) => {
+    const r = await run(program, args, t)
+    if (args[0] === 'automations') {
+      made = true
+      sys.answers.set('webhooks', {
+        code: 0,
+        stdout: JSON.stringify({ ok: true, result: { hooks: [{ hookId: 'h1', automationName: 'Messenger inbox', state: 'live' }] } }),
+        stderr: ''
+      })
+    }
+    return r
+  }
+  const info = await worker.request('relay.createWebhook', { botId: BOT.id })
+  assert.ok(made)
+  assert.deepEqual(info.hooks, [{ id: 'h1', automation: 'Messenger inbox', state: 'live' }])
+  const create = sys.runs.find((r) => r.args[0] === 'automations')
+  assert.equal(create?.program, 'orca')
+  assert.deepEqual(create?.args.slice(0, 10), [
+    'automations', 'create', '--bot', 'Nova', '--name', 'Messenger inbox', '--on', 'webhook.call subject-from=body.messageId', '--runs-in', 'chat'
+  ])
+  // A second press finds the webhook and makes no other.
+  await worker.request('relay.createWebhook', { botId: BOT.id })
+  assert.equal(sys.runs.filter((r) => r.args[0] === 'automations').length, 1)
+
+  // Orca's CLI missing: the panel is told, nothing breaks.
+  sys.answers.set('webhooks', { code: null, stdout: '', stderr: 'ENOENT' })
+  const none = await worker.request('relay.webhooks', { botId: BOT.id })
+  assert.equal(none.available, false)
 })

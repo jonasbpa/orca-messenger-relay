@@ -1,5 +1,5 @@
 // The relay's admin API as the worker calls it. Pure apart from `fetch`, which tests replace.
-import type { ConnectorEdit, RelayInfo, SettingsEdit } from './protocol'
+import type { ConnectorEdit, Pairing, RelayInfo, SettingsEdit, TokenCheck } from './protocol'
 
 export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -98,7 +98,9 @@ export async function saveConnector(
   token: string,
   edit: Omit<ConnectorEdit, 'botId'>
 ): Promise<void> {
-  const { id, ...body } = edit
+  const { id, custom, ...rest } = edit
+  // A connector of your own goes to the relay as its channel and command line.
+  const body = custom ? { ...rest, channel: custom.channel, command: custom.command } : rest
   await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
@@ -117,6 +119,71 @@ export async function saveSettings(
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(edit)
   })
+}
+
+export async function removeConnector(fetchImpl: Fetch, base: string, token: string, id: string): Promise<void> {
+  await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function pairing(fetchImpl: Fetch, base: string, token: string, id: string): Promise<Pairing> {
+  const body = (await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}/pairing`)) as {
+    state?: unknown
+    pairing?: { kind?: unknown; value?: unknown } | null
+    qr?: { size?: unknown; path?: unknown } | null
+  }
+  const kind = body.pairing?.kind === 'qr' || body.pairing?.kind === 'code' ? body.pairing.kind : null
+  const out: Pairing = { state: typeof body.state === 'string' ? body.state : 'starting', kind }
+  if (kind === 'code' && typeof body.pairing?.value === 'string') out.value = body.pairing.value
+  if (kind === 'qr' && typeof body.qr?.size === 'number' && typeof body.qr.path === 'string') {
+    out.qr = { size: body.qr.size, path: body.qr.path }
+  }
+  return out
+}
+
+/** The shape of a token @BotFather gives, as the relay checks it: digits, a colon, then 20 to 100 letters, digits, - or _. */
+export const TELEGRAM_TOKEN = /^\d{3,20}:[A-Za-z0-9_-]{20,100}$/
+
+/** Asks Telegram (getMe) whether a bot token works. The token never appears in a message. */
+export async function checkTelegramToken(fetchImpl: Fetch, input: string): Promise<TokenCheck> {
+  const token = input.trim()
+  if (!TELEGRAM_TOKEN.test(token)) {
+    return { ok: false, reason: 'That is not a bot token. It looks like 123456789:AA... and comes from @BotFather.' }
+  }
+  let res: Response
+  try {
+    res = await fetchImpl(`https://api.telegram.org/bot${token}/getMe`, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000)
+    })
+  } catch {
+    return { ok: false, reason: 'Telegram could not be reached. Check the connection and try again.' }
+  }
+  if (res.status === 401 || res.status === 404) {
+    return { ok: false, reason: 'Telegram does not know this token. Copy it again from @BotFather.' }
+  }
+  type GetMe = { ok?: boolean; result?: { username?: unknown; first_name?: unknown } }
+  let body: GetMe | null = null
+  try {
+    body = (await res.json()) as GetMe
+  } catch {
+    body = null
+  }
+  const username = body?.result?.username
+  if (!res.ok || !body?.ok || typeof username !== 'string') {
+    return { ok: false, reason: `Telegram did not accept the token (HTTP ${res.status}).` }
+  }
+  const name = typeof body.result?.first_name === 'string' ? body.result.first_name : username
+  return { ok: true, username, name }
+}
+
+/** Whether release `a` is older than `b` (x.y.z, pre-release tags ignored). */
+export function olderVersion(a: string, b: string): boolean {
+  const parts = (v: string) => v.replace(/^v/, '').split(/[-+]/)[0].split('.').map((n) => Number(n) || 0)
+  const [x, y] = [parts(a), parts(b)]
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) < (y[i] ?? 0)
+  }
+  return false
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))

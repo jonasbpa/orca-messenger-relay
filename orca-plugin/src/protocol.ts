@@ -70,7 +70,27 @@ export type Setup = {
   canInstall: boolean
   /** Relays running on this machine that serve no bot yet: one click links one. */
   candidates: { url: string; botName: string; version: string }[]
+  /** The found orca-relay is older than the release the plugin installs. */
+  updateAvailable?: boolean
 }
+
+/** What a WhatsApp connector waits for while it pairs. */
+export type Pairing = {
+  state: string
+  /** `qr`: scan `qr` (SVG path data on a `size` grid); `code`: type `value` on the phone. */
+  kind: 'qr' | 'code' | null
+  value?: string
+  qr?: { size: number; path: string }
+}
+
+/** A webhook of the bot in Orca, as `orca webhooks list` names it. */
+export type WebhookHook = { id: string; automation: string | null; state: string | null }
+
+/** The bot's webhooks in Orca; `available` is false when Orca's CLI could not be asked. */
+export type WebhookInfo = { available: boolean; hooks: WebhookHook[]; error: string | null }
+
+/** A Telegram bot token checked with Telegram (getMe). */
+export type TokenCheck = { ok: true; username: string; name: string } | { ok: false; reason: string }
 
 /** What the panel shows. No token is ever part of it. */
 export type View =
@@ -109,6 +129,9 @@ export type ConnectorEdit = {
   groups?: GroupMode
   allowedGroups?: string[]
   groupSenders?: 'allowed' | 'anyone'
+  /** Adding a connector of your own (instead of `preset`): its channel and the program that runs
+   *  it. Only a relay on this machine takes it. */
+  custom?: { channel: string; command: string[] }
 }
 
 type BotInput = { botId: string }
@@ -135,6 +158,16 @@ declare module 'orca' {
     'relay.saveConnector': { input: ConnectorEdit; output: View }
     /** Changes relay-wide behavior, then waits for the relay to come back. */
     'relay.saveSettings': { input: SettingsEdit; output: View }
+    /** Removes a channel from the bot's relay, then waits for the relay to come back. */
+    'relay.removeConnector': { input: BotInput & { id: string }; output: View }
+    /** The QR code or code a pairing connector waits for. */
+    'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
+    /** The selected bot's webhooks in Orca (`orca webhooks list`). */
+    'relay.webhooks': { input: BotInput; output: WebhookInfo }
+    /** Makes the selected bot's webhook automation in Orca (`orca automations create`). */
+    'relay.createWebhook': { input: BotInput; output: WebhookInfo }
+    /** Asks Telegram whether a bot token is valid (nothing is saved). */
+    'relay.checkTelegram': { input: { token: string }; output: TokenCheck }
   }
   interface PluginPanelEvents {
     /** Something about a relay changed (state, settings, a new group): ask for the view again. */
