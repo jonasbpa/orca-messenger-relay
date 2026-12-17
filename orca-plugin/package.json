@@ -7,7 +7,7 @@
   "type": "module",
   "packageManager": "pnpm@12.16.1",
   "scripts": {
-    "build": "esbuild src/panel/main.tsx --bundle --format=esm --target=es2022 --minify --legal-comments=eof --charset=utf8 --outfile=panel/panel.js"
+    "build": "esbuild src/panel/main.tsx --bundle --format=esm --target=es2022 --minify --legal-comments=eof --charset=utf8 --tsconfig-raw={} --jsx=automatic --jsx-import-source=preact --outfile=panel/panel.js"
   },
   "dependencies": {
     "preact": "11.3.0"
