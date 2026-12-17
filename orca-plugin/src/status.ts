@@ -43,11 +43,14 @@ export function statusItem(relays: BotRelay[]): StatusItem {
   const parts = [running === 0 ? 'No relay running' : `${plural(running, 'relay', 'relays')} running`]
   if (failing) parts.push(`${failing} not starting`)
   if (stopped) parts.push(`${stopped} stopped`)
-  const sorted = [...relays].sort((a, b) => a.bot.localeCompare(b.bot))
+  // Orca shows the tooltip on one line (it ignores line breaks): bots that need a look first,
+  // worst first, healthy last, joined with a dot.
+  const order: BotRelay['state'][] = ['not starting', 'not answering', 'issues', 'setup', 'stopped', 'healthy']
+  const sorted = [...relays].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.bot.localeCompare(b.bot))
   return {
     text: parts.join(' · '),
     tone: bad ? 'danger' : stopped || relays.some((r) => r.state === 'setup') ? 'warning' : running ? 'success' : 'neutral',
-    tooltip: sorted.length ? sorted.map(line).join('\n') : 'No relay serves a bot on this computer.'
+    tooltip: sorted.length ? sorted.map(line).join(' · ') : 'No relay serves a bot on this computer.'
   }
 }
 
@@ -60,10 +63,10 @@ export function relayHealth(info: RelayInfo): BotRelay {
   const bad = enabled.filter((c) => c.state && !['connected', 'starting'].includes(c.state)).map((c) => c.id)
   if (bad.length) return { bot: info.botName, state: 'issues', connectors: bad }
   const missing: string[] = []
-  if (!enabled.some((c) => c.state === 'connected' || c.state === 'starting')) missing.push('no channel connected')
+  if (!enabled.some((c) => c.state === 'connected' || c.state === 'starting')) missing.push('no channel')
   if (!info.webhook.configured) {
     const held = info.pending.buffered
-    missing.push(held > 0 ? `webhook not set, ${held} ${held === 1 ? 'message' : 'messages'} waiting` : 'webhook not set')
+    missing.push(held > 0 ? `no webhook (${held} waiting)` : 'no webhook')
   }
   return missing.length ? { bot: info.botName, state: 'setup', missing } : { bot: info.botName, state: 'healthy' }
 }
