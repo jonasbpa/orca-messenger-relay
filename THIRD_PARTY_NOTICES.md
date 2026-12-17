@@ -4,7 +4,7 @@ Parts of this repository come from other projects, under their licenses. Rust an
 
 ## Lucide icons (ISC License)
 
-The Orca plugin's panel icon (`orca-plugin.json`) and the relay icon in its panel (`orca-plugin/src/panel/icons.ts`) are the "waypoints" icon of [Lucide](https://lucide.dev).
+The Orca plugin's panel icon (`orca-plugin.json`) and the relay icon in its panel (`orca-plugin/src/panel/icons.ts`) are the "waypoints" icon of [Lucide](https://lucide.dev), and the panel's settings icon is Lucide's "settings".
 
 ```
 ISC License
