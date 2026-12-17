@@ -56,6 +56,10 @@ export function Mark({ channel, size = 20 }: { channel: string; size?: number })
   )
 }
 
+/** A small label next to a title, in a tone. */
+export type Badge = { text: string; tone?: 'ok' | 'neutral' | 'warn' }
+export const Tag = ({ text, tone = 'ok' }: Badge) => <span class={`badge badge-${tone}`}>{text}</span>
+
 export const Dot = ({ tone }: { tone: Tone }) => <span class={`dot dot-${tone}`} aria-hidden="true" />
 
 export const Pill = ({ tone, children }: { tone: Tone; children: ComponentChildren }) => (
@@ -223,7 +227,7 @@ export function Choices<T extends string>({
   busyPrefix
 }: {
   label: string
-  options: { value: T; title: string; text: string; icon?: string; badge?: string }[]
+  options: { value: T; title: string; text: string; icon?: string; badges?: Badge[] }[]
   value: T
   onChange: (v: T) => void
   busyPrefix?: string
@@ -245,7 +249,7 @@ export function Choices<T extends string>({
           <span class="choice-text">
             <strong>
               {o.title}
-              {o.badge ? <span class="badge">{o.badge}</span> : null}
+              {o.badges?.map((b) => <Tag key={b.text} {...b} />)}
             </strong>
             <span class="muted">{o.text}</span>
           </span>

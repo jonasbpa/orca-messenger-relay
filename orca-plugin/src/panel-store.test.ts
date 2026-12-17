@@ -165,6 +165,9 @@ test('delivery: a test message, the webhook prompt, and a signing secret made he
   assert.match(copied[0], /orca automations create --bot "Nova" --name "Messenger inbox"/)
   assert.match(copied[0], /do not make a second one/)
   copied.length = 0
+  await s.copyManual()
+  assert.match(copied[0], /^starts an automation named "Messenger inbox" in this chat/)
+  copied.length = 0
   assert.ok(await s.makeSecret())
   const secret = s.state.secret ?? ''
   assert.match(secret, /^whsec_[A-Za-z0-9+/]{43}=$/)

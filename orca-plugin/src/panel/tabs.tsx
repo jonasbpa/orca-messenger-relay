@@ -41,6 +41,8 @@ import {
   Switch,
   TextInput,
   useStore,
+  Tag,
+  type Badge,
   type Tone
 } from './ui'
 
@@ -443,7 +445,10 @@ function FinishWebhook({ v }: { v: Linked }) {
       </header>
       <div class="stack">
         <ol class="howto">
-          <li>Copy the prompt and paste it into {v.bot.name}'s chat: it makes the webhook "Messenger inbox".</li>
+          <li>
+            Copy the prompt and paste it into {v.bot.name}'s chat: it makes the webhook "Messenger inbox" (or do it manually: steps on the Settings
+            tab).
+          </li>
           <li>
             Press <strong>Copy URL</strong> on that card in the chat, and paste it on the Settings tab.
           </li>
@@ -530,7 +535,7 @@ function Tile({ relay, tab, name }: { relay: RelayInfo | null; tab: 'telegram' |
 
 // --- A connector's settings -------------------------------------------------------------------
 
-function ConnectorHead({ relay, c, title, kind }: { relay: RelayInfo; c: Connector; title: string; kind: string }) {
+function ConnectorHead({ relay, c, title, kind, badges }: { relay: RelayInfo; c: Connector; title: string; kind: string; badges?: Badge[] }) {
   const s = useStore()
   const hl = health(c)
   const locked = c.envManaged || !relay.editable
@@ -538,7 +543,10 @@ function ConnectorHead({ relay, c, title, kind }: { relay: RelayInfo; c: Connect
     <div class="conn-head">
       <Mark channel={c.preset === 'telegram' ? 'telegram' : c.preset ? 'whatsapp' : 'custom'} size={36} />
       <div class="grow">
-        <div class="conn-title">{title}</div>
+        <div class="conn-title">
+          {title}
+          {badges?.map((b) => <Tag key={b.text} {...b} />)}
+        </div>
         <div class="muted small">{kind}</div>
       </div>
       <div class="conn-side">
@@ -560,10 +568,10 @@ function People({ c, locked }: { c: Connector; locked: boolean }) {
         {d.allowed.length === 0 ? (
           <Note tone="warn">
             {telegram
-              ? 'Nobody yet: the bot ignores every message until you add someone. Message the bot on Telegram: it answers with your user id.'
+              ? 'Nobody yet: the bot ignores every message until you add someone. Message the bot on Telegram: it answers with your user ID.'
               : whatsapp
                 ? 'Nobody yet: the bot ignores every message until you add the phone numbers that may talk to it.'
-                : 'Nobody yet: add the ids that may talk to the bot.'}
+                : 'Nobody yet: add the IDs that may talk to the bot.'}
           </Note>
         ) : (
           <div class="chips">
@@ -582,13 +590,13 @@ function People({ c, locked }: { c: Connector; locked: boolean }) {
         )}
         {locked ? null : (
           <Field
-            label={telegram ? 'Add a Telegram user id' : whatsapp ? 'Add a phone number' : 'Add someone'}
+            label={telegram ? 'Add a Telegram user ID' : whatsapp ? 'Add a phone number' : 'Add someone'}
             hint={
               telegram
                 ? 'Digits only. Several at once: separate them with commas.'
                 : whatsapp
                   ? 'With the country code; spaces and dashes are fine. Several at once: separate them with commas.'
-                  : 'The id the connector uses for a sender.'
+                  : 'The ID the connector uses for a sender.'
             }
             error={d.personError}
           >
@@ -596,8 +604,8 @@ function People({ c, locked }: { c: Connector; locked: boolean }) {
               <TextInput
                 value={d.personInput}
                 onInput={(x) => s.edit(c, { personInput: x, personError: null })}
-                label={telegram ? 'Telegram user id' : whatsapp ? 'Phone number' : 'Id'}
-                placeholder={telegram ? '123456789' : whatsapp ? '+1 555 010 0100' : 'id'}
+                label={telegram ? 'Telegram user ID' : whatsapp ? 'Phone number' : 'ID'}
+                placeholder={telegram ? '123456789' : whatsapp ? '+1 555 010 0100' : 'ID'}
                 onEnter={() => s.addPerson(c)}
                 mono
               />
@@ -667,12 +675,12 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
               </div>
             )}
             {locked ? null : (
-              <Field label="Add a group by id" error={d.groupError}>
+              <Field label="Add a group by ID" error={d.groupError}>
                 <div class="input-row">
                   <TextInput
                     value={d.groupInput}
                     onInput={(x) => s.edit(c, { groupInput: x, groupError: null })}
-                    label="Group id"
+                    label="Group ID"
                     placeholder={telegram ? '-1001234567890' : '120363000000000000@g.us'}
                     onEnter={() => s.addGroup(c)}
                     mono
@@ -741,9 +749,18 @@ const Problem = ({ c, skip }: { c: Connector; skip?: string }) =>
 
 // --- WhatsApp ---------------------------------------------------------------------------------
 
-const WA_PRESETS: { value: Preset; title: string; text: string; badge?: string }[] = [
-  { value: 'whatsmeow', title: 'whatsmeow', text: 'A small separate program that comes with orca-relay. Takes part in groups.', badge: 'Recommended' },
-  { value: 'whatsapp-rust', title: 'whatsapp-rust', text: 'Built into orca-relay itself, no separate program. Takes part in groups. Experimental on Windows and macOS.' }
+/** The badges each WhatsApp connector wears, in the choice and in its header. */
+const WA_BADGES: Record<string, Badge[]> = {
+  whatsmeow: [{ text: 'Recommended', tone: 'ok' }],
+  'whatsapp-rust': [
+    { text: 'Built in', tone: 'neutral' },
+    { text: 'Experimental', tone: 'warn' }
+  ]
+}
+
+const WA_PRESETS: { value: Preset; title: string; text: string; badges?: Badge[] }[] = [
+  { value: 'whatsmeow', title: 'whatsmeow', text: 'A small separate program that comes with orca-relay. Takes part in groups.', badges: WA_BADGES.whatsmeow },
+  { value: 'whatsapp-rust', title: 'whatsapp-rust', text: 'Inside orca-relay itself, no separate program. Takes part in groups. Experimental on Windows and macOS.', badges: WA_BADGES['whatsapp-rust'] }
 ]
 
 function WhatsApp({ v }: { v: Linked }) {
@@ -826,7 +843,13 @@ function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
   const locked = c.envManaged || !relay.editable
   return (
     <div class="stack-lg">
-      <ConnectorHead relay={relay} c={c} title="WhatsApp" kind={c.preset === 'whatsmeow' ? 'whatsmeow connector' : 'whatsapp-rust connector (built in, experimental)'} />
+      <ConnectorHead
+        relay={relay}
+        c={c}
+        title="WhatsApp"
+        kind={c.preset === 'whatsmeow' ? 'whatsmeow connector' : 'whatsapp-rust connector'}
+        badges={WA_BADGES[c.preset ?? '']}
+      />
       <Locks c={c} relay={relay} />
       <Pairing c={c} />
       <Problem c={c} skip="pairing" />
@@ -996,8 +1019,8 @@ function Custom({ v }: { v: Linked }) {
         <Card title="Add a connector" icon="plus">
           <div class="stack">
             <div class="grid2">
-              <Field label="Id" hint="Names it in relay.toml.">
-                <TextInput value={f.id} onInput={(x) => setF({ id: x })} label="Connector id" placeholder="signal" mono />
+              <Field label="ID" hint="Names it in relay.toml.">
+                <TextInput value={f.id} onInput={(x) => setF({ id: x })} label="Connector ID" placeholder="signal" mono />
               </Field>
               <Field label="Channel" hint="What bots name in replies.">
                 <TextInput value={f.channel} onInput={(x) => setF({ channel: x })} label="Channel" placeholder="signal" mono />
@@ -1006,7 +1029,7 @@ function Custom({ v }: { v: Linked }) {
             <Field label="Command" hint="The program and its arguments. Quote a path with spaces.">
               <TextInput value={f.command} onInput={(x) => setF({ command: x })} label="Command" placeholder="node C:\bridges\signal\main.js" mono />
             </Field>
-            <Field label="Who may talk" hint="Optional now: one id per line, or later on this tab.">
+            <Field label="Who may talk" hint="Optional now: one ID per line, or later on this tab.">
               <textarea class="input mono" rows={2} aria-label="Who may talk" value={f.allowed} onInput={(e) => setF({ allowed: e.currentTarget.value })} />
             </Field>
             {f.error ? <Note tone="danger">{f.error}</Note> : null}
@@ -1358,21 +1381,55 @@ function WebhookAutomation({ v }: { v: Linked }) {
   )
 }
 
-/** Copy prompt: the owner pastes it into the bot's chat, and the bot makes its webhook there. */
+/** The two ways to make the webhook: a prompt for the bot, or by hand in Orca. The plugin never
+ *  makes an automation itself. */
 function PromptSteps({ v }: { v: Linked }) {
   const s = useStore()
+  const name = v.bot.name
   return (
     <div class="stack">
-      <p class="muted small">
-        Copy the prompt and paste it into {v.bot.name}'s chat. {v.bot.name} makes the webhook "Messenger inbox" right there, and its card in the chat
-        has <strong>Copy URL</strong>.
-      </p>
-      <div class="row">
-        <Button icon="copy" variant="primary" onClick={() => s.copyPrompt()}>
-          Copy prompt
-        </Button>
-        {s.state.asked ? <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} /> : null}
+      <div class="grid2 ways">
+        <div class="way">
+          <strong>
+            Copy prompt <Tag text="Recommended" />
+          </strong>
+          <span class="muted small">Paste it into {name}'s chat: {name} makes "Messenger inbox" there, with its Copy URL card.</span>
+          <Button icon="copy" variant="primary" small onClick={() => s.copyPrompt()}>
+            Copy prompt
+          </Button>
+        </div>
+        <div class="way">
+          <strong>Do it manually</strong>
+          <span class="muted small">Make the webhook yourself in Orca, step by step.</span>
+          <Button icon="list" small onClick={() => s.set({ manual: !s.state.manual })}>
+            {s.state.manual ? 'Hide the steps' : 'Show the steps'}
+          </Button>
+        </div>
       </div>
+      {s.state.manual ? (
+        <ol class="howto">
+          <li>
+            In Orca open <strong>Add apps to {name}</strong>, choose <strong>Add Webhooks</strong>, then <strong>Add in chat</strong>. Orca starts the
+            message "Set up a webhook that " in {name}'s chat.
+          </li>
+          <li>
+            Paste the rest of the sentence after it and send:{' '}
+            <Button icon="copy" small onClick={() => s.copyManual()}>
+              Copy the rest
+            </Button>{' '}
+            (an automation named "Messenger inbox" in this chat, with its prompt).
+          </li>
+          <li>
+            When the "Messenger inbox" card shows in the chat, press <strong>Copy URL</strong> and paste it below (step 2).
+          </li>
+        </ol>
+      ) : null}
+      {s.state.asked ? (
+        <div class="row">
+          <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} />
+          <span class="muted small">Check again once the webhook is made.</span>
+        </div>
+      ) : null}
     </div>
   )
 }

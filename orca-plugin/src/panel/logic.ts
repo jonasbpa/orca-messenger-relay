@@ -86,11 +86,11 @@ export function splitEntries(text: string): string[] {
  */
 export function checkPerson(channel: string, raw: string): { value: string } | { error: string } {
   const t = raw.trim()
-  if (!t) return { error: 'Type an id first.' }
+  if (!t) return { error: 'Type an ID first.' }
   if (channel === 'telegram') {
     if (/^\d{1,20}$/.test(t)) return { value: t }
-    if (t.startsWith('@')) return { error: 'Use the numeric user id, not the @username: message the bot and it replies with your id.' }
-    return { error: 'A Telegram user id is digits only, like 123456789.' }
+    if (t.startsWith('@')) return { error: 'Use the numeric user ID, not the @username: message the bot and it replies with your ID.' }
+    return { error: 'A Telegram user ID is digits only, like 123456789.' }
   }
   if (channel === 'whatsapp') {
     const digits = t.replace(/\D/g, '')
@@ -105,12 +105,12 @@ export function checkPerson(channel: string, raw: string): { value: string } | {
 export function checkGroup(channel: string, raw: string): { value: string } | { error: string } {
   const t = raw.trim()
   if (channel === 'telegram') {
-    return /^-\d{1,20}$/.test(t) ? { value: t } : { error: 'Telegram group ids are negative numbers, like -1001234567890.' }
+    return /^-\d{1,20}$/.test(t) ? { value: t } : { error: 'Telegram group IDs are negative numbers, like -1001234567890.' }
   }
   if (channel === 'whatsapp') {
-    return /^[\d-]{1,40}@g\.us$/.test(t) ? { value: t } : { error: 'WhatsApp group ids end in @g.us.' }
+    return /^[\d-]{1,40}@g\.us$/.test(t) ? { value: t } : { error: 'WhatsApp group IDs end in @g.us.' }
   }
-  return t ? { value: t } : { error: 'Type a group id.' }
+  return t ? { value: t } : { error: 'Type a group ID.' }
 }
 
 /** What a pasted text is, for the webhook's one paste box. */
@@ -165,7 +165,7 @@ export function splitCommand(line: string): string[] {
 /** A connector id: letters, digits, - or _, as the relay accepts. */
 export function checkId(id: string, taken: readonly { id: string }[]): string | null {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return 'Letters, digits, - or _ (up to 64).'
-  if (taken.some((c) => c.id.toLowerCase() === id.toLowerCase())) return 'Another channel has this id.'
+  if (taken.some((c) => c.id.toLowerCase() === id.toLowerCase())) return 'Another channel has this ID.'
   return null
 }
 

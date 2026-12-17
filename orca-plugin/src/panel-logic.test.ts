@@ -48,7 +48,7 @@ test('splits a command line, keeping quoted words whole', () => {
 test('ids, drafts and what a save sends', () => {
   assert.equal(newId('whatsapp', [{ id: 'whatsapp' }, { id: 'whatsapp-2' }]), 'whatsapp-3')
   assert.equal(checkId('sig nal', []), 'Letters, digits, - or _ (up to 64).')
-  assert.equal(checkId('Signal', [{ id: 'signal' }]), 'Another channel has this id.')
+  assert.equal(checkId('Signal', [{ id: 'signal' }]), 'Another channel has this ID.')
   assert.equal(checkId('signal', []), null)
   const c = wa({ seenGroups: [] })
   const d = draftOf(c)

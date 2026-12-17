@@ -5,8 +5,8 @@ A connector links the relay to one messaging platform. Built-in connectors (Tele
 ## Transport
 
 - [JSON-RPC 2.0](https://www.jsonrpc.org/specification), one JSON object per line (UTF-8, `\n`), no batches.
-- The relay writes to the connector's **stdin** and reads its **stdout**. stdout carries protocol messages only: any other line is a protocol error. Logs go to **stderr**; the relay copies each line into its own log, tagged with the connector id.
-- Both sides send requests and notifications. Request ids are unique per sender (numbers or strings).
+- The relay writes to the connector's **stdin** and reads its **stdout**. stdout carries protocol messages only: any other line is a protocol error. Logs go to **stderr**; the relay copies each line into its own log, tagged with the connector ID.
+- Both sides send requests and notifications. Request IDs are unique per sender (numbers or strings).
 - Unknown fields are ignored on both sides. Optional fields may be left out or set to `null`.
 - Binary data never crosses the pipe. Files travel as absolute paths: received media goes into the `inboxDir` the relay gives at `initialize`, files to send are paths the relay checked.
 - EOF on stdin means the relay is gone: the connector exits.
@@ -128,7 +128,7 @@ The connector shows `toast` as the tap acknowledgement (Telegram `answerCallback
 
 ## Relay → connector
 
-All requests; the result is `{}` unless shown. `chat` is the platform chat id from `inbound`.
+All requests; the result is `{}` unless shown. `chat` is the platform chat ID from `inbound`.
 
 | Method | Params | Result |
 | --- | --- | --- |
@@ -167,7 +167,7 @@ JSON-RPC errors; `data.kind` says what happened:
 
 With `"conformance": true` in `initialize` (and `RELAY_CONFORMANCE=1` in the environment), the connector never touches the network:
 
-- sends succeed with made-up message ids, except a `path` that does not exist (`notFound`);
+- sends succeed with made-up message IDs, except a `path` that does not exist (`notFound`);
 - `status` goes to `connected` right after `initialized`;
 - it answers `test.simulateInbound {fixture}` by running a platform-native fixture through its own mapping code and sending the resulting `inbound`/`answer` requests (or nothing, for a fixture that must be dropped), then answers `{"emitted": n}` after the relay answered them.
 

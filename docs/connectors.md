@@ -11,7 +11,7 @@ A program the relay starts as a child process and talks to over stdio (JSON-RPC 
 1. Read [connector-protocol.md](connector-protocol.md); the [JSON Schema](../schema/v1/) is the reference for every message. The Go ([`connectors/whatsmeow`](../connectors/whatsmeow)) and Node ([`connectors/baileys`](../connectors/baileys)) connectors are complete examples, each a few hundred lines: an RPC codec, a pure mapping from platform messages to `inbound`, the commands, and the conformance fixtures.
 2. Answer `initialize` with your capabilities. Advertise only what works; anything else must answer `unsupported`.
 3. Send `inbound` for allowed private messages and acknowledge them on the platform (read receipt, offset) only after the relay answered `{"accepted": true}`.
-4. Implement conformance mode (`"conformance": true` or `RELAY_CONFORMANCE=1`): no network, made-up ids, and `test.simulateInbound` running platform-native fixtures through your real mapping code.
+4. Implement conformance mode (`"conformance": true` or `RELAY_CONFORMANCE=1`): no network, made-up IDs, and `test.simulateInbound` running platform-native fixtures through your real mapping code.
 5. Run the suite until it passes:
 
    ```sh

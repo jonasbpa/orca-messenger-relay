@@ -57,7 +57,7 @@ orca-relay init --bot-name "<your bot>" --telegram-token "<token from BotFather>
 orca-relay run
 ```
 
-Message your new Telegram bot. It answers with your Telegram user id. `init` printed where it wrote `relay.toml`: put the id there, in `allowed = ["<your id>"]`.
+Message your new Telegram bot. It answers with your Telegram user ID. `init` printed where it wrote `relay.toml`: put the ID there, in `allowed = ["<your id>"]`.
 
 **3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Then stop the relay with Ctrl+C, check the setup and start it again:
 
@@ -106,7 +106,7 @@ orca plugin install jonasbpa/orca-messenger-relay
 
 ## Security
 
-- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats, plus the groups you allow (`allowedGroups`, off by default). The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped. Unknown Telegram users only get their own user id back.
+- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats, plus the groups you allow (`allowedGroups`, off by default). The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped. Unknown Telegram users only get their own user ID back.
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
 - **Files out.** On a local setup `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
 - **Messages are data.** The relay never acts on message content; it only forwards it.

@@ -18,12 +18,15 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
   - **At logon** (default): Task Scheduler, systemd or launchd starts it when you log in; it keeps receiving messages while Orca is closed.
   - **Inside Orca**: the plugin starts it with Orca and stops it when Orca closes (messages sent meanwhile wait at WhatsApp and Telegram).
 - **WhatsApp**: pick the connector, press **Add WhatsApp** and scan the QR code the tab shows (it renews by itself) from the phone's **Linked devices**. Then add the phone numbers that may talk and, if you want, the groups the bot takes part in (only when mentioned, or every message).
-- **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user ids that may talk, and groups.
-- **Custom**: connectors of your own, any program that speaks the [connector protocol](../docs/connector-protocol.md): an id, a channel and the command line that runs it. Only a relay on this computer takes one; a relay on another machine never runs a program it is sent.
+- **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user IDs that may talk, and groups.
+- **Custom**: connectors of your own, any program that speaks the [connector protocol](../docs/connector-protocol.md): an ID, a channel and the command line that runs it. Only a relay on this computer takes one; a relay on another machine never runs a program it is sent.
 - **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
 - **Settings**: the webhook (required), relay-wide behavior, and removing the relay.
   - **The webhook is required**: it is how messages reach the bot. Until it is set, the relay keeps what it receives (nothing is lost) and delivers it once it is; Home, the channel tabs and the status bar say so.
-  - **Copy prompt** copies a prompt to paste into the bot's chat: the bot makes its webhook "Messenger inbox" there (it makes no second one), and Orca shows the automation's card with **Copy URL** in that chat (also under **Settings › Bots › <bot> › Webhooks**). Paste the URL into the paste box; the relay switches to the webhook at once. Orca gives no plugin a webhook's URL, so that one copy stays manual.
+  - Two ways to make the webhook (the plugin never makes an automation itself):
+    - **Copy prompt** (recommended) copies a prompt to paste into the bot's chat: the bot makes its webhook "Messenger inbox" there (it makes no second one), and Orca shows the automation's card with **Copy URL** in that chat.
+    - **Do it manually**: in Orca open **Add apps to <bot>** › **Add Webhooks** › **Add in chat**; Orca starts the message "Set up a webhook that " in the bot's chat, and **Copy the rest** gives the rest of that sentence (the name "Messenger inbox", in this chat, with its prompt).
+  - Press **Copy URL** on the card (also under **Settings › Bots › <bot> › Webhooks**) and paste it into the paste box; the relay switches to the webhook at once. Orca gives no plugin a webhook's URL, so that one copy stays manual.
   - Optional: **Make a signing secret** makes one here, saves it in the relay and shows it with **Copy**; paste it on the webhook in Orca (**Signing secret › Change… › Standard Webhooks**).
   - **Remove relay from <bot>** (also on the Service tab) stops the relay, removes its logon service, deletes its settings and data (WhatsApp session, Telegram token, allowlists, waiting messages, secret) after one confirmation, and forgets it. The bot's automation in Orca stays.
 

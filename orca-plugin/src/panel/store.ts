@@ -13,7 +13,7 @@ import {
   type Draft,
   type TabId
 } from './logic'
-import { webhookPrompt } from '../inbox'
+import { manualRequest, webhookPrompt } from '../inbox'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -56,6 +56,8 @@ export type State = {
   pasteNote: { tone: 'danger' | 'info'; text: string } | null
   /** The webhook prompt was copied (this panel run). */
   asked: boolean
+  /** The manual webhook steps are open. */
+  manual: boolean
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
   /** A signing secret made here, shown until the panel closes so it can be copied into Orca. */
@@ -89,6 +91,7 @@ export function initial(): State {
     pasteNote: null,
     custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
     asked: false,
+    manual: false,
     confirmRemove: false,
     secret: null,
     hooks: { status: 'idle', info: null },
@@ -488,6 +491,13 @@ export class Store {
     const ok = (await this.bridge.copy?.(webhookPrompt(bot.name))) ?? false
     if (ok) this.set({ asked: true })
     this.toast(ok ? 'success' : 'danger', ok ? `Prompt copied: paste it into ${bot.name}'s chat.` : 'Could not copy the prompt.')
+  }
+
+  /** Copies the rest of Orca's "Set up a webhook that" sentence, for the manual way. */
+  async copyManual(): Promise<void> {
+    const ok = (await this.bridge.copy?.(manualRequest())) ?? false
+    if (ok) this.set({ asked: true })
+    this.toast(ok ? 'success' : 'danger', ok ? 'Copied: paste it after "Set up a webhook that" in the chat.' : 'Could not copy.')
   }
 
   /** Removes the relay the panel set up for this bot (after the owner confirmed). */
