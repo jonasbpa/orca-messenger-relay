@@ -146,7 +146,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
 | `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
-| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders? }` | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
+| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
 | `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
 | `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey? }` | `{ ok, restarting }`, likewise |
 | `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `stopping` |
@@ -225,7 +225,8 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 
 `PUT /v1/connectors/{id}` changes a connector, or adds one when no connector has that id. Every field is optional and what is left out stays:
 
-- `preset` (needed to add one): `telegram` (built in), `whatsmeow` (the external connector, command `whatsmeow-connector`) or `whatsapp-rust` (built in, experimental). A request never names a command; a connector's kind cannot change.
+- `preset` (needed to add one, unless `channel` and `command` are given): `telegram` (built in), `whatsmeow` (the external connector, command `whatsmeow-connector`) or `whatsapp-rust` (built in, experimental). A connector's kind and command cannot change.
+- `channel` and `command` (instead of `preset`): add a connector of your own, an external connector with that channel (lowercase letters, digits, `-`, `_`) run by that command line (program, then arguments). Only with the session token of the [discovery file](#the-discovery-file), which only programs of the relay's own user on its machine can read: the admin token gets `400` for them, so a relay reached over a network never runs a program it was sent.
 - `enabled`: `true` or `false`.
 - `allowed`: the whole list, Telegram user ids (digits) or WhatsApp numbers (digits with the country code; spaces, `+`, `-` and brackets are dropped).
 - `token`: the Telegram bot token, which replaces the saved one.

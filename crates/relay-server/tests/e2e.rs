@@ -922,6 +922,18 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     }
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 
+    // A connector of your own runs a program: never added with the admin token.
+    let res = client
+        .put(format!("{base}/v1/connectors/signal"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"channel": "signal", "command": ["sh", "-c", "id"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 400);
+    assert!(res.text().await.unwrap().contains("relay's machine"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
     let res = client
         .put(format!("{base}/v1/connectors/telegram"))
         .bearer_auth(ADMIN)

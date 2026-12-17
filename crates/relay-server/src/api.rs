@@ -94,6 +94,14 @@ fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
     }
 }
 
+/// Whether the request carries the session token of the discovery file: a program of the
+/// relay's own user on its own machine.
+fn session(core: &Core, headers: &HeaderMap) -> bool {
+    let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
+    let expected = format!("Bearer {}", core.session_token);
+    got.len() == expected.len() && bool::from(got.ct_eq(expected.as_bytes()))
+}
+
 fn guard(core: &Core, headers: &HeaderMap, scope: Scope) -> Result<(), ApiError> {
     if authorized(core, headers, scope) {
         Ok(())
@@ -456,6 +464,13 @@ async fn edit_connector(
             None => bad("expected {preset?, enabled?, allowed?: [string], token?: string}"),
         }
     })?;
+    // A command line runs a program: only a program on the relay's own machine, with the
+    // session token, may add one; the admin token can reach the relay from elsewhere.
+    if edit.custom() && !session(&core, &headers) {
+        return Err(bad(
+            "command: a connector of your own is added on the relay's machine (orca-relay or the Orca plugin there)",
+        ));
+    }
     let _one = core.edit_lock.lock().await;
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));

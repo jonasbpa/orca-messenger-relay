@@ -4,9 +4,10 @@
 //! kept), checked the way the relay loads its configuration, and then the relay restarts its
 //! connectors with the new file.
 //!
-//! The endpoints are deliberately narrow: a new connector comes from a fixed preset (never a
-//! command line from the request), and only `enabled`, the allowlist and the Telegram bot token
-//! can change.
+//! The endpoints are deliberately narrow: a new connector comes from a fixed preset, and only
+//! `enabled`, the allowlist, groups and the Telegram bot token can change. A connector of your
+//! own (a command line) is added only with the session token of the discovery file, which only
+//! programs of the relay's own user on its own machine can read; never with the admin token.
 
 use std::path::Path;
 
@@ -75,6 +76,42 @@ pub struct Edit {
     pub allowed_groups: Option<Vec<String>>,
     /// Who may talk in those groups: `allowed` (the senders in `allowed`) or `anyone`.
     pub group_senders: Option<String>,
+    /// Adding a connector of your own (instead of `preset`): the channel it serves...
+    pub channel: Option<String>,
+    /// ...and the program that runs it, with its arguments. The API takes these two only with
+    /// the session token of the discovery file (a program on the relay's own machine).
+    pub command: Option<Vec<String>>,
+}
+
+impl Edit {
+    /// Whether the edit adds a connector of its own (a command line).
+    pub fn custom(&self) -> bool {
+        self.channel.is_some() || self.command.is_some()
+    }
+}
+
+const MAX_ARGS: usize = 64;
+
+/// Checks a custom connector's channel and command line.
+fn custom_connector(
+    channel: Option<&str>,
+    command: Option<&[String]>,
+) -> Result<(String, Vec<String>), EditError> {
+    let channel = channel.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    if channel.is_empty()
+        || channel.len() > 40
+        || !channel.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(invalid("channel: lowercase letters, digits, - or _ (up to 40)"));
+    }
+    let command = command.unwrap_or_default();
+    if command.is_empty() || command[0].trim().is_empty() {
+        return Err(invalid("command: the program that runs the connector, then its arguments"));
+    }
+    if command.len() > MAX_ARGS || command.iter().any(|a| a.len() > 4096 || a.contains('\0')) {
+        return Err(invalid(format!("command: at most {MAX_ARGS} arguments of 4096 characters")));
+    }
+    Ok((channel, command.to_vec()))
 }
 
 /// Why an edit was refused: a bad request (400) or a conflict with how the relay is set up (409).
@@ -257,7 +294,17 @@ pub fn apply(
             if edit.preset.as_deref().is_some_and(|p| Some(p) != preset_of(c)) {
                 return Err(invalid("preset: a connector's kind cannot change; add a new one instead"));
             }
+            if edit.custom() {
+                return Err(invalid("command: a connector's command cannot change; add a new one instead"));
+            }
             (c.kind.clone(), c.channel.clone())
+        }
+        None if edit.custom() => {
+            if edit.preset.is_some() {
+                return Err(invalid("preset or command, not both"));
+            }
+            let (channel, _) = custom_connector(edit.channel.as_deref(), edit.command.as_deref())?;
+            ("external".to_string(), channel)
         }
         None => {
             let name = edit.preset.as_deref().ok_or_else(|| invalid("preset: needed to add a connector"))?;
@@ -285,16 +332,23 @@ pub fn apply(
         if existing.is_some() {
             return Err(EditError::Conflict(format!("connector {id} is not in relay.toml")));
         }
-        let preset = PRESETS.iter().find(|p| p.kind == kind && p.channel == channel).expect("preset");
         let mut t = Table::new();
         t.insert("id", value(id));
-        t.insert("kind", value(preset.kind));
-        if preset.kind == "external" {
-            t.insert("channel", value(preset.channel));
-            t.insert(
-                "command",
-                value(string_array(&preset.command.iter().map(|s| s.to_string()).collect::<Vec<_>>())),
-            );
+        if edit.custom() {
+            let (channel, command) = custom_connector(edit.channel.as_deref(), edit.command.as_deref())?;
+            t.insert("kind", value("external"));
+            t.insert("channel", value(channel));
+            t.insert("command", value(string_array(&command)));
+        } else {
+            let preset = PRESETS.iter().find(|p| p.kind == kind && p.channel == channel).expect("preset");
+            t.insert("kind", value(preset.kind));
+            if preset.kind == "external" {
+                t.insert("channel", value(preset.channel));
+                t.insert(
+                    "command",
+                    value(string_array(&preset.command.iter().map(|s| s.to_string()).collect::<Vec<_>>())),
+                );
+            }
         }
         let tables = doc
             .entry("connector")
@@ -638,6 +692,40 @@ channel = "whatsapp"
 command = ["whatsmeow-connector"]
 settings = { allowed = ["15550100"] }
 "#;
+
+    #[test]
+    fn adds_a_connector_of_your_own() {
+        let edit = Edit {
+            channel: Some("Signal".into()),
+            command: Some(vec!["node".into(), "C:\\bridges\\signal main.js".into()]),
+            allowed: Some(vec!["+15550100".into()]),
+            ..Edit::default()
+        };
+        let out = apply(FILE, "signal", &edit, None).unwrap();
+        assert!(out.contains("kind = \"external\""), "{out}");
+        assert!(out.contains("channel = \"signal\""), "{out}");
+        assert!(out.contains(r#"command = ["node", 'C:\bridges\signal main.js']"#), "{out}");
+        let bad = |e: Edit| apply(FILE, "x", &e, None).is_err();
+        assert!(bad(Edit {
+            channel: Some("sig nal".into()),
+            command: Some(vec!["a".into()]),
+            ..Edit::default()
+        }));
+        assert!(bad(Edit { channel: Some("signal".into()), command: Some(vec![]), ..Edit::default() }));
+        assert!(bad(Edit { channel: Some("signal".into()), ..Edit::default() }));
+        assert!(bad(Edit {
+            preset: Some("telegram".into()),
+            channel: Some("signal".into()),
+            command: Some(vec!["a".into()]),
+            ..Edit::default()
+        }));
+        // The command of an existing connector does not change.
+        let tg = conn("telegram", "telegram", "telegram", &[]);
+        assert!(
+            apply(FILE, "telegram", &Edit { command: Some(vec!["sh".into()]), ..Edit::default() }, Some(&tg))
+                .is_err()
+        );
+    }
 
     #[test]
     fn removes_a_connector_and_keeps_the_rest() {
