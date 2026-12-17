@@ -3,12 +3,16 @@
 //! the whatsmeow connector is the supported fallback.
 //!
 //! Settings: `allowed` (phone numbers), `db` (session file, default `<stateDir>/whatsapp-rust.db`),
-//! `pairPhone` (pair with a code instead of a QR code).
+//! `pairPhone` (pair with a code instead of a QR code), `groups` (`off`, `mentions` or `all`) and
+//! `allowedGroups`: with groups on, every group message goes to the relay with `group` and
+//! `mentioned`, and the relay decides (as with the whatsmeow connector); media of a group message
+//! is downloaded only when the relay can forward it.
 //!
 //! [whatsapp-rust]: https://github.com/oxidezap/whatsapp-rust
 
 mod mapping;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,7 +51,31 @@ pub fn capabilities() -> Capabilities {
     c.contacts = Some(Direction::new(true, true));
     c.pairing = Some(vec!["qr".into(), "code".into()]);
     c.read_receipts = Some(true);
+    c.groups = Some(true);
     c
+}
+
+/// The group settings the relay passed.
+#[derive(Debug, Default)]
+struct GroupSettings {
+    /// `mentions` or `all`.
+    on: bool,
+    every: bool,
+    allowed: HashSet<String>,
+}
+
+fn group_settings(settings: &Value) -> GroupSettings {
+    let mode = settings.get("groups").and_then(Value::as_str).unwrap_or("off");
+    let allowed = match settings.get("allowedGroups") {
+        Some(Value::Array(a)) => {
+            a.iter().filter_map(Value::as_str).map(str::trim).map(String::from).collect()
+        }
+        Some(Value::String(s)) => {
+            s.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+        }
+        _ => HashSet::new(),
+    };
+    GroupSettings { on: matches!(mode, "mentions" | "all"), every: mode == "all", allowed }
 }
 
 #[derive(Default)]
@@ -59,6 +87,9 @@ struct Inner {
     connected: AtomicBool,
     fake: AtomicBool,
     next_fake: AtomicU64,
+    groups: OnceLock<GroupSettings>,
+    /// Group subjects by chat, looked up once per group.
+    group_names: Mutex<HashMap<String, Option<String>>>,
 }
 
 /// The connector. One instance per configured WhatsApp account.
@@ -98,7 +129,8 @@ impl WhatsAppConnector {
     /// Maps, downloads and hands one message to the relay. Returns whether it was handed over.
     async fn forward(&self, raw: &wa::Message, origin: &Origin) -> Result<bool, ConnectorError> {
         let ctx = self.ctx()?;
-        let mapped = match map(raw, origin, self.allowed(), &self.own_users()) {
+        let groups = self.inner.groups.get();
+        let mapped = match map(raw, origin, self.allowed(), &self.own_users(), groups.is_some_and(|g| g.on)) {
             Ok(m) => m,
             Err(Drop::NotAllowed) => {
                 warn!("whatsapp-rust: ignored a message from a number that is not allowed");
@@ -108,7 +140,14 @@ impl WhatsAppConnector {
             Err(_) => return Ok(false),
         };
         let mut message = mapped.message;
-        if let (Some(part), Some(media)) = (mapped.download, message.media.as_mut()) {
+        let in_group = message.group.is_some();
+        if in_group {
+            message.group = Some(relay_connector::Group::named(self.group_name(&message.chat).await));
+        }
+        // In a group, media is downloaded only for messages the relay can forward.
+        let wanted = !in_group
+            || groups.is_some_and(|g| g.allowed.contains(&message.chat) && (g.every || message.mentioned));
+        if let (true, Some(part), Some(media)) = (wanted, mapped.download, message.media.as_mut()) {
             match self.download(base(raw), part).await {
                 Ok(data) if data.len() as u64 > mapping::MAX_INBOUND_BYTES => {
                     media.error = Some("file is too large".into())
@@ -143,6 +182,8 @@ impl WhatsAppConnector {
                 }
                 Ok(true)
             }
+            // Group chatter the relay does not forward is no failure: nothing to tell the group.
+            Err(e) if in_group => Err(e),
             Err(e) => {
                 warn!("whatsapp-rust: the relay did not take a message: {e}");
                 let text = format!("⚠️ {} is offline right now. Try again in a moment.", ctx.params.bot_name);
@@ -150,6 +191,27 @@ impl WhatsAppConnector {
                 Err(e)
             }
         }
+    }
+
+    /// A group's subject, asked once per group ("Fixture group" in conformance mode).
+    async fn group_name(&self, chat: &str) -> Option<String> {
+        if let Some(known) = self.inner.group_names.lock().ok().and_then(|m| m.get(chat).cloned()) {
+            return known;
+        }
+        let name = if self.inner.fake.load(Ordering::SeqCst) {
+            Some("Fixture group".to_string())
+        } else {
+            match (self.inner.client.get(), chat.parse::<Jid>()) {
+                (Some(client), Ok(jid)) => {
+                    client.groups().fetch_metadata(&jid).await.ok().and_then(|g| g.subject)
+                }
+                _ => None,
+            }
+        };
+        if let Ok(mut m) = self.inner.group_names.lock() {
+            m.insert(chat.to_string(), name.clone());
+        }
+        name
     }
 
     async fn download(&self, m: &wa::Message, part: MediaPart) -> Result<Vec<u8>, String> {
@@ -393,6 +455,7 @@ impl WhatsAppConnector {
                         id: info.id.to_string(),
                         chat: src.chat.to_string(),
                         phone,
+                        sender_user: src.sender.user.to_string(),
                         push_name: info.push_name.to_string(),
                         ts: info.timestamp.as_secs(),
                         from_me: src.is_from_me,
@@ -541,6 +604,7 @@ impl Connector for WhatsAppConnector {
             warn!("whatsapp-rust: settings.allowed is empty: every message is dropped");
         }
         let _ = self.inner.allowed.set(allowed);
+        let _ = self.inner.groups.set(group_settings(&ctx.params.settings));
         let _ = self.inner.ctx.set(ctx.clone());
         if ctx.params.conformance {
             self.inner.fake.store(true, Ordering::SeqCst);

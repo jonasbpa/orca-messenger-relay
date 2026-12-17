@@ -49,7 +49,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 }
 ```
 
-**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the whatsmeow connector; the others drop group messages):
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram, the whatsmeow connector and the built-in whatsapp-rust connector; Baileys drops group messages):
 
 | Setting | Values | Meaning |
 | --- | --- | --- |
