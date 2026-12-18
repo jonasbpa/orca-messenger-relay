@@ -731,6 +731,23 @@ impl Connector for TelegramConnector {
         Ok(InitializeResult::new(info, capabilities()))
     }
 
+    async fn private_chat_profile(&self, id: &str) -> Option<(Option<String>, Option<String>)> {
+        let chat_id = id.parse::<i64>().ok().filter(|id| *id > 0)?;
+        if self.ctx().ok()?.params.conformance {
+            return None;
+        }
+        let response = self.api().ok()?.call("getChat", json!({"chat_id": chat_id})).await.ok()?;
+        if response.get("type")?.as_str()? != "private" {
+            return None;
+        }
+        let user: classify::TgUser = serde_json::from_value(response).ok()?;
+        if user.id != chat_id {
+            return None;
+        }
+        let name = display_name(&user);
+        Some(((!name.is_empty()).then_some(name), user.username))
+    }
+
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
         let api = self.api()?.clone();
         match command {

@@ -26,6 +26,11 @@ pub trait Connector: Send + Sync + 'static {
     /// Runs a command (send, react, ...).
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError>;
 
+    /// Looks up an existing private chat's display name and username when supported.
+    async fn private_chat_profile(&self, _id: &str) -> Option<(Option<String>, Option<String>)> {
+        None
+    }
+
     /// Disconnects. Called once, before the relay exits.
     async fn shutdown(&self) -> Result<(), ConnectorError>;
 }

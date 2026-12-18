@@ -496,6 +496,9 @@ impl Core {
                         s.caps = result.capabilities;
                         s.started = true;
                     }
+                    if c.kind == "telegram" {
+                        self.look_up_telegram_contacts(handle);
+                    }
                 }
                 Err(e) => {
                     error!("connector {} did not start: {e}", c.id);
@@ -874,14 +877,51 @@ impl Core {
                 next.username.or(entry.username)
             },
         };
+        self.save_contact(handle, id, &mut map, merged);
+    }
+
+    fn save_contact(
+        &self,
+        handle: &Handle,
+        id: &str,
+        map: &mut std::collections::BTreeMap<String, Contact>,
+        merged: Contact,
+    ) {
         if map.get(id) == Some(&merged) {
             return;
         }
         map.insert(id.to_string(), merged);
-        if let Ok(v) = serde_json::to_string(&*map) {
+        if let Ok(v) = serde_json::to_string(map) {
             let _ = self.store.set_kv(&contacts_key(&handle.config.id), &v);
         }
         self.publish(json!({"type": "contact", "connector": handle.config.id}));
+    }
+
+    /// Backfills IDs already allowed before the relay learned to save names. Live profiles win
+    /// if an inbound message arrives while a lookup is in flight.
+    fn look_up_telegram_contacts(self: &Arc<Self>, handle: &Arc<Handle>) {
+        let core = self.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            for id in &handle.allowed {
+                if core.stopping() {
+                    break;
+                }
+                if handle.contacts.lock().is_ok_and(|contacts| contacts.contains_key(id)) {
+                    continue;
+                }
+                if let Ok(Some((name, username))) =
+                    tokio::time::timeout(Duration::from_secs(5), handle.connector.private_chat_profile(id))
+                        .await
+                    && let Some(contact) = Contact::from_seen(name.as_deref(), username.as_deref())
+                    && let Ok(mut map) = handle.contacts.lock()
+                    && !map.contains_key(id)
+                {
+                    core.save_contact(&handle, id, &mut map, contact);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
     }
 
     /// Records a request (unless the owner ignored it) and arms auto-leave for a new group.
