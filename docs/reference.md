@@ -148,7 +148,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
 | `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, autoLeave?, autoLeaveMinutes?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
 | `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
-| `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey? }` | `{ ok, restarting }`, likewise |
+| `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?, clearOrcaHook? }` | `{ ok, restarting }`, likewise |
 | `POST /v1/connectors/{id}/invites` | admin token only; `{ hours? }` (1 to 720, default 24) | `{ ok, code, invite, link?, qr? }`: a one-time code, a Telegram or WhatsApp link when the account is known, and the link's QR code (see [Requests and invites](#requests-and-invites)) |
 | `DELETE /v1/connectors/{id}/invites/{invite}` | admin token only | `{ ok }`: revokes an open invite by the `id` `GET /v1/connectors` lists |
 | `PUT /v1/connectors/{id}/requests` | admin token only; `{ kind, id, ignored?, forget? }` | `{ ok }`: ignores a request (`ignored: false` takes it back) or forgets it |
@@ -231,6 +231,8 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 ```
 
 `contacts` maps an allowed sender ID to the `name` and `username` (Telegram handle, without `@`) the relay learned from a message, an approved request, or an invite. The relay stores these details in its database and updates them as it receives messages. An older allowlist entry can lack a name until the sender writes again. The relay also retains titles for allowed groups in `seenGroups`.
+
+The built-in Telegram connector also tries to look up an existing allowed private chat when its name is missing. An unavailable profile leaves the numeric ID authorized. `webhook.orcaHookId` shows the ID of a bound Orca Cloud hook when the URL has Orca's recognized format. `clearOrcaHook` clears the URL and signing configuration only when that ID still matches the current configuration. The relay never returns the URL or signing secret.
 
 `PUT /v1/connectors/{id}` changes a connector, or adds one when no connector has that ID. Every field is optional and what is left out stays:
 

@@ -471,6 +471,7 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
         "delivery": delivery(&core),
         "webhook": {
             "configured": core.config.webhook.url.is_some(),
+            "orcaHookId": core.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
             "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
             "lastDelivered": last.map(|(_, ok)| ok),
         },

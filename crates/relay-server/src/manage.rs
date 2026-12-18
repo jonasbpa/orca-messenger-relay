@@ -492,6 +492,49 @@ pub struct SettingsEdit {
     pub webhook_url: Option<String>,
     /// The webhook's Standard Webhooks secret (`[webhook] signing_key`, `whsec_...`).
     pub webhook_signing_key: Option<String>,
+    /// Clears a bound Orca webhook only if its ID still matches the confirmation.
+    pub clear_orca_hook: Option<String>,
+}
+
+/// Orca's copied URL ends in /hooks/<public hook ID>/<private key>.
+pub(crate) fn orca_hook_id(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("connector.orca.dev")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let mut parts = url.path_segments()?;
+    if parts.next()? != "hooks" {
+        return None;
+    }
+    let id = parts.next()?;
+    let suffix = id.strip_prefix("wh_")?;
+    (suffix.len() == 16
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !parts.next()?.is_empty()
+        && parts.next().is_none())
+    .then(|| id.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn clearing_webhook_checks_the_bound_orca_hook_without_disclosing_the_key() {
+    let id = "wh_A1b2C3d4E5f6G7h8";
+    let source = format!(
+        "[webhook]\nurl = \"https://connector.orca.dev/hooks/{id}/fixture-key\"\n signing_key_file = \"fixture.txt\"\n"
+    );
+    assert_eq!(orca_hook_id(&format!("https://connector.orca.dev/hooks/{id}/key")).as_deref(), Some(id));
+    assert_eq!(orca_hook_id(&format!("https://example.invalid/hooks/{id}/key")), None);
+    assert_eq!(orca_hook_id(&format!("https://connector.orca.dev/hooks/{id}")), None);
+    let edit = |id: &str| SettingsEdit { clear_orca_hook: Some(id.into()), ..SettingsEdit::default() };
+    assert!(matches!(apply_settings(&source, &edit("wh_stale")), Err(EditError::Conflict(_))));
+    let cleared = apply_settings(&source, &edit(id)).unwrap();
+    assert!(!cleared.contains("fixture"));
+    assert!(!cleared.contains("signing_key"));
 }
 
 /// Longest quiet time the API sets (the cap, `max_wait_ms`, is raised to it when lower).
@@ -516,6 +559,22 @@ fn set_in(doc: &mut DocumentMut, table: &str, key: &str, v: toml_edit::Value) ->
 pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditError> {
     let mut doc: DocumentMut =
         text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    if let Some(expected) = &edit.clear_orca_hook {
+        if edit.webhook_url.is_some() || edit.webhook_signing_key.is_some() {
+            return Err(invalid("clearOrcaHook cannot be combined with other webhook edits"));
+        }
+        let webhook = doc
+            .get_mut("webhook")
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| EditError::Conflict("The bound webhook changed. Refresh and try again.".into()))?;
+        let actual = webhook.get("url").and_then(Item::as_str).and_then(orca_hook_id);
+        if actual.as_ref() != Some(expected) {
+            return Err(EditError::Conflict("The bound webhook changed. Refresh and try again.".into()));
+        }
+        webhook.remove("url");
+        webhook.remove("signing_key");
+        webhook.remove("signing_key_file");
+    }
     if let Some(echo) = edit.echo {
         set_in(&mut doc, "transcription", "echo", echo.into())?;
     }
@@ -588,9 +647,12 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
         ("RELAY_TRANSCRIPT_ECHO", edit.echo.is_some()),
         ("RELAY_DEBOUNCE_MS", edit.quiet_ms.is_some()),
         ("RELAY_BOT_NAME", edit.bot_name.is_some()),
-        ("RELAY_WEBHOOK_URL", edit.webhook_url.is_some()),
-        ("RELAY_WEBHOOK_SIGNING_KEY", edit.webhook_signing_key.is_some()),
-        ("RELAY_WEBHOOK_SIGNING_KEY_FILE", edit.webhook_signing_key.is_some()),
+        ("RELAY_WEBHOOK_URL", edit.webhook_url.is_some() || edit.clear_orca_hook.is_some()),
+        ("RELAY_WEBHOOK_SIGNING_KEY", edit.webhook_signing_key.is_some() || edit.clear_orca_hook.is_some()),
+        (
+            "RELAY_WEBHOOK_SIGNING_KEY_FILE",
+            edit.webhook_signing_key.is_some() || edit.clear_orca_hook.is_some(),
+        ),
     ] {
         if asked && config.managed_env.0.contains_key(key) {
             return Err(EditError::Conflict(format!(
@@ -872,7 +934,7 @@ settings = { allowed = ["15550100"] }
             orca_bot_id: Some("bot-1".into()),
             bot_name: Some("Lumen".into()),
             webhook_url: Some("https://hooks.example.invalid/abc".into()),
-            webhook_signing_key: None,
+            ..SettingsEdit::default()
         };
         let out = apply_settings(FILE, &edit).unwrap();
         let parsed: toml::Table = toml::from_str(&out).unwrap();
