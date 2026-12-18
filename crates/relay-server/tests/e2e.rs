@@ -651,6 +651,18 @@ async fn quoted_attachments_get_download_urls_for_remote_bots() {
     photo.media = Some(media);
     relay.mock.sink().inbound(photo).await.unwrap();
     relay.wait_hook(1).await;
+    // The fake webhook sees the request before the relay records it in history.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, history) = relay.api("GET", "/v1/history?channel=telegram&chatId=42", None).await;
+            if history["messages"][0]["messageId"] == "1" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the photo reached relay history");
     // The owner quotes the bare photo: its file comes from the history, with a URL.
     let mut reply = inbound("2", "this one");
     reply.quoted = Some(relay_connector::Quoted::new("1"));
@@ -1033,6 +1045,30 @@ async fn wait_healthy(base: &str) {
     }
 }
 
+async fn discovered_relay(dir: &std::path::Path) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(files) = std::fs::read_dir(dir) {
+                for file in
+                    files.flatten().filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+                {
+                    let value = std::fs::read(file.path())
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                    if let Some(url) = value.as_ref().and_then(|v| v["url"].as_str())
+                        && reqwest::get(format!("{url}/healthz")).await.is_ok_and(|r| r.status().is_success())
+                    {
+                        return url.to_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the test relay started on its assigned port")
+}
+
 fn group_message(id: &str, sender: &str, group: &str, text: &str, mentioned: bool) -> Inbound {
     let mut m = Inbound::new(id, group, sender, 1_700_000_000);
     m.text = text.into();
@@ -1231,7 +1267,6 @@ async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
 async fn strangers_become_requests_and_an_invite_lets_one_in() {
     const ADMIN: &str = "fedcba9876543210fedcba9876543210";
     const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
-    let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-strangers-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1239,19 +1274,19 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     std::fs::write(
         &file,
         format!(
-            "state_dir = \"state\"\nbot_name = \"Nova\"\n[api]\nlisten = \"127.0.0.1:{port}\"\ntoken = \"{TOKEN}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n[connector.settings]\ntoken = \"{BOT_TOKEN}\"\nallowed = [\"42\"]\n"
+            "state_dir = \"state\"\nbot_name = \"Nova\"\n[api]\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n[connector.settings]\ntoken = \"{BOT_TOKEN}\"\nallowed = [\"42\"]\n"
         ),
     )
     .unwrap();
     let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     let mock = Arc::new(Mock::default());
+    let discovery = dir.join("instances");
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: Some(discovery.clone()) },
         std::future::pending(),
     ));
-    let base = format!("http://127.0.0.1:{port}");
-    wait_healthy(&base).await;
+    let base = discovered_relay(&discovery).await;
     let client = reqwest::Client::new();
     let list = || async {
         let v: Value = client
@@ -1365,7 +1400,6 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected() {
     const ADMIN: &str = "fedcba9876543210fedcba9876543210";
-    let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-wa-invite-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("state")).unwrap();
@@ -1373,7 +1407,7 @@ async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected
     std::fs::write(
         &file,
         format!(
-            "state_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"whatsapp\"\nkind = \"whatsapp-rust\"\n[connector.settings]\nallowedGroups = [\"12346@g.us\"]\n"
+            "state_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:0\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"whatsapp\"\nkind = \"whatsapp-rust\"\n[connector.settings]\nallowedGroups = [\"12346@g.us\"]\n"
         ),
     )
     .unwrap();
@@ -1384,13 +1418,13 @@ async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected
     drop(db);
     let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     let mock = Arc::new(Mock::default());
+    let discovery = dir.join("instances");
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: Some(discovery.clone()) },
         std::future::pending(),
     ));
-    let base = format!("http://127.0.0.1:{port}");
-    wait_healthy(&base).await;
+    let base = discovered_relay(&discovery).await;
     let client = reqwest::Client::new();
     let invite = || async {
         client
