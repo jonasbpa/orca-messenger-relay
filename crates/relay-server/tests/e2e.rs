@@ -52,6 +52,7 @@ impl Connector for Mock {
         q.polls = Some(PollCaps::new(10, true));
         q.force_reply = Some(true);
         caps.questions = Some(q);
+        caps.leave_groups = Some(true);
         Ok(InitializeResult::new(ConnectorInfo::new("mock", "telegram", "0"), caps))
     }
 
@@ -1324,5 +1325,87 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     assert!(
         !std::fs::read_to_string(dir.join("state").join("audit.jsonl")).unwrap_or_default().contains(&code)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-wa-invite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let file = dir.join("relay.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "state_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:{port}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"whatsapp\"\nkind = \"whatsapp-rust\"\n[connector.settings]\nallowedGroups = [\"12346@g.us\"]\n"
+        ),
+    )
+    .unwrap();
+    let request = |id: &str| json!({"kind":"group", "id":id, "firstSeen":1, "lastSeen":1, "count":1});
+    let db = relay_store::Store::open(&dir.join("state").join("relay.db")).unwrap();
+    db.set_kv("relay:requests:whatsapp", &json!([request("12345@g.us"), request("12346@g.us")]).to_string())
+        .unwrap();
+    drop(db);
+    let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let mock = Arc::new(Mock::default());
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
+        std::future::pending(),
+    ));
+    let base = format!("http://127.0.0.1:{port}");
+    wait_healthy(&base).await;
+    let client = reqwest::Client::new();
+    let invite = || async {
+        client
+            .post(format!("{base}/v1/connectors/whatsapp/invites"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let fallback = invite().await;
+    assert!(fallback["code"].is_string());
+    assert!(fallback["link"].is_null());
+    assert!(mock.commands.lock().unwrap().is_empty());
+    let sink = mock.sink();
+    let mut status = relay_connector::Status::new(relay_connector::ConnectorState::Connected, None);
+    status.account = Some("15550000002".into());
+    sink.status(status).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !mock.commands.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let commands = mock.commands.lock().unwrap().clone();
+    assert!(matches!(&commands[..], [Command::LeaveGroup(g)] if g.chat == "12345@g.us"));
+    let linked = invite().await;
+    let code = linked["code"].as_str().unwrap();
+    let link = reqwest::Url::parse(linked["link"].as_str().unwrap()).unwrap();
+    assert_eq!(link.host_str(), Some("wa.me"));
+    assert_eq!(link.path(), "/15550000002");
+    assert_eq!(link.query(), Some(format!("text=Invite+code%3A+{code}").as_str()));
+    assert!(linked["qr"].is_object());
+    let mut stranger = relay_connector::Stranger::new("15550000003@s.whatsapp.net", "15550000003");
+    stranger.preview = Some(link.query_pairs().find(|(key, _)| key == "text").unwrap().1.into_owned());
+    assert!(sink.stranger(stranger).await.unwrap().allowed);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap().unwrap(),
+        relay_server::Exit::Restart
+    );
+    let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    assert_eq!(reloaded.connectors[0].allowed(), vec!["15550000003"]);
     let _ = std::fs::remove_dir_all(&dir);
 }

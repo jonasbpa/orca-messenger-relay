@@ -52,6 +52,12 @@ pub struct HandleState {
     pub started: bool,
 }
 
+impl HandleState {
+    pub fn account(&self) -> Option<&str> {
+        self.status.account.as_deref().or_else(|| self.info.as_ref()?.account.as_deref())
+    }
+}
+
 /// A group the bot received a message from: what the panel offers to allow.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -786,10 +792,13 @@ impl Core {
 }
 
 /// How long a group the owner has not allowed may keep the bot before it leaves, if at all:
-/// `autoLeave` in the connector's settings (on by default for Telegram) and
+/// `autoLeave` in the connector's settings (on by default for Telegram and WhatsApp) and
 /// `autoLeaveMinutes` (10 by default).
 pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
-    let on = c.settings.get("autoLeave").and_then(serde_json::Value::as_bool).unwrap_or(c.kind == "telegram");
+    let on = c.settings.get("autoLeave").and_then(serde_json::Value::as_bool).unwrap_or(
+        matches!(c.kind.as_str(), "telegram" | "whatsapp-rust")
+            || matches!(c.channel.as_str(), "telegram" | "whatsapp"),
+    );
     let minutes = c
         .settings
         .get("autoLeaveMinutes")
@@ -817,9 +826,16 @@ impl Core {
         }
         if s.group.is_none() {
             // Telegram: `/start <code>`; WhatsApp: the code as the message.
-            let code = s.start.clone().or_else(|| s.preview.clone()).map(|c| c.trim().to_string());
+            let code = s.start.as_deref().or(s.preview.as_deref()).map(str::trim);
+            let code = code.map(|text| {
+                if handle.config.channel == "whatsapp" {
+                    text.strip_prefix(crate::requests::WHATSAPP_INVITE_PREFIX).unwrap_or(text)
+                } else {
+                    text
+                }
+            });
             if let Some(code) = code.filter(|c| (8..=64).contains(&c.len()) && !c.contains(' ')) {
-                let redeemed = handle.invites.lock().map(|mut i| redeem(&mut i, &code, now)).unwrap_or(false);
+                let redeemed = handle.invites.lock().map(|mut i| redeem(&mut i, code, now)).unwrap_or(false);
                 if redeemed {
                     self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
                     self.save_invites(handle);
@@ -945,16 +961,24 @@ impl Core {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(wait.min(1000))).await;
             }
-            if core.stopping() || handle.groups.allowed.iter().any(|g| g == &chat) {
-                return;
-            }
-            let pending = handle
-                .requests
-                .lock()
-                .map(|l| l.iter().any(|r| r.kind == "group" && r.id == chat && !r.left))
-                .unwrap_or(false);
-            if !pending || handle.caps().leave_groups != Some(true) {
-                return;
+            loop {
+                if core.stopping() || handle.groups.allowed.contains(&chat) {
+                    return;
+                }
+                let pending = handle
+                    .requests
+                    .lock()
+                    .map(|l| l.iter().any(|r| r.kind == "group" && r.id == chat && !r.left))
+                    .unwrap_or(false);
+                let state = handle.snapshot();
+                if !pending || state.caps.leave_groups != Some(true) {
+                    return;
+                }
+                if state.status.state == ConnectorState::Connected {
+                    break;
+                }
+                // An overdue request can be restored while the connector is still reconnecting.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             match handle.call(Command::LeaveGroup(relay_connector::LeaveGroup::new(chat.clone()))).await {
                 Ok(_) => {
@@ -999,11 +1023,11 @@ impl Core {
 mod leave_tests {
     use super::*;
 
-    fn conn(kind: &str, settings: serde_json::Value) -> ConnectorConfig {
+    fn conn(kind: &str, channel: &str, settings: serde_json::Value) -> ConnectorConfig {
         ConnectorConfig {
             id: "c".into(),
             kind: kind.into(),
-            channel: "x".into(),
+            channel: channel.into(),
             command: vec![],
             settings,
             enabled: true,
@@ -1011,12 +1035,16 @@ mod leave_tests {
     }
 
     #[test]
-    fn auto_leave_is_on_for_telegram_and_off_elsewhere_by_default() {
-        assert_eq!(auto_leave(&conn("telegram", json!({}))), Some(Duration::from_secs(600)));
-        assert_eq!(auto_leave(&conn("external", json!({}))), None);
-        assert_eq!(auto_leave(&conn("telegram", json!({"autoLeave": false}))), None);
+    fn auto_leave_defaults_to_on_for_telegram_and_whatsapp_and_respects_overrides() {
+        for (kind, channel) in
+            [("telegram", "telegram"), ("whatsapp-rust", "whatsapp"), ("external", "whatsapp")]
+        {
+            assert_eq!(auto_leave(&conn(kind, channel, json!({}))), Some(Duration::from_secs(600)));
+            assert_eq!(auto_leave(&conn(kind, channel, json!({"autoLeave": false}))), None);
+        }
+        assert_eq!(auto_leave(&conn("external", "custom", json!({}))), None);
         assert_eq!(
-            auto_leave(&conn("external", json!({"autoLeave": true, "autoLeaveMinutes": 3}))),
+            auto_leave(&conn("external", "custom", json!({"autoLeave": true, "autoLeaveMinutes": 3}))),
             Some(Duration::from_secs(180))
         );
     }

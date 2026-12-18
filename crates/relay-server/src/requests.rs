@@ -17,6 +17,8 @@ pub const PREVIEW_CHARS: usize = 120;
 pub const MAX_INVITES: usize = 20;
 /// How long an invite works unless the owner picks another time.
 pub const INVITE_TTL_MS: i64 = 24 * 3600 * 1000;
+/// Prefilled text shared by the WhatsApp link and its redemption path.
+pub const WHATSAPP_INVITE_PREFIX: &str = "Invite code: ";
 
 /// One request: a person, or a group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

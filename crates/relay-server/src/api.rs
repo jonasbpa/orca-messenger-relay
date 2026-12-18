@@ -428,7 +428,7 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
                 v["groupsSupported"] = json!(s.caps.groups == Some(true));
                 let seen = h.seen_groups.lock().map(|g| g.clone()).unwrap_or_default();
                 v["seenGroups"] = json!(seen);
-                v["account"] = json!(s.info.as_ref().and_then(|i| i.account.clone()));
+                v["account"] = json!(s.account());
                 v["strangersSupported"] = json!(s.caps.strangers == Some(true));
                 v["leaveGroupsSupported"] = json!(s.caps.leave_groups == Some(true));
                 let requests = h.requests.lock().map(|r| r.clone()).unwrap_or_default();
@@ -626,7 +626,7 @@ fn invite_view(i: &crate::requests::Invite) -> Value {
 
 /// A one-time invite for a connector. The code is in this answer only (kept as its hash), with
 /// the link that carries it when the connector named its account: `t.me/<bot>?start=<code>` on
-/// Telegram, `wa.me/<number>?text=<code>` on WhatsApp.
+/// Telegram, or a prefilled WhatsApp message via `wa.me`.
 async fn new_invite(
     State(core): State<AppState>,
     headers: HeaderMap,
@@ -659,11 +659,15 @@ async fn new_invite(
     }
     core.save_invites(&handle);
     core.audit.write("relay-invite-made", json!({"connector": id}));
-    let account = handle.snapshot().info.and_then(|i| i.account);
-    let link = match (handle.config.channel.as_str(), account.as_deref()) {
+    let state = handle.snapshot();
+    let link = match (handle.config.channel.as_str(), state.account()) {
         ("telegram", Some(a)) => Some(format!("https://t.me/{}?start={code}", a.trim_start_matches('@'))),
-        ("whatsapp", Some(a)) if a.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(format!("https://wa.me/{a}?text={code}"))
+        ("whatsapp", Some(a)) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) => {
+            reqwest::Url::parse(&format!("https://wa.me/{a}")).ok().map(|mut url| {
+                url.query_pairs_mut()
+                    .append_pair("text", &format!("{}{code}", crate::requests::WHATSAPP_INVITE_PREFIX));
+                url.into()
+            })
         }
         _ => None,
     };
