@@ -4,7 +4,7 @@
 // steps, the QR card and the empty, loading and error states. Styled in styles.ts from Orca's
 // theme variables only.
 import { createContext, type ComponentChildren } from 'preact'
-import { useContext, useState } from 'preact/hooks'
+import { useContext, useEffect, useRef, useState } from 'preact/hooks'
 import { ICONS, MARKS } from './icons'
 import type { Health } from './logic'
 import type { Store } from './store'
@@ -480,5 +480,112 @@ export function Disclosure({ icon, title, children }: { icon: string; title: str
       </summary>
       <div class="stack">{children}</div>
     </details>
+  )
+}
+
+export type SelectOption<T extends string> = { value: T; label: string; detail?: string; disabled?: boolean }
+
+let selects = 0
+
+/**
+ * A themed dropdown. Native <select> popups ignore the panel's colours in some Orca themes
+ * (light rows with faint text in dark mode), so the list is drawn here: arrow keys, Home/End,
+ * Enter or Space to pick, Escape or a click outside to close.
+ */
+export function Select<T extends string>({ label, value, options, onChange, disabled, placeholder }: {
+  label: string
+  value: T | ''
+  options: SelectOption<T>[]
+  onChange: (value: T) => void
+  disabled?: boolean
+  placeholder?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const [active, setActive] = useState(-1)
+  const [id] = useState(() => `select-${++selects}`)
+  const root = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const current = options.find((o) => o.value === value)
+  const enabled = options.map((o, i) => (o.disabled ? -1 : i)).filter((i) => i >= 0)
+
+  useEffect(() => {
+    if (!open) return
+    const outside = (e: Event) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [open])
+
+  useEffect(() => {
+    if (open && active >= 0) list.current?.children[active]?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, active])
+
+  const show = () => {
+    if (disabled) return
+    const at = options.findIndex((o) => o.value === value && !o.disabled)
+    setActive(at >= 0 ? at : enabled[0] ?? -1)
+    setOpen(true)
+  }
+  const pick = (i: number) => {
+    const o = options[i]
+    if (!o || o.disabled) return
+    setOpen(false)
+    if (o.value !== value) onChange(o.value)
+  }
+  const move = (step: number) => {
+    if (!enabled.length) return
+    const at = enabled.indexOf(active)
+    setActive(enabled[at < 0 ? 0 : Math.min(enabled.length - 1, Math.max(0, at + step))])
+  }
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (disabled) return
+    if (!open) {
+      if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
+        e.preventDefault()
+        show()
+      }
+      return
+    }
+    const keys: Record<string, () => void> = {
+      ArrowDown: () => move(1),
+      ArrowUp: () => move(-1),
+      Home: () => setActive(enabled[0] ?? -1),
+      End: () => setActive(enabled.at(-1) ?? -1),
+      Enter: () => pick(active),
+      ' ': () => pick(active),
+      Escape: () => setOpen(false)
+    }
+    if (e.key === 'Tab') setOpen(false)
+    const run = keys[e.key]
+    if (run) {
+      e.preventDefault()
+      run()
+    }
+  }
+
+  return (
+    <div class={`select${open ? ' open' : ''}`} ref={root}>
+      <button type="button" class="input select-button" aria-label={label} aria-haspopup="listbox" aria-expanded={open ? 'true' : 'false'}
+        aria-controls={id} aria-activedescendant={open && active >= 0 ? `${id}-${active}` : undefined} disabled={disabled}
+        onClick={() => (open ? setOpen(false) : show())} onKeyDown={onKeyDown}>
+        <span class={`grow select-value${current ? '' : ' muted'}`}>{current?.label ?? placeholder ?? 'Select'}</span>
+        {current?.detail ? <span class="select-detail">{current.detail}</span> : null}
+        <Icon name="chevron" size={14} class="select-chevron" />
+      </button>
+      {open ? (
+        <ul class="select-list" role="listbox" id={id} aria-label={label} ref={list}>
+          {options.map((o, i) => (
+            <li key={o.value} id={`${id}-${i}`} role="option" aria-selected={o.value === value ? 'true' : 'false'}
+              aria-disabled={o.disabled ? 'true' : undefined} class={`select-option${i === active ? ' active' : ''}`}
+              onPointerEnter={() => !o.disabled && setActive(i)} onPointerDown={(e) => e.preventDefault()} onClick={() => pick(i)}>
+              <span class="select-check">{o.value === value ? <Icon name="check" size={14} /> : null}</span>
+              <span class="grow">{o.label}</span>
+              {o.detail ? <span class="select-detail">{o.detail}</span> : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   )
 }
