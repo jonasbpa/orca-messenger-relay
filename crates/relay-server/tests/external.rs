@@ -40,7 +40,7 @@ async fn sends_through_an_external_connector() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None },
+        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None, discovery: None },
         async move {
             let _ = stopped.await;
         },
@@ -126,7 +126,7 @@ async fn retries_a_connector_that_failed_to_start() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None },
+        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None, discovery: None },
         async move {
             let _ = stopped.await;
         },

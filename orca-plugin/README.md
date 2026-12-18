@@ -1,0 +1,77 @@
+# Messenger Relay for Orca
+
+An Orca plugin that runs and configures [orca-relay](../README.md), the gateway between your Orca bots and Telegram and WhatsApp. Its **Messenger Relay** panel, in Orca's right sidebar, follows the bot selected in the left sidebar.
+
+## Install
+
+```sh
+orca plugin install jonasbpa/orca-messenger-relay
+```
+
+Orca takes the newest eligible release, shows the access the plugin asks for and prints the command to approve it. Orca manages plugin updates. A Git checkout pinned to a commit stays on that commit. Releases before the plugin was added can be downloaded as relay binaries but do not contain an installable plugin.
+
+## Use
+
+Select a bot in the left sidebar and open **Messenger Relay**. The panel has a tab per job:
+
+- **Home**: how the relay and each channel are doing, what is left to set up (each step links to its tab), and the last webhook call. Without a relay yet it sets one up: **Install orca-relay** (one click: the release for this computer, checked against its SHA-256), then pick how it runs and press **Set up relay**. A relay already running on this computer that serves no bot is listed: pick it to link it.
+  - **At logon** (default): Task Scheduler, systemd or launchd starts it when you log in; it keeps receiving messages while Orca is closed.
+  - **Inside Orca**: the plugin starts it with Orca and stops it when Orca closes (messages sent meanwhile wait at WhatsApp and Telegram).
+- **WhatsApp**: pick the connector, press **Add WhatsApp** and scan the QR code the tab shows (it renews by itself) from the phone's **Linked devices**. Then add the phone numbers that may talk and, if you want, the groups the bot takes part in (only when mentioned, or every message).
+- **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user IDs that may talk, and groups.
+- **Custom**: connectors of your own, any program that speaks the [connector protocol](../docs/connector-protocol.md): an ID, a channel and the command line that runs it. Only a relay on this computer takes one; a relay on another machine never runs a program it is sent.
+- **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
+- **Settings**: the webhook (required), relay-wide behavior, and removing the relay.
+  - **The webhook is required**: it is how messages reach the bot. Until it is set, the relay keeps what it receives (nothing is lost) and delivers it once it is; Home, the channel tabs and the status bar say so.
+  - **Copy prompt** copies a prompt to paste into the bot's chat: the bot makes its webhook "Messenger inbox" there (it makes no second one), and Orca shows the automation's card with **Copy URL** in that chat. The plugin never makes an automation itself.
+  - Press **Copy URL** on the card (also under **Settings › Bots › <bot> › Webhooks**) and paste it into the paste box; the relay switches to the webhook at once. Orca gives no plugin a webhook's URL, so that one copy stays manual.
+  - Optional, recommended: on the webhook's **Set up a webhook** card in the bot's chat, open **Key and signing secret** and press **Add…** next to **Signing secret**. In **Settings › Bots › <bot> › Webhooks**, the button is **Add signing secret…**. Choose **Orca makes one**, press **Generate secret**, then **Copy secret** and paste the `whsec_` value into the same box where you pasted the URL. The panel shows **Secret set** with **Replace** and **Remove**.
+  - **Delete webhook automation** beside **Check again** deletes a verified, bound webhook automation and its Orca run history after confirmation. Incoming messages wait until you set another webhook.
+  - **Remove relay from <bot>** also deletes its verified, bound webhook automation by default. Select **Keep webhook** to leave it in Orca. Removal stops the relay and deletes its service, settings, and data. Start a stopped relay to verify its webhook before deleting both. Manage shared automations and webhooks on other hosts from Orca.
+
+**Who can talk** shows names the relay learned from messages, approved requests, invites, or a lookup of existing Telegram private chats. People whose names the relay has yet to learn appear by ID. Telegram authorization still uses the numeric ID. Hover over a named row to see its ID, or use its copy control. Groups show their titles when available.
+
+**Transcription** is optional. Skip it on Home or open Settings. The card checks the relay host and shows four steps (FFmpeg, Whisper.cpp, model, on) with one recommended model for the host's memory, CPU and free disk. **Download <model> and turn on** fetches that model into the managed folder, checks its SHA-256 and turns transcription on (or **Turn on transcription** when a compatible model is already installed). FFmpeg and Whisper.cpp are installed by you or by an agent. **Advanced** holds the tradeoff (balanced, speed or quality), other models, the model folder, detected models, the three paths, the spoken language (auto by default) and the optional acceleration check, which runs a locally generated sample through the configured Whisper runtime. For remote relays, install the programs and model on that host and use its local paths.
+
+**Copy prompt for an agent** copies a ready-to-send prompt for the bot's chat (or any agent on the relay's computer). It names the recommended model with its pinned URL, size and SHA-256, the target file, the official install commands for this OS, and the command that applies everything: `orca-relay transcription --bot <id> set --ffmpeg <path> --whisper <path> --model <path> --language auto --enable`. That command finds the bot's relay through its discovery file, so the agent needs no token and no access to this panel (Orca's CLI cannot call an installed plugin), restarts the relay and prints the new status; `orca-relay transcription --bot <id>` shows it again. A relay program without the command (`orca-relay paths` lacks `features.transcriptionCli`) makes the prompt ask the agent to stop and report the paths instead.
+
+**Update relay** appears when the connected relay predates this panel or lacks its transcription settings API. For a relay currently running inside Orca under this panel, **Check for update** looks for a compatible stable GitHub release with a SHA-256-verified archive for this computer. **Update and restart** verifies the downloaded build before stopping that bot's relay, then checks that the same relay reconnects with compatible settings. The previous program is available for rollback. Logon services, remote relays and independently managed relays show instructions to update through their own installer or process manager. Development builds can need a matching relay build before a production release is available. For those, **Use a local build** (desktop Orca only) takes the absolute path to an `orca-relay` executable on this computer and shows its SHA-256. After the owner confirms they trust it, the panel copies exactly those bytes into the bot's own `programs/` folder, checks `orca-relay paths` reports transcription setup, and restarts only that bot's relay with its settings and data kept. The shared program is not changed. The selection and its digest are kept for later starts, and the relay is not started again if the copy no longer matches. A failed switch restarts the previous program.
+
+**Requests and invites** (WhatsApp, Telegram): people and groups the relay sees but has yet to allow appear under **Requests** with **Allow** and **Ignore**. **Invite someone** makes a one-time link and QR code. On Telegram, open the link and press **Start**. On WhatsApp, open the link and send the prefilled message. If the paired phone number is unavailable, the panel gives you a code to share. Invites expire after 24 hours.
+
+**Leave groups you have not allowed** is on by default for Telegram and WhatsApp. The bot leaves 10 minutes after the relay first sees an unallowed group. Use the switch on the channel tab to opt out. On Telegram, `/setjoingroups` in @BotFather stops others from adding the bot to groups.
+
+A dot on a tab says something there needs a look. The status bar shows how many relays run and turns red when a channel has a problem. Bots get the tools `relay_send`, `relay_react` and `relay_history` from the plugin's MCP server (`orca-relay mcp`); it needs `orca-relay` on the PATH of Orca's agents (Install adds it on Windows; restart Orca once afterwards). A relay on another machine is linked under **Relay on another machine** on Home, with its URL and admin token.
+
+## How it links without a token
+
+A running relay writes a private file in the user's data folder (`orca-relay paths` prints it): its URL, the bot it serves (`orca_bot_id` in relay.toml) and a session token made at each start. The plugin and `orca-relay mcp` read it; the file goes away when the relay stops. Only programs of the same user account can read it, as with `relay.toml`.
+
+## What it may do
+
+- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file. It reads the selected bot's webhooks with Orca's own command line (`orca webhooks list`), and asks Telegram (`getMe`) whether a pasted bot token works.
+- **`workspace:read`**: to know which bot is selected (a bot's home folder holds its `bot.json`).
+- **`storage:own`**: which relays it set up, and links to relays on other machines.
+- **`secrets:own`**: the admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back.
+
+The worker sends a token only to the relay it belongs to, refuses plain `http` to another machine, and acts only on the bot selected at that moment.
+
+## How a change is applied
+
+The panel calls the relay's API (`PUT` and `DELETE /v1/connectors/{id}`, `PUT /v1/settings`). The relay writes the change into its `relay.toml` (comments and layout kept), checks the file as it would at start, and restarts its channels in the same process; messages waiting in its database are kept. Settings decided by `RELAY_*` variables are shown read only. See [the reference](../docs/reference.md#connector-settings-the-orca-plugin).
+
+## Develop
+
+The worker has no build step: Orca transpiles its TypeScript when it loads. The panel is [Preact](https://preactjs.com) in `src/panel/`, bundled with esbuild into `panel/panel.js`, which is committed (Orca installs plugins from the repository and runs no build); CI checks the bundle matches the sources.
+
+The manifest, `orca-plugin.json`, is at the repository root so Orca can install from the repository; the code is in this folder. From the repository root:
+
+```sh
+(cd orca-plugin && corepack pnpm install && corepack pnpm build)   # after changing src/panel/
+orca plugin validate .
+orca plugin test orca-plugin                          # orca-plugin/src/*.test.ts with orca/testing
+orca plugin check .
+orca plugin dev watch .                               # loads the plugin into Orca and reloads on save
+```
+
+`src/protocol.ts` declares the requests between the panel and the worker, `src/worker.ts` answers them, `src/relay.ts` calls the relay and `src/webhooks.ts` Orca's CLI. In the panel, `store.ts` holds the state and the actions, `logic.ts` the rules, `ui.tsx` the shared components (tabs with icons, status dots, secret field, QR card, setup steps, empty, loading and error states), `tabs.tsx` the tabs and `styles.ts` the stylesheet, which uses only Orca's `--orca-*` theme variables so light and dark follow Orca. Type-check with the typings `orca plugin types .` writes to `.orca/types/` (`scripts/typecheck-plugin.sh`, after `pnpm install` in this folder).

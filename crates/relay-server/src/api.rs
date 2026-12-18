@@ -68,6 +68,9 @@ impl From<SendError> for ApiError {
 enum Scope {
     Send,
     Admin,
+    /// Reading and editing connectors: only the admin token, and only when one is set, so the
+    /// bot's own token can never change who may talk to it.
+    Config,
 }
 
 /// Constant-time check of `Authorization: Bearer <token>`. No token configured, no access.
@@ -80,10 +83,23 @@ fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
         })
     };
     let api = &core.config.api;
+    // The session token of the discovery file opens everything (it is as private as relay.toml).
+    if matches(&Some(core.session_token.clone())) {
+        return true;
+    }
     match scope {
         Scope::Send => matches(&api.token),
         Scope::Admin => matches(&api.admin_token) || (api.admin_token.is_none() && matches(&api.token)),
+        Scope::Config => matches(&api.admin_token),
     }
+}
+
+/// Whether the request carries the session token of the discovery file: a program of the
+/// relay's own user on its own machine.
+fn session(core: &Core, headers: &HeaderMap) -> bool {
+    let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
+    let expected = format!("Bearer {}", core.session_token);
+    got.len() == expected.len() && bool::from(got.ct_eq(expected.as_bytes()))
 }
 
 fn guard(core: &Core, headers: &HeaderMap, scope: Scope) -> Result<(), ApiError> {
@@ -107,7 +123,17 @@ pub fn router(core: Arc<Core>) -> Router {
     }
     app.route("/v1/status", get(status))
         .route("/v1/shutdown", post(shutdown))
+        .route("/v1/connectors", get(connectors))
+        .route("/v1/connectors/{id}", axum::routing::put(edit_connector).delete(remove_connector))
+        .route("/v1/settings", axum::routing::put(edit_settings))
+        .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
+        .route("/v1/connectors/{id}/invites", post(new_invite))
+        .route("/v1/connectors/{id}/invites/{invite}", axum::routing::delete(drop_invite))
+        .route("/v1/connectors/{id}/requests", axum::routing::put(mark_request))
+        .route("/v1/outbox", get(outbox))
+        .route("/v1/outbox/{id}/done", post(outbox_done))
+        .route("/v1/test", post(test_message))
         .route("/v1/files/{id}", get(file))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
         .with_state(core)
@@ -382,6 +408,203 @@ async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json
     })))
 }
 
+/// The relay's connectors as configured, disabled ones included, with their state. No secret
+/// goes out: `secrets` only says which are set.
+async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let list: Vec<Value> = core
+        .config
+        .connectors
+        .iter()
+        .map(|c| {
+            let mut v = crate::manage::describe(&core.config, c);
+            if let Some(h) = core.by_id(&c.id) {
+                let s = h.snapshot();
+                v["started"] = json!(s.started);
+                v["state"] = json!(s.status.state);
+                v["detail"] = json!(s.status.detail);
+                v["pairing"] = json!(s.pairing.is_some());
+                v["lastInbound"] = json!(s.last_inbound.map(relay_core::time::iso_ms));
+                v["groupsSupported"] = json!(s.caps.groups == Some(true));
+                let seen = h.seen_groups.lock().map(|g| g.clone()).unwrap_or_default();
+                v["seenGroups"] = json!(seen);
+                v["account"] = json!(s.account());
+                v["strangersSupported"] = json!(s.caps.strangers == Some(true));
+                v["leaveGroupsSupported"] = json!(s.caps.leave_groups == Some(true));
+                let requests = h.requests.lock().map(|r| r.clone()).unwrap_or_default();
+                v["requests"] = json!(requests);
+                let now = relay_core::time::now_ms();
+                let invites: Vec<Value> = h
+                    .invites
+                    .lock()
+                    .map(|i| i.iter().filter(|i| i.expires > now).map(invite_view).collect())
+                    .unwrap_or_default();
+                v["invites"] = json!(invites);
+                if let Ok(contacts) = h.contacts.lock() {
+                    v["contacts"] = json!(
+                        contacts
+                            .iter()
+                            .filter(|(id, _)| h.allowed.contains(id))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    );
+                }
+            }
+            if let Some(d) = crate::core::auto_leave(c) {
+                v["autoLeaveMinutes"] = json!(d.as_secs() / 60);
+            } else {
+                v["autoLeaveMinutes"] = Value::Null;
+            }
+            v
+        })
+        .collect();
+    let last = core.last_webhook.lock().ok().and_then(|l| *l);
+    let (buffered, _) = core.store.counts().unwrap_or((0, 0));
+    let read_only = crate::manage::read_only(&core.config);
+    Ok(Json(json!({
+        "ok": true,
+        "version": VERSION,
+        "botName": core.config.bot_name,
+        "editable": read_only.is_none(),
+        "readOnly": read_only,
+        "connectors": list,
+        "settings": crate::manage::describe_settings(&core.config),
+        "transcription": core.transcriber.settings(session(&core, &headers)),
+        "delivery": delivery(&core),
+        "webhook": {
+            "configured": core.config.webhook.url.is_some(),
+            "orcaHookId": core.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
+            "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
+            "lastDelivered": last.map(|(_, ok)| ok),
+        },
+        "pending": {"buffered": buffered},
+    })))
+}
+
+/// Adds a connector from a preset or changes one (`enabled`, `allowed`, the Telegram token),
+/// writes `relay.toml` and restarts the relay with it. The answer goes out before the restart.
+async fn edit_connector(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    // serde's message can quote a value (a token sent with the wrong type): only an unknown
+    // field is named.
+    let edit: crate::manage::Edit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
+        let e = e.to_string();
+        match e.strip_prefix("unknown field ") {
+            Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
+            None => bad("expected {preset?, enabled?, allowed?: [string], token?: string}"),
+        }
+    })?;
+    // A command line runs a program: only a program on the relay's own machine, with the
+    // session token, may add one; the admin token can reach the relay from elsewhere.
+    if edit.custom() && !session(&core, &headers) {
+        return Err(bad(
+            "command: a connector of your own is added on the relay's machine (orca-relay or the Orca plugin there)",
+        ));
+    }
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::write(&core.config, &id, &edit).map_err(|e| match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    })?;
+    core.audit.write("connector-edited", json!({"connector": id}));
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
+/// Removes a connector from `relay.toml`, then restarts the connectors like an edit.
+async fn remove_connector(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::remove(&core.config, &id).map_err(|e| match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    })?;
+    core.audit.write("connector-removed", json!({"connector": id}));
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
+/// What changes, as server-sent events (`data:` lines of JSON), until the client goes or the
+/// relay stops. A client that falls behind skips what it missed and gets a `lagged` event.
+async fn events(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+) -> Result<
+    axum::response::sse::Sse<
+        impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use tokio::sync::broadcast::error::RecvError;
+    guard(&core, &headers, Scope::Config)?;
+    let rx = core.events_out.subscribe();
+    let stream = futures_util::stream::unfold((rx, false), |(mut rx, done)| async move {
+        if done {
+            return None;
+        }
+        let (value, done) = match rx.recv().await {
+            Ok(v) => {
+                let stopping = v.get("type").and_then(Value::as_str) == Some("stopping");
+                (v, stopping)
+            }
+            Err(RecvError::Lagged(n)) => (json!({"type": "lagged", "missed": n}), false),
+            Err(RecvError::Closed) => return None,
+        };
+        Some((Ok(Event::default().data(value.to_string())), (rx, done)))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))))
+}
+
+/// Changes relay-wide behavior (`echo`, `quietMs`), writes `relay.toml` and restarts the relay.
+async fn edit_settings(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let edit: crate::manage::SettingsEdit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
+        let e = e.to_string();
+        match e.strip_prefix("unknown field ") {
+            Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
+            None => bad("expected {echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?, clearOrcaHook?, transcription?}"),
+        }
+    })?;
+    if edit.transcription.as_ref().is_some_and(crate::manage::TranscriptionEdit::changes_paths)
+        && !session(&core, &headers)
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Transcription paths can only be changed on the relay host.".into(),
+        ));
+    }
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::write_settings(&core.config, &edit).map_err(|e| match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    })?;
+    core.audit.write("settings-edited", json!({}));
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
 async fn pairing(
     State(core): State<AppState>,
     headers: HeaderMap,
@@ -391,7 +614,208 @@ async fn pairing(
     let handle =
         core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
     let s = handle.snapshot();
-    Ok(Json(json!({"ok": true, "state": s.status.state, "pairing": s.pairing})))
+    // A QR code also comes drawn, as SVG path data of its dark modules, so a client needs no QR
+    // library to show it.
+    let qr = s.pairing.as_ref().filter(|p| p.kind == "qr").and_then(|p| qr_path(&p.value));
+    let mut body = json!({"ok": true, "state": s.status.state, "pairing": s.pairing});
+    if let Some((size, path)) = qr {
+        body["qr"] = json!({"size": size, "path": path});
+    }
+    Ok(Json(body))
+}
+
+/// An invite as the API lists it: never its code.
+fn invite_view(i: &crate::requests::Invite) -> Value {
+    json!({
+        "id": &i.hash[..12],
+        "hint": i.hint,
+        "created": relay_core::time::iso_ms(i.created),
+        "expires": relay_core::time::iso_ms(i.expires),
+    })
+}
+
+/// A one-time invite for a connector. The code is in this answer only (kept as its hash), with
+/// the link that carries it when the connector named its account: `t.me/<bot>?start=<code>` on
+/// Telegram, or a prefilled WhatsApp message via `wa.me`.
+async fn new_invite(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let hours = if body.is_empty() { None } else { parse_json(&body)?.get("hours").and_then(Value::as_u64) };
+    let ttl =
+        hours.map(|h| h.clamp(1, 24 * 30) as i64 * 3600 * 1000).unwrap_or(crate::requests::INVITE_TTL_MS);
+    let code = crate::requests::new_code()
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = relay_core::time::now_ms();
+    let invite = crate::requests::Invite {
+        hash: crate::requests::hash(&code),
+        hint: code[code.len() - 4..].to_string(),
+        created: now,
+        expires: now + ttl,
+    };
+    {
+        let mut list =
+            handle.invites.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "busy".into()))?;
+        list.retain(|i| i.expires > now);
+        if list.len() >= crate::requests::MAX_INVITES {
+            return Err(ApiError(StatusCode::CONFLICT, "too many open invites: revoke one first".into()));
+        }
+        list.push(invite.clone());
+    }
+    core.save_invites(&handle);
+    core.audit.write("relay-invite-made", json!({"connector": id}));
+    let state = handle.snapshot();
+    let link = match (handle.config.channel.as_str(), state.account()) {
+        ("telegram", Some(a)) => Some(format!("https://t.me/{}?start={code}", a.trim_start_matches('@'))),
+        ("whatsapp", Some(a)) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) => {
+            reqwest::Url::parse(&format!("https://wa.me/{a}")).ok().map(|mut url| {
+                url.query_pairs_mut()
+                    .append_pair("text", &format!("{}{code}", crate::requests::WHATSAPP_INVITE_PREFIX));
+                url.into()
+            })
+        }
+        _ => None,
+    };
+    let mut out = json!({"ok": true, "code": code, "invite": invite_view(&invite), "link": link});
+    if let Some((size, path)) = link.as_deref().and_then(qr_path) {
+        out["qr"] = json!({"size": size, "path": path});
+    }
+    Ok(Json(out))
+}
+
+async fn drop_invite(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath((id, invite)): UrlPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let removed = handle
+        .invites
+        .lock()
+        .map(|mut l| {
+            let before = l.len();
+            l.retain(|i| !i.hash.starts_with(&invite) || invite.len() < 8);
+            before != l.len()
+        })
+        .unwrap_or(false);
+    if !removed {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such invite".into()));
+    }
+    core.save_invites(&handle);
+    Ok(Json(json!({"ok": true})))
+}
+
+/// Ignores a request (it stays, quiet), takes the ignore back, or forgets it:
+/// `{ kind, id, ignored? , forget? }`.
+async fn mark_request(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let handle =
+        core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
+    let body = parse_json(&body)?;
+    let (Some(kind), Some(who)) =
+        (body.get("kind").and_then(Value::as_str), body.get("id").and_then(Value::as_str))
+    else {
+        return Err(bad("expected {kind, id, ignored?, forget?}"));
+    };
+    let found = handle
+        .requests
+        .lock()
+        .map(|mut l| {
+            if body.get("forget").and_then(Value::as_bool) == Some(true) {
+                let before = l.len();
+                l.retain(|r| !(r.kind == kind && r.id == who));
+                return before != l.len();
+            }
+            match l.iter_mut().find(|r| r.kind == kind && r.id == who) {
+                Some(r) => {
+                    r.ignored = body.get("ignored").and_then(Value::as_bool).unwrap_or(true);
+                    true
+                }
+                None => false,
+            }
+        })
+        .unwrap_or(false);
+    if !found {
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such request".into()));
+    }
+    core.save_requests(&handle);
+    core.publish(json!({"type": "request", "connector": id, "kind": kind}));
+    Ok(Json(json!({"ok": true})))
+}
+
+/// How messages reach the bot now: `webhook`, `outbox` (the Orca plugin hands them over as
+/// agent mail until a webhook is set) or `none` (no webhook and no Orca bot: they are dropped).
+fn delivery(core: &Core) -> Value {
+    let mode = match (&core.config.webhook.url, &core.config.orca_bot_id) {
+        (Some(_), _) => "webhook",
+        (None, Some(_)) => "outbox",
+        (None, None) => "none",
+    };
+    json!({"mode": mode, "outbox": core.outbox.len()})
+}
+
+/// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
+async fn outbox(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    Ok(Json(json!({"ok": true, "items": core.outbox.list()})))
+}
+
+/// The plugin delivered a batch: the relay is done with it. An unknown id is a `404` (already
+/// done, or a relay that restarted and has not put it back yet).
+async fn outbox_done(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    if !core.outbox.done(&id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no batch {id} in the outbox")));
+    }
+    Ok(Json(json!({"ok": true})))
+}
+
+/// A test message through the path messages take now (webhook or outbox).
+async fn test_message(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    match core.send_test().await {
+        Ok(via) => Ok(Json(json!({"ok": true, "via": via}))),
+        Err(e) => Err(ApiError(StatusCode::BAD_GATEWAY, e)),
+    }
+}
+
+/// A QR code as SVG path data: one `M x y h n v1 h -n z` rectangle per run of dark modules in a
+/// row, on a grid of `size` modules (no quiet zone).
+pub fn qr_path(value: &str) -> Option<(usize, String)> {
+    let code = qrcode::QrCode::new(value.as_bytes()).ok()?;
+    let size = code.width();
+    let mut path = String::new();
+    for y in 0..size {
+        let mut x = 0;
+        while x < size {
+            if code[(x, y)] != qrcode::Color::Dark {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < size && code[(x, y)] == qrcode::Color::Dark {
+                x += 1;
+            }
+            path.push_str(&format!("M{start} {y}h{}v1h-{}z", x - start, x - start));
+        }
+    }
+    Some((size, path))
 }
 
 /// A received file, for bots on another machine (inbox only).
@@ -415,4 +839,18 @@ async fn file(
         data,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qr_path;
+
+    #[test]
+    fn draws_a_qr_code_as_path_data() {
+        let (size, path) = qr_path("2@abc,def,ghi").unwrap();
+        // Version 1 is 21 modules wide; finder patterns start at the corners.
+        assert_eq!(size, 21);
+        assert!(path.starts_with("M0 0h7v1h-7z"), "{path}");
+        assert!(path.split('z').filter(|s| !s.is_empty()).all(|r| r.starts_with('M') && r.contains('h')));
+    }
 }

@@ -7,6 +7,8 @@ Releases are cut by [Release Please](https://github.com/googleapis/release-pleas
 
 Versions follow [Conventional Commits](https://www.conventionalcommits.org/): `feat` bumps the minor version, `fix` the patch version, and before 1.0 a breaking change bumps the minor version. `Cargo.lock` records the workspace crates' versions too: the release workflow's lockfile job commits the matching `Cargo.lock` to the release PR (`scripts/sync-lockfile.sh`), and CI's first step fails any PR whose `Cargo.lock` does not match its manifests, so a release PR is merged only once that sync landed and CI is green.
 
+The release PR updates the plugin manifest version along with the relay. Orca handles distribution and updates for the plugin according to its install source. Users who install only the relay archive or container update that program through their own service or image workflow. Publish the target archives with GitHub's SHA-256 metadata before promoting a plugin version that needs them. The panel's relay upgrade checks `orca-relay paths` for `features.transcriptionSetup` before it restarts an Inside Orca relay.
+
 ## GitHub App
 
 Release Please acts through a GitHub App, not `GITHUB_TOKEN`. GitHub does not start workflows for events made with `GITHUB_TOKEN`, so with it the release pull request never gets its CI run and the published release never builds the binaries and the image.

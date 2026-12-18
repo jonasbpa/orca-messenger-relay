@@ -52,6 +52,7 @@ impl Connector for Mock {
         q.polls = Some(PollCaps::new(10, true));
         q.force_reply = Some(true);
         caps.questions = Some(q);
+        caps.leave_groups = Some(true);
         Ok(InitializeResult::new(ConnectorInfo::new("mock", "telegram", "0"), caps))
     }
 
@@ -155,7 +156,7 @@ struct Relay {
     mock: Arc<Mock>,
     hook: Hook,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    done: tokio::task::JoinHandle<anyhow::Result<()>>,
+    done: tokio::task::JoinHandle<anyhow::Result<relay_server::Exit>>,
     dir: std::path::PathBuf,
 }
 
@@ -169,6 +170,21 @@ async fn start_relay_with(name: &str, extra: &[(&str, &str)]) -> Relay {
 
 /// `fresh: false` keeps the state folder of an earlier relay of the same name (a restart).
 async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Relay {
+    start_relay_full(name, extra, fresh, json!({"allowed": ["42"]})).await
+}
+
+/// `settings` are the scripted connector's.
+async fn start_relay_full(name: &str, extra: &[(&str, &str)], fresh: bool, settings: Value) -> Relay {
+    start_relay_tweaked(name, extra, fresh, settings, |_| {}).await
+}
+
+async fn start_relay_tweaked(
+    name: &str,
+    extra: &[(&str, &str)],
+    fresh: bool,
+    settings: Value,
+    tweak: impl FnOnce(&mut relay_server::config::Config),
+) -> Relay {
     let (url, hook) = start_hook().await;
     let port = free_port();
     let dir = std::env::temp_dir().join(format!("relay-e2e-{name}-{}", std::process::id()));
@@ -197,17 +213,21 @@ async fn start_relay_in(name: &str, extra: &[(&str, &str)], fresh: bool) -> Rela
         kind: "telegram".into(),
         channel: "telegram".into(),
         command: vec![],
-        settings: json!({"allowed": ["42"]}),
+        settings,
         enabled: true,
     });
+    tweak(&mut config);
     let mock = Arc::new(Mock::default());
     let m = mock.clone();
     let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let done =
-        tokio::spawn(relay_server::run(config, RunOptions { factory, legacy_telegram: None }, async move {
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory, legacy_telegram: None, discovery: None },
+        async move {
             let _ = stopped.await;
-        }));
+        },
+    ));
     let base = format!("http://127.0.0.1:{port}");
     for _ in 0..100 {
         if reqwest::get(format!("{base}/healthz")).await.is_ok() {
@@ -631,6 +651,18 @@ async fn quoted_attachments_get_download_urls_for_remote_bots() {
     photo.media = Some(media);
     relay.mock.sink().inbound(photo).await.unwrap();
     relay.wait_hook(1).await;
+    // The fake webhook sees the request before the relay records it in history.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, history) = relay.api("GET", "/v1/history?channel=telegram&chatId=42", None).await;
+            if history["messages"][0]["messageId"] == "1" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the photo reached relay history");
     // The owner quotes the bare photo: its file comes from the history, with a URL.
     let mut reply = inbound("2", "this one");
     reply.quoted = Some(relay_connector::Quoted::new("1"));
@@ -681,6 +713,30 @@ async fn a_replayed_voice_note_is_not_echoed_twice() {
     let calls = relay.wait_hook(2).await;
     assert_eq!(calls.len(), 2);
     assert_eq!(relay.mock.texts().len(), 1, "{:?}", relay.mock.texts());
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skipping_transcription_keeps_voice_attachment_without_a_failure_or_echo() {
+    let relay = start_relay_with(
+        "transcription-off",
+        &[("RELAY_TRANSCRIPTION_ENABLED", "false"), ("RELAY_TRANSCRIPT_ECHO", "true")],
+    )
+    .await;
+    let path = relay.dir.join("inbox").join("fixture.oga");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"synthetic audio fixture").unwrap();
+    let mut message = inbound("skip-audio", "");
+    message.kind = MessageKind::Audio;
+    let mut media = relay_connector::Media::new("audio/ogg");
+    media.path = Some(path.to_string_lossy().into_owned());
+    message.media = Some(media);
+    relay.mock.sink().inbound(message).await.unwrap();
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls[0].1["attachments"].as_array().unwrap().len(), 1);
+    assert!(calls[0].1["transcript"].is_null());
+    assert!(calls[0].1["mediaError"].is_null());
+    assert!(relay.mock.texts().is_empty());
     relay.stop().await;
 }
 
@@ -839,4 +895,585 @@ async fn a_shutdown_request_stops_the_relay_like_ctrl_c() {
     assert_eq!(calls.last().unwrap().1["text"], "before the stop");
     assert!(reqwest::get(format!("{}/healthz", relay.base)).await.is_err());
     let _ = std::fs::remove_dir_all(&relay.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-connectors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("relay.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "# kept comment\nstate_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:{port}\"\ntoken = \"{TOKEN}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n[connector.settings]\ntoken = \"{BOT_TOKEN}\"\nallowed = [\"42\"]\n"
+        ),
+    )
+    .unwrap();
+    let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let mock = Arc::new(Mock::default());
+    let m = mock.clone();
+    let factory: ConnectorFactory = Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>));
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory, legacy_telegram: None, discovery: None },
+        std::future::pending(),
+    ));
+    let base = format!("http://127.0.0.1:{port}");
+    for _ in 0..100 {
+        if reqwest::get(format!("{base}/healthz")).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let client = reqwest::Client::new();
+
+    // The bot's own token can neither read nor change connectors.
+    let res = client.get(format!("{base}/v1/connectors")).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"allowed": ["7"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+
+    let res = client.get(format!("{base}/v1/connectors")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let text = res.text().await.unwrap();
+    assert!(!text.contains(BOT_TOKEN), "a secret went out");
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list["editable"], true);
+    assert!(list["transcription"]["modelFound"].is_boolean());
+    assert!(list["transcription"].get("ffmpeg").is_none());
+    let res = client
+        .put(format!("{base}/v1/settings"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"transcription": {"whisper": "/fixture/whisper-cli"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let tg = &list["connectors"][0];
+    assert_eq!(tg["preset"], "telegram");
+    assert_eq!(tg["allowed"], json!(["42"]));
+    assert_eq!(tg["secrets"]["token"], true);
+    assert_eq!(tg["started"], true);
+
+    // A bad edit is refused without echoing the value, and the file stays as it was.
+    let before = std::fs::read_to_string(&file).unwrap();
+    for body in [json!({"allowed": ["@someone"]}), json!({"token": 12345}), json!({"command": ["sh"]})] {
+        let res = client
+            .put(format!("{base}/v1/connectors/telegram"))
+            .bearer_auth(ADMIN)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 400, "{body}");
+        assert!(!res.text().await.unwrap().contains("12345"));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    // A connector of your own runs a program: never added with the admin token.
+    let res = client
+        .put(format!("{base}/v1/connectors/signal"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"channel": "signal", "command": ["sh", "-c", "id"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 400);
+    assert!(res.text().await.unwrap().contains("relay's machine"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"allowed": ["42", "7"], "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Restart);
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with("# kept comment"));
+    assert!(after.contains(BOT_TOKEN));
+    let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "7"]);
+
+    // Removing a connector: refused with the bot's token, then done with the admin token.
+    let done = tokio::spawn(relay_server::run(
+        reloaded,
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
+        std::future::pending(),
+    ));
+    wait_healthy(&base).await;
+    let res =
+        client.delete(format!("{base}/v1/connectors/telegram")).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client.delete(format!("{base}/v1/connectors/nope")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 409);
+    let res =
+        client.delete(format!("{base}/v1/connectors/telegram")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Restart);
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert!(after.starts_with("# kept comment"));
+    assert!(!after.contains("[[connector]]"), "{after}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn factory_of(mock: &Arc<Mock>) -> ConnectorFactory {
+    let m = mock.clone();
+    Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>))
+}
+
+async fn wait_healthy(base: &str) {
+    for _ in 0..100 {
+        if reqwest::get(format!("{base}/healthz")).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn discovered_relay(dir: &std::path::Path) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(files) = std::fs::read_dir(dir) {
+                for file in
+                    files.flatten().filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
+                {
+                    let value = std::fs::read(file.path())
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                    if let Some(url) = value.as_ref().and_then(|v| v["url"].as_str())
+                        && reqwest::get(format!("{url}/healthz")).await.is_ok_and(|r| r.status().is_success())
+                    {
+                        return url.to_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the test relay started on its assigned port")
+}
+
+fn group_message(id: &str, sender: &str, group: &str, text: &str, mentioned: bool) -> Inbound {
+    let mut m = Inbound::new(id, group, sender, 1_700_000_000);
+    m.text = text.into();
+    m.kind = MessageKind::Text;
+    m.group = Some(relay_connector::Group::named(Some("Team".into())));
+    m.mentioned = mentioned;
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_messages_follow_the_group_settings() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let settings = json!({"allowed": ["42"], "groups": "mentions", "allowedGroups": ["-100"]});
+    let relay = start_relay_full("groups", &[("RELAY_ADMIN_TOKEN", ADMIN)], true, settings).await;
+    let sink = relay.mock.sink();
+    // Not mentioned, a stranger, a group that is not allowed: none reaches the bot.
+    let quiet = sink.inbound(group_message("g1", "42", "-100", "chatter", false)).await.unwrap();
+    assert!(!quiet.accepted);
+    sink.inbound(group_message("g2", "7", "-100", "@bot hi from a stranger", true)).await.unwrap();
+    sink.inbound(group_message("g3", "42", "-200", "@bot elsewhere", true)).await.unwrap();
+    // An allowed sender mentioning the bot in an allowed group does.
+    let ok = sink.inbound(group_message("g4", "42", "-100", "@bot please look", true)).await.unwrap();
+    assert!(ok.accepted);
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls.len(), 1);
+    let body = &calls[0].1;
+    assert_eq!(body["chatId"], "-100");
+    assert_eq!(body["from"], "42");
+    assert_eq!(body["group"]["name"], "Team");
+    assert_eq!(body["mentioned"], true);
+
+    // Both groups are offered to the owner, without their messages.
+    let res = reqwest::Client::new()
+        .get(format!("{}/v1/connectors", relay.base))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap();
+    let list: Value = res.json().await.unwrap();
+    let c = &list["connectors"][0];
+    assert_eq!(c["groups"]["mode"], "mentions");
+    assert_eq!(c["groups"]["allowed"], json!(["-100"]));
+    let seen: Vec<&str> =
+        c["seenGroups"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap()).collect();
+    assert_eq!(seen, vec!["-100", "-200"]);
+    assert!(!c.to_string().contains("chatter"));
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_discovery_file_pairs_local_tools_and_goes_away_on_stop() {
+    let port = free_port();
+    let dir = std::env::temp_dir().join(format!("relay-e2e-discovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let found = dir.join("instances");
+    let env: Env = [
+        ("RELAY_PORT", port.to_string()),
+        ("RELAY_STATE_DIR", dir.join("state").to_string_lossy().into_owned()),
+        ("RELAY_API_TOKEN", TOKEN.into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let config = relay_server::config::load(None, &env, &dir).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let options =
+        RunOptions { factory: Arc::new(|_| None), legacy_telegram: None, discovery: Some(found.clone()) };
+    let done = tokio::spawn(relay_server::run(config, options, async move {
+        let _ = stopped.await;
+    }));
+    let file = found.join(format!("relay-{port}.json"));
+    for _ in 0..100 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let info: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(info["url"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(info["pid"], std::process::id());
+    let token = info["token"].as_str().unwrap();
+    assert_ne!(token, TOKEN);
+    // The session token opens the admin endpoints even without an admin token configured.
+    let res = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/connectors"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let _ = stop.send(());
+    done.await.unwrap().unwrap();
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_stream_what_changes_and_end_when_the_relay_restarts() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let relay = start_relay_with("events", &[("RELAY_ADMIN_TOKEN", ADMIN)]).await;
+    let client = reqwest::Client::new();
+    // The bot's own token does not get the events.
+    let res = client.get(format!("{}/v1/events", relay.base)).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let mut res = client.get(format!("{}/v1/events", relay.base)).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert!(res.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    relay
+        .mock
+        .sink()
+        .status(relay_connector::Status::new(relay_connector::ConnectorState::Connected, None))
+        .await;
+    let mut text = String::new();
+    while !text.contains("\"type\":\"connector\"") {
+        let chunk =
+            tokio::time::timeout(Duration::from_secs(10), res.chunk()).await.unwrap().unwrap().unwrap();
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(text.contains("data: {"), "{text}");
+    assert!(text.contains("\"state\":\"connected\""), "{text}");
+    // A stop tells the stream and ends it, so the relay's graceful stop does not wait on it.
+    let mut relay = relay;
+    let _ = relay.stop.take().unwrap().send(());
+    tokio::time::timeout(Duration::from_secs(20), &mut relay.done).await.unwrap().unwrap().unwrap();
+    let mut rest = String::new();
+    while let Ok(Some(chunk)) = res.chunk().await {
+        rest.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(rest.contains("\"type\":\"stopping\""), "{rest}");
+    let _ = std::fs::remove_dir_all(&relay.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let relay = start_relay_tweaked(
+        "outbox",
+        &[("RELAY_ADMIN_TOKEN", ADMIN)],
+        true,
+        json!({"allowed": ["42"]}),
+        |c| {
+            c.webhook.url = None;
+            c.orca_bot_id = Some("bot-1".into());
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let get = |path: &str| client.get(format!("{}{path}", relay.base)).bearer_auth(ADMIN).send();
+    let list: Value = get("/v1/connectors").await.unwrap().json().await.unwrap();
+    assert_eq!(list["delivery"]["mode"], "outbox");
+
+    let mut m = Inbound::new("m1", "42", "42", 1_700_000_000);
+    m.text = "hello through the outbox".into();
+    m.kind = MessageKind::Text;
+    let sink = relay.mock.sink();
+    let accepted = tokio::spawn(async move { sink.inbound(m).await });
+    let mut items = Value::Null;
+    for _ in 0..100 {
+        items = get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"].clone();
+        if items.as_array().is_some_and(|a| !a.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let item = &items[0];
+    assert_eq!(item["channel"], "telegram");
+    assert_eq!(item["chatId"], "42");
+    assert_eq!(item["payload"]["text"], "hello through the outbox");
+    assert!(relay.hook.calls.lock().unwrap().is_empty());
+    // The bot's own token sees nothing of it.
+    let res = client.get(format!("{}/v1/outbox", relay.base)).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+
+    let id = item["id"].as_str().unwrap();
+    let done =
+        |id: String| client.post(format!("{}/v1/outbox/{id}/done", relay.base)).bearer_auth(ADMIN).send();
+    assert_eq!(done(id.to_string()).await.unwrap().status().as_u16(), 200);
+    assert_eq!(done(id.to_string()).await.unwrap().status().as_u16(), 404);
+    assert!(accepted.await.unwrap().unwrap().accepted);
+    for _ in 0..100 {
+        if get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"] == json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A test message goes the same way.
+    let res = client.post(format!("{}/v1/test", relay.base)).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.json::<Value>().await.unwrap()["via"], "outbox");
+    let items = get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"].clone();
+    assert_eq!(items[0]["channel"], "relay-test");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_become_requests_and_an_invite_lets_one_in() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
+    let dir = std::env::temp_dir().join(format!("relay-e2e-strangers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("relay.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "state_dir = \"state\"\nbot_name = \"Nova\"\n[api]\nlisten = \"127.0.0.1:0\"\ntoken = \"{TOKEN}\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"telegram\"\nkind = \"telegram\"\n[connector.settings]\ntoken = \"{BOT_TOKEN}\"\nallowed = [\"42\"]\n"
+        ),
+    )
+    .unwrap();
+    let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let mock = Arc::new(Mock::default());
+    let discovery = dir.join("instances");
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: Some(discovery.clone()) },
+        std::future::pending(),
+    ));
+    let base = discovered_relay(&discovery).await;
+    let client = reqwest::Client::new();
+    let list = || async {
+        let v: Value = client
+            .get(format!("{base}/v1/connectors"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["connectors"][0].clone()
+    };
+    let sink = mock.sink();
+
+    // A stranger writes: a request with a short preview, nothing for the bot.
+    let mut s = relay_connector::Stranger::new("7", "7");
+    s.sender_name = Some("Ana".into());
+    s.username = Some("ana".into());
+    s.preview = Some("hello, can I use this?".into());
+    let r = sink.stranger(s.clone()).await.unwrap();
+    assert!(!r.allowed);
+    sink.stranger(s).await.unwrap();
+    let mut g = relay_connector::Stranger::new("-100", "9");
+    g.group = Some(relay_connector::Group::named(Some("Spam".into())));
+    sink.stranger(g).await.unwrap();
+    let c = list().await;
+    let reqs = c["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["kind"], "person");
+    assert_eq!(reqs[0]["username"], "ana");
+    assert_eq!(reqs[0]["count"], 2);
+    assert_eq!(reqs[1]["kind"], "group");
+    assert_eq!(reqs[1]["name"], "Spam");
+    assert_eq!(c["autoLeaveMinutes"], 10);
+    assert!(c["contacts"]["7"].is_null());
+    assert_eq!(c["seenGroups"][0]["name"], "Spam");
+
+    let mut message = relay_connector::Inbound::new("profile-1", "42", "42", 1);
+    message.sender_name = Some("Alex".into());
+    message.sender_username = Some("alex".into());
+    sink.inbound(message.clone()).await.unwrap();
+    assert_eq!(list().await["contacts"]["42"], json!({"name": "Alex", "username": "alex"}));
+    message.id = "profile-2".into();
+    message.sender_name = Some("Alex Lee".into());
+    message.sender_username = None;
+    sink.inbound(message).await.unwrap();
+    assert_eq!(list().await["contacts"]["42"], json!({"name": "Alex Lee"}));
+
+    // Ignored, it stays quiet; the bot's token cannot touch it.
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram/requests"))
+        .bearer_auth(TOKEN)
+        .json(&json!({"kind": "person", "id": "7"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram/requests"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"kind": "person", "id": "7", "ignored": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(list().await["requests"][0]["ignored"], true);
+
+    // An invite: its code goes out once, only its hint is listed after.
+    let res: Value = client
+        .post(format!("{base}/v1/connectors/telegram/invites"))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = res["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 12);
+    let invites = list().await["invites"].clone();
+    assert_eq!(invites.as_array().unwrap().len(), 1);
+    assert!(!invites.to_string().contains(&code));
+    // A wrong code does nothing; the right one lets the sender in and restarts the relay.
+    let mut wrong = relay_connector::Stranger::new("8", "8");
+    wrong.start = Some("WRONGCODE123".into());
+    assert!(!sink.stranger(wrong).await.unwrap().allowed);
+    let mut right = relay_connector::Stranger::new("8", "8");
+    right.start = Some(code.clone());
+    right.sender_name = Some("Pat".into());
+    right.username = Some("pat".into());
+    let r = sink.stranger(right).await.unwrap();
+    assert!(r.allowed);
+    assert_eq!(r.reply.as_deref(), Some("Welcome! You can now write to Nova."));
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Restart);
+    let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "8"]);
+    // Names seen are kept apart from relay.toml, by sender.
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Pat"));
+    let db = relay_store::Store::open(&dir.join("state").join("relay.db")).unwrap();
+    let saved: Value = serde_json::from_str(&db.get_kv("relay:contacts:telegram").unwrap().unwrap()).unwrap();
+    assert_eq!(saved["8"], json!({"name": "Pat", "username": "pat"}));
+    drop(db);
+    assert!(
+        !std::fs::read_to_string(dir.join("state").join("audit.jsonl")).unwrap_or_default().contains(&code)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected() {
+    const ADMIN: &str = "fedcba9876543210fedcba9876543210";
+    let dir = std::env::temp_dir().join(format!("relay-e2e-wa-invite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let file = dir.join("relay.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "state_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:0\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"whatsapp\"\nkind = \"whatsapp-rust\"\n[connector.settings]\nallowedGroups = [\"12346@g.us\"]\n"
+        ),
+    )
+    .unwrap();
+    let request = |id: &str| json!({"kind":"group", "id":id, "firstSeen":1, "lastSeen":1, "count":1});
+    let db = relay_store::Store::open(&dir.join("state").join("relay.db")).unwrap();
+    db.set_kv("relay:requests:whatsapp", &json!([request("12345@g.us"), request("12346@g.us")]).to_string())
+        .unwrap();
+    drop(db);
+    let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let mock = Arc::new(Mock::default());
+    let discovery = dir.join("instances");
+    let done = tokio::spawn(relay_server::run(
+        config,
+        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: Some(discovery.clone()) },
+        std::future::pending(),
+    ));
+    let base = discovered_relay(&discovery).await;
+    let client = reqwest::Client::new();
+    let invite = || async {
+        client
+            .post(format!("{base}/v1/connectors/whatsapp/invites"))
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let fallback = invite().await;
+    assert!(fallback["code"].is_string());
+    assert!(fallback["link"].is_null());
+    assert!(mock.commands.lock().unwrap().is_empty());
+    let sink = mock.sink();
+    let mut status = relay_connector::Status::new(relay_connector::ConnectorState::Connected, None);
+    status.account = Some("15550000002".into());
+    sink.status(status).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !mock.commands.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let commands = mock.commands.lock().unwrap().clone();
+    assert!(matches!(&commands[..], [Command::LeaveGroup(g)] if g.chat == "12345@g.us"));
+    let linked = invite().await;
+    let code = linked["code"].as_str().unwrap();
+    let link = reqwest::Url::parse(linked["link"].as_str().unwrap()).unwrap();
+    assert_eq!(link.host_str(), Some("wa.me"));
+    assert_eq!(link.path(), "/15550000002");
+    assert_eq!(link.query(), Some(format!("text=Invite+code%3A+{code}").as_str()));
+    assert!(linked["qr"].is_object());
+    let mut stranger = relay_connector::Stranger::new("15550000003@s.whatsapp.net", "15550000003");
+    stranger.preview = Some(link.query_pairs().find(|(key, _)| key == "text").unwrap().1.into_owned());
+    assert!(sink.stranger(stranger).await.unwrap().allowed);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap().unwrap(),
+        relay_server::Exit::Restart
+    );
+    let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    assert_eq!(reloaded.connectors[0].allowed(), vec!["15550000003"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

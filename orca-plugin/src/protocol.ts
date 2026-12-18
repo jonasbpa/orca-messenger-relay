@@ -1,0 +1,267 @@
+// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+import type { ModelFile, ModelId, WhisperHardware } from './transcription-models'
+import type { ModelDownload } from './transcription'
+
+/** The Orca bot selected in the left sidebar, from its home folder's bot.json. */
+export type Bot = { id: string; name: string }
+
+/** A channel preset the relay can add (see the relay's docs/reference.md). */
+export type Preset = 'telegram' | 'whatsmeow' | 'whatsapp-rust'
+
+/** Whether the bot takes part in groups: never, only when mentioned or replied to, or always. */
+export type GroupMode = 'off' | 'mentions' | 'all'
+
+/** A group the relay received a message from (allowed or not). */
+export type SeenGroup = { id: string; name?: string; lastSeen: number }
+
+/** One relay connector, as `GET /v1/connectors` shows it. Secrets only say whether they are set. */
+export type Connector = {
+  id: string
+  kind: string
+  channel: string
+  preset: Preset | null
+  enabled: boolean
+  allowed: string[]
+  secrets: { token?: boolean }
+  envManaged: boolean
+  groups: { mode: GroupMode; allowed: string[]; senders: 'allowed' | 'anyone' }
+  /** Started connectors: whether the connector can take part in groups. */
+  groupsSupported?: boolean
+  seenGroups?: SeenGroup[]
+  started?: boolean
+  state?: string
+  detail?: string | null
+  pairing?: boolean
+  lastInbound?: string | null
+  /** The account the connector runs as (`@bot` on Telegram, a WhatsApp number). */
+  account?: string | null
+  /** The connector tells the relay about strangers (requests, invites). */
+  strangersSupported?: boolean
+  leaveGroupsSupported?: boolean
+  /** Minutes before leaving a group nobody allowed; null: auto-leave is off. */
+  autoLeaveMinutes?: number | null
+  requests?: RequestItem[]
+  invites?: InviteItem[]
+  /** Names the relay saw for senders, by ID (Telegram user ID, WhatsApp number). */
+  contacts?: Record<string, { name?: string; username?: string }>
+}
+
+/** Someone not allowed who wrote to the bot, or a group it is in. `preview` is untrusted. */
+export type RequestItem = {
+  kind: 'person' | 'group'
+  id: string
+  name?: string
+  username?: string
+  preview?: string
+  firstSeen: number
+  lastSeen: number
+  count: number
+  ignored: boolean
+  left: boolean
+}
+
+/** An open invite (never its code). */
+export type InviteItem = { id: string; hint: string; created: string; expires: string }
+
+/** A new invite: its code, shown once, and the link that carries it. */
+export type NewInvite = { code: string; link: string | null; qr?: { size: number; path: string }; expires: string }
+
+export type RelayInfo = {
+  version: string
+  botName: string
+  editable: boolean
+  readOnly: string | null
+  connectors: Connector[]
+  /** Relay-wide behavior; `envManaged` names the RELAY_* variables that decide instead. */
+  settings: RelaySettings
+  webhook: { configured: boolean; orcaHookId?: string | null; lastAttempt: string | null; lastDelivered: boolean | null }
+  /** How messages reach the bot: its webhook, or (no webhook yet) the outbox the plugin hands
+   *  over as agent mail; older relays leave it out. */
+  delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }
+  pending: { buffered: number }
+  transcription?: TranscriptionInfo
+}
+
+export type TranscriptionInfo = {
+  enabled: boolean | null
+  ready: boolean
+  ffmpegFound: boolean
+  whisperFound: boolean
+  modelFound: boolean
+  language: string
+  cpuThreads: number | null
+  usableMemoryBytes?: number | null
+  ffmpeg?: string | null
+  whisper?: string | null
+  model?: string | null
+}
+
+export type TranscriptionEdit = { enabled?: boolean; ffmpeg?: string; whisper?: string; model?: string; language?: string }
+export type TranscriptionHost = {
+  hardware: WhisperHardware
+  files: ModelFile[]
+  directory: string
+  /** For the agent prompt: the relay program of this bot, whether it has `orca-relay transcription`, and the OS. */
+  agent?: { program: string | null; cli: boolean; platform: string; configFile: string | null }
+}
+export type LocalRelayBuild = { path: string; sha256: string; reviewId: string }
+
+/** How a relay the plugin set up runs: as a logon service, or inside Orca (started by the plugin). */
+export type RelayMode = 'service' | 'orca'
+
+/** The relay of the selected bot. */
+export type LinkInfo = {
+  url: string
+  /** `local`: found on this machine (no token typed); `remote`: linked by URL and admin token. */
+  kind: 'local' | 'remote'
+  /** Set up by the plugin: how it runs (it can switch); `null` for a relay run some other way. */
+  mode: RelayMode | null
+  running: boolean
+  /** A relay the panel set up, not running: stopped by the owner (else it failed to start). */
+  stopped?: boolean
+  /** The worker owns this running process and can restart it by itself. */
+  canUpgrade?: boolean
+  upgradeNeeded?: boolean
+}
+
+/** What the panel needs to set a relay up for a bot. */
+export type Setup = {
+  /** The orca-relay program the plugin found, or null. */
+  binary: string | null
+  /** Its version; null when it is too old for the plugin (then it offers to update it). */
+  binaryVersion: string | null
+  /** The release the plugin installs (its own version). */
+  version: string
+  /** Whether a release build exists for this machine. */
+  canInstall: boolean
+  /** Relays running on this machine that serve no bot yet: one click links one. */
+  candidates: { url: string; botName: string; version: string }[]
+  /** The found orca-relay is older than the release the plugin installs. */
+  updateAvailable?: boolean
+}
+
+/** What a WhatsApp connector waits for while it pairs. */
+export type Pairing = {
+  state: string
+  /** `qr`: scan `qr` (SVG path data on a `size` grid); `code`: type `value` on the phone. */
+  kind: 'qr' | 'code' | null
+  value?: string
+  qr?: { size: number; path: string }
+}
+
+/** A webhook of the bot in Orca, as `orca webhooks list` names it. */
+export type WebhookHook = { id: string; automation: string | null; state: string | null; deletable: boolean }
+
+/** The bot's webhooks in Orca; `available` is false when Orca's CLI could not be asked. */
+export type WebhookInfo = { available: boolean; hooks: WebhookHook[]; error: string | null }
+
+/** A Telegram bot token checked with Telegram (getMe). */
+export type TokenCheck = { ok: true; username: string; name: string } | { ok: false; reason: string }
+
+/** What the panel shows. No token is ever part of it. */
+export type View =
+  | { focus: 'none' }
+  | { focus: 'unknown'; reason: string }
+  | { focus: 'bot'; bot: Bot; link: null; setup: Setup }
+  | { focus: 'bot'; bot: Bot; link: LinkInfo; relay: RelayInfo | null; error: string | null; setup: Setup }
+
+export type RelaySettings = {
+  echo: boolean
+  quietMs: number
+  envManaged: string[]
+  /** Whether the webhook URL and its signing secret are set (never their values). */
+  webhookUrl: boolean
+  webhookSigned: boolean
+}
+
+export type SettingsEdit = {
+  botId: string
+  echo?: boolean
+  quietMs?: number
+  orcaBotId?: string
+  botName?: string
+  webhookUrl?: string
+  clearOrcaHook?: string
+  transcription?: TranscriptionEdit
+  /** The signing secret Orca made for the webhook (`whsec_...`); `''` removes it. */
+  webhookSigningKey?: string
+}
+
+export type ConnectorEdit = {
+  botId: string
+  id: string
+  preset?: Preset
+  enabled?: boolean
+  allowed?: string[]
+  /** Telegram bot token; left out keeps the saved one. */
+  token?: string
+  groups?: GroupMode
+  allowedGroups?: string[]
+  groupSenders?: 'allowed' | 'anyone'
+  autoLeave?: boolean
+  autoLeaveMinutes?: number
+  /** Adding a connector of your own (instead of `preset`): its channel and the program that runs
+   *  it. Only a relay on this machine takes it. */
+  custom?: { channel: string; command: string[] }
+}
+
+type BotInput = { botId: string }
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** The selected bot, its relay and the relay's channels. */
+    'relay.view': { output: View }
+    /** Downloads orca-relay (checked against its release's SHA-256) when it is missing. */
+    'relay.install': { input: BotInput; output: View }
+    'relay.checkUpgrade': { input: BotInput; output: { version: string; running: string } | null }
+    'relay.upgrade': { input: BotInput & { version: string; running: string }; output: View }
+    'relay.reviewLocalBuild': { input: BotInput & { path: string }; output: LocalRelayBuild }
+    'relay.useLocalBuild': { input: BotInput & { reviewId: string; trusted: boolean }; output: View }
+    /** Sets up a new relay for the bot and starts it in the chosen mode. */
+    'relay.create': { input: BotInput & { mode: RelayMode }; output: View }
+    /** Links a relay running on this machine to the bot (no token typed). */
+    'relay.pair': { input: BotInput & { url: string }; output: View }
+    /** Links a relay on another machine by its URL and admin token. */
+    'relay.linkRemote': { input: BotInput & { url: string; token: string }; output: View }
+    /** Unlinks the bot's relay (the relay keeps running). */
+    'relay.unlink': { input: BotInput; output: View }
+    /** Switches how a relay the plugin set up runs; same relay, same configuration. */
+    'relay.setMode': { input: BotInput & { mode: RelayMode }; output: View }
+    'relay.start': { input: BotInput; output: View }
+    'relay.stop': { input: BotInput; output: View }
+    /** Adds or changes a channel on the bot's relay, then waits for the relay to come back. */
+    'relay.saveConnector': { input: ConnectorEdit; output: View }
+    /** Changes relay-wide behavior, then waits for the relay to come back. */
+    'relay.saveSettings': { input: SettingsEdit; output: View }
+    'relay.transcriptionHost': { input: BotInput & { directory?: string }; output: TranscriptionHost }
+    'relay.transcriptionAcceleration': { input: BotInput; output: NonNullable<WhisperHardware['accelerator']> | null }
+    'relay.downloadModel': { input: BotInput & { model: ModelId; directory: string }; output: ModelDownload }
+    'relay.modelDownload': { input: BotInput; output: ModelDownload }
+    'relay.cancelModelDownload': { input: BotInput; output: ModelDownload }
+    /** Removes a channel from the bot's relay, then waits for the relay to come back. */
+    'relay.removeConnector': { input: BotInput & { id: string }; output: View }
+    /** The QR code or code a pairing connector waits for. */
+    'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
+    /** The selected bot's webhooks in Orca (`orca webhooks list`). */
+    'relay.webhooks': { input: BotInput; output: WebhookInfo }
+    'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View }
+    /** Removes the relay the panel set up for the selected bot: service, config and data. */
+    'relay.removeRelay': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View }
+    /** Sends a test message through the path messages take now. */
+    'relay.test': { input: BotInput; output: { via: string } }
+    /** A one-time invite for a channel. */
+    'relay.invite': { input: BotInput & { id: string }; output: NewInvite }
+    'relay.revokeInvite': { input: BotInput & { id: string; invite: string }; output: View }
+    /** Ignores a request, takes the ignore back, or forgets it. */
+    'relay.markRequest': {
+      input: BotInput & { id: string; kind: 'person' | 'group'; request: string; action: 'ignore' | 'unignore' | 'forget' }
+      output: View
+    }
+    /** Asks Telegram whether a bot token is valid (nothing is saved). */
+    'relay.checkTelegram': { input: { token: string }; output: TokenCheck }
+  }
+  interface PluginPanelEvents {
+    /** Something about a relay changed (state, settings, a new group): ask for the view again. */
+    'relay.changed': Record<string, never>
+  }
+}

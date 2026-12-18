@@ -1,6 +1,7 @@
 //! Forwards every allowed inbound message to the Orca bot through its webhook. Consecutive
 //! messages of a chat are debounced into one POST; answers to questions join the same batch with
-//! a shorter timing.
+//! a shorter timing. A relay that serves an Orca bot but has no webhook yet keeps each batch in
+//! the outbox instead, for the Orca plugin to hand to the bot as agent mail (`outbox.rs`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -159,7 +160,9 @@ impl Core {
         let mut payload = to_payload(channel, message, &self.config.inbox_dir, stored.as_ref());
         self.decorate(&mut payload);
         let path = payload.attachments.first().map(|a| a.path.clone());
-        if let (MessageKind::Audio, Some(path)) = (message.kind, path) {
+        if let (MessageKind::Audio, Some(path)) = (message.kind, path)
+            && self.config.transcription.enabled()
+        {
             let (transcript, error) = match self.transcriber.unavailable() {
                 Some(problem) => (None, Some(problem)),
                 None => {
@@ -198,8 +201,11 @@ impl Core {
         let mut payload = to_payload(channel, message, &self.config.inbox_dir, stored.as_ref());
         self.decorate(&mut payload);
         if payload.media_error.is_none() {
-            let what =
-                if message.kind == MessageKind::Audio { "not transcribed" } else { "media not processed" };
+            let what = if message.kind == MessageKind::Audio && self.config.transcription.enabled() {
+                "not transcribed"
+            } else {
+                "media not processed"
+            };
             payload.media_error = Some(format!("{what}: {reason}"));
             payload.media_error_late = true;
         }
@@ -268,22 +274,34 @@ impl Core {
             return Err("media still processing at shutdown".into());
         }
         let url = self.config.webhook.url.clone();
+        // Messages by their identity; an answer (never replayed) by its content. Scoped to this
+        // installation, so another relay never produces the same id.
+        let members: Vec<String> = std::iter::once(format!("installation|{}", self.installation))
+            .chain(items.iter().map(|i| match &i.message {
+                Some(m) => dedupe_key(&i.channel, m),
+                None => format!("answer|{}", serde_json::to_string(&i.payload).unwrap_or_default()),
+            }))
+            .collect();
+        let batch_id = signing::batch_id(&members);
         let mut delivered = false;
         match &url {
+            None if self.config.orca_bot_id.is_some() => {
+                // No webhook yet: the Orca plugin takes the batch from the outbox.
+                if !self.wait_in_outbox(&batch_id, &channel, &chat, &payload).await {
+                    info!("stopping: {count} not taken from the outbox yet; kept for the next start");
+                    return Err("not taken from the outbox before shutdown".into());
+                }
+                delivered = true;
+                self.audit.write("relay-outbox", json!({"channel": channel, "messages": items.len()}));
+                info!("handed {count} to the Orca plugin through the outbox");
+            }
             None => warn!("RELAY_WEBHOOK_URL is not set: dropped {count}."),
             Some(url) => {
-                // Messages by their identity; an answer (never replayed) by its content. Scoped
-                // to this installation, so another relay never produces the same id.
-                let members: Vec<String> = std::iter::once(format!("installation|{}", self.installation))
-                    .chain(items.iter().map(|i| match &i.message {
-                        Some(m) => dedupe_key(&i.channel, m),
-                        None => format!("answer|{}", serde_json::to_string(&i.payload).unwrap_or_default()),
-                    }))
-                    .collect();
-                delivered = self.post(url, &payload, &signing::batch_id(&members)).await;
+                delivered = self.post(url, &payload, &batch_id).await;
                 if let Ok(mut last) = self.last_webhook.lock() {
                     *last = Some((now_ms(), delivered));
                 }
+                self.publish(json!({"type": "webhook", "delivered": delivered, "at": now_ms()}));
                 let mut fields = json!({"channel": channel, "delivered": delivered, "messages": items.len()});
                 if answers > 0 {
                     fields["answers"] = json!(answers);
@@ -324,6 +342,62 @@ impl Core {
             self.tell(&channel, &chat, &text, None).await;
         }
         Ok(())
+    }
+
+    /// A test message from the owner's panel, through the path real messages take now: POSTed to
+    /// the webhook, or put in the outbox for the plugin. Nothing is recorded in the history.
+    pub async fn send_test(self: &Arc<Self>) -> Result<&'static str, String> {
+        let at = now_ms();
+        let mut message = Inbound::new(format!("relay-test-{at}"), "relay-test", "owner", at / 1000);
+        message.text = "Test message from the Messenger Relay panel: if you read this, messages reach you. No answer is needed.".into();
+        message.kind = MessageKind::Text;
+        let mut msg = to_payload("relay-test", &message, &self.config.inbox_dir, None);
+        msg.from_name = Some("Messenger Relay".into());
+        let payload = merge_messages(vec![msg]);
+        let id = signing::batch_id(&[format!("installation|{}", self.installation), format!("test|{at}")]);
+        match (&self.config.webhook.url, &self.config.orca_bot_id) {
+            (Some(url), _) => {
+                if self.post(url, &payload, &id).await {
+                    Ok("webhook")
+                } else {
+                    Err("the webhook did not accept the test call; check its URL".into())
+                }
+            }
+            (None, Some(_)) => {
+                self.outbox.put(
+                    &id,
+                    "relay-test",
+                    "relay-test",
+                    at,
+                    serde_json::to_value(&payload).unwrap_or_default(),
+                );
+                self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
+                Ok("outbox")
+            }
+            (None, None) => {
+                Err("no webhook is set and no Orca bot is linked: there is nowhere to deliver".into())
+            }
+        }
+    }
+
+    /// Keeps a batch in the outbox until the plugin is done with it (`true`), or until the relay
+    /// stops (`false`: the batch stays buffered for the next start).
+    async fn wait_in_outbox(&self, id: &str, channel: &str, chat: &str, payload: &WebhookPayload) -> bool {
+        let body = serde_json::to_value(payload).unwrap_or_default();
+        let mut done = self.outbox.put(id, channel, chat, now_ms(), body);
+        self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
+        loop {
+            if *done.borrow_and_update() {
+                self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
+                return true;
+            }
+            if self.stopping() {
+                self.outbox.drop_entry(id);
+                return false;
+            }
+            // Wakes when the plugin is done with it; looks at `stopping` every half second.
+            let _ = tokio::time::timeout(Duration::from_millis(500), done.changed()).await;
+        }
     }
 
     /// Records a forwarded message. An answer has no message id of its own: it is stored as a

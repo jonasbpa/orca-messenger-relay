@@ -11,7 +11,7 @@ state_dir = "data"           # database, inbox, logs, connector sessions
 [api]
 listen = "127.0.0.1:7780"
 token = "<orca-relay token>"            # or token_file = "/path/to/file"
-# admin_token = "<another token>"       # /v1/status and pairing; token works when unset
+# admin_token = "<another token>"       # /v1/status and pairing (token works when unset); the Orca plugin needs it
 # allow_non_loopback = false            # true to listen on a private network address
 # public_url = "https://relay.example.internal:7780"  # attachments get a download url
 # tls_cert = "cert.pem"                 # built-in HTTPS (tls feature)
@@ -51,6 +51,9 @@ kind = "telegram"
 token = "<bot token from @BotFather>"
 allowed = ["<your Telegram user id>"]
 # apiUrl = "https://api.telegram.org"   # a self-hosted Bot API server
+# groups = "mentions"                   # off (default), mentions (only when mentioned or replied to), all
+# allowedGroups = ["-1001234567890"]    # groups the bot takes part in
+# groupSenders = "allowed"              # allowed (people in `allowed`) or anyone in those groups
 
 # WhatsApp through the external whatsmeow connector (recommended).
 [[connector]]

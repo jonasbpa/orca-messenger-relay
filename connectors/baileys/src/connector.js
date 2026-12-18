@@ -4,17 +4,19 @@ import {
   buildVcard,
   digitsOnly,
   extensionFor,
+  extractText,
   mapMessage,
   MAX_FILE_BYTES,
   MAX_INBOUND_BYTES,
   messageKey,
   quoting,
   safeName,
+  unwrap,
 } from './mapping.js';
 import { codes, invalid, log, notConnected, notFound, RpcError, tooLarge, unsupported } from './rpc.js';
 
 export const VERSION = '0.2.1'; // x-release-please-version
-const PROTOCOL = '1.0';
+const PROTOCOL = '1.3';
 
 export const capabilities = () => ({
   text: { maxChunk: 3500, formatting: 'whatsapp' },
@@ -30,6 +32,8 @@ export const capabilities = () => ({
   contacts: { out: true, in: true },
   pairing: ['qr', 'code'],
   readReceipts: true,
+  strangers: true,
+  leaveGroups: true,
 });
 
 /** settings.allowed: a list or a comma-separated string of phone numbers. */
@@ -54,6 +58,7 @@ export class Connector {
     this.platform = undefined;
     this.init = undefined;
     this.allowed = new Set();
+    this.groupsTold = new Map();
     /** Messages are forwarded one at a time, in arrival order. */
     this.queue = Promise.resolve();
   }
@@ -76,6 +81,14 @@ export class Connector {
     const commands = ['send.text', 'send.file', 'send.sticker', 'send.location', 'send.contact', 'edit', 'delete', 'react', 'typing'];
     if (method === 'send.poll') throw unsupported('polls on baileys');
     if (method === 'media.download') throw unsupported('media.download (media arrives with its path)');
+    if (method === 'group.leave') {
+      const chat = String(params.chat ?? '');
+      if (!/^[^@\s]+@g\.us$/.test(chat)) throw invalid('invalid group chat');
+      if (!this.platform.connected()) throw notConnected();
+      await this.platform.leaveGroup(chat);
+      this.groupsTold.delete(chat);
+      return {};
+    }
     if (!commands.includes(method)) throw new RpcError(codes.methodNotFound, undefined, `method not found: ${method}`);
     const chat = String(params.chat ?? '');
     if (!/^[^@\s]+@[^@\s]+$/.test(chat)) throw invalid('invalid chat');
@@ -113,8 +126,8 @@ export class Connector {
     }
   }
 
-  status(state, detail) {
-    this.relay.notify('status', { state, ...(detail ? { detail } : {}) });
+  status(state, detail, account) {
+    this.relay.notify('status', { state, ...(detail ? { detail } : {}), ...(account ? { account } : {}) });
   }
 
   /** Called by the platform for each received message. */
@@ -131,6 +144,25 @@ export class Connector {
       if (mapped.drop === 'not-allowed') {
         log('warn', 'ignored a message from a number that is not allowed');
         this.relay.notify('audit', { event: 'whatsapp-not-allowed' });
+        if (phone) {
+          const { text } = extractText(unwrap(wa.message));
+          const chat = wa.key.remoteJid;
+          const res = await this.relay.call('stranger', {
+            chat, sender: phone, senderName: wa.pushName, preview: [...text].slice(0, 200).join(''),
+          });
+          if (res?.allowed && res.reply) await this.platform.send(chat, { text: res.reply });
+        }
+      } else if (mapped.drop === 'group') {
+        const chat = wa.key.remoteJid;
+        const now = Date.now();
+        if (now >= (this.groupsTold.get(chat) ?? 0)) {
+          for (const [id, until] of this.groupsTold) {
+            if (until <= now) this.groupsTold.delete(id);
+          }
+          this.groupsTold.set(chat, now + 600_000);
+          const name = await this.platform.groupName(chat);
+          await this.relay.call('stranger', { chat, sender: '', group: name ? { name } : {} });
+        }
       }
       return false;
     }

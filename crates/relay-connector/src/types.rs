@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol version this crate speaks.
-pub const PROTOCOL_VERSION: &str = "1.0";
+pub const PROTOCOL_VERSION: &str = "1.3";
 
 /// Answer to `initialize` for a relay offering `offered`: `Some(version)` when the major
 /// matches ours, `None` otherwise.
@@ -65,11 +65,15 @@ pub struct ConnectorInfo {
     /// Platform, e.g. `telegram`, `whatsapp`. The webhook's `channel`.
     pub platform: String,
     pub version: String,
+    /// (1.2) The account the connector runs as, to show its owner: a Telegram bot's
+    /// `@username`, a WhatsApp phone number (digits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl ConnectorInfo {
     pub fn new(kind: &str, platform: &str, version: &str) -> Self {
-        Self { kind: kind.into(), platform: platform.into(), version: version.into() }
+        Self { kind: kind.into(), platform: platform.into(), version: version.into(), account: None }
     }
 }
 
@@ -126,6 +130,17 @@ pub struct Capabilities {
     pub pairing: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_receipts: Option<bool>,
+    /// (1.1) Forwards group messages when `settings.groups` is `mentions` or `all`, with
+    /// `group` and `mentioned` set. Without it, group messages are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<bool>,
+    /// (1.2) Sends `stranger` for messages from senders not in `settings.allowed`, and for group
+    /// messages it does not forward, instead of only dropping them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strangers: Option<bool>,
+    /// (1.2) Can leave a group (`group.leave`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_groups: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -415,6 +430,9 @@ pub struct Inbound {
     pub sender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
+    /// (1.2) The sender's handle, when the platform has one (Telegram `username`, without `@`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_username: Option<String>,
     /// Epoch seconds.
     pub ts: i64,
     #[serde(default)]
@@ -437,6 +455,28 @@ pub struct Inbound {
     /// The owner deleted message `id`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+    /// (1.1) A message in a group chat: `chat` is the group and `sender` the member who wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Group>,
+    /// (1.1) Group messages: the bot was mentioned in it, or it replies to the bot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mentioned: bool,
+}
+
+/// The group a message was written in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Group {
+    /// The group's name, when the platform gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Group {
+    pub fn named(name: Option<String>) -> Self {
+        Self { name }
+    }
 }
 
 impl Inbound {
@@ -450,6 +490,64 @@ impl Inbound {
 #[non_exhaustive]
 pub struct InboundResult {
     pub accepted: bool,
+}
+
+/// (1.2) `stranger` params: someone the connector does not forward (a sender not in
+/// `settings.allowed`, or a group message it drops) wrote to the bot. The relay keeps it as a
+/// request for the owner to allow or ignore; nothing reaches the bot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Stranger {
+    /// The chat: the sender's private chat, or the group.
+    pub chat: String,
+    /// The sender (as `inbound.sender` would name them).
+    pub sender: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    /// The sender's handle, when the platform has one (Telegram `username`, without `@`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Set for a group: the bot is in it (added, or a message there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Group>,
+    /// The start of the message text, at most 200 characters. Untrusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// Telegram: the payload of `/start <payload>` (a deep link `t.me/<bot>?start=<payload>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+}
+
+impl Stranger {
+    pub fn new(chat: impl Into<String>, sender: impl Into<String>) -> Self {
+        Self { chat: chat.into(), sender: sender.into(), ..Self::default() }
+    }
+}
+
+/// (1.2) `stranger` result: `allowed` when the relay let the sender in (an invite code); the
+/// connector then sends `reply`, if any, to the chat.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct StrangerResult {
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
+/// (1.2) `group.leave` params: leave a group (capability `leaveGroups`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct LeaveGroup {
+    pub chat: String,
+}
+
+impl LeaveGroup {
+    pub fn new(chat: impl Into<String>) -> Self {
+        Self { chat: chat.into() }
+    }
 }
 
 /// `answer` params: the owner tapped a button or voted in a poll the bot sent.
@@ -543,11 +641,14 @@ pub struct Status {
     pub state: ConnectorState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// (1.3) The connected account, if it only becomes known after initialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Status {
     pub fn new(state: ConnectorState, detail: Option<String>) -> Self {
-        Self { state, detail }
+        Self { state, detail, account: None }
     }
 }
 
@@ -829,6 +930,8 @@ pub enum Command {
     React(React),
     Typing(Typing),
     MediaDownload(MediaDownload),
+    /// (1.2) Capability `leaveGroups`.
+    LeaveGroup(LeaveGroup),
     Health,
     /// Conformance mode only.
     SimulateInbound(SimulateInbound),
@@ -849,6 +952,7 @@ impl Command {
             Self::React(_) => "react",
             Self::Typing(_) => "typing",
             Self::MediaDownload(_) => "media.download",
+            Self::LeaveGroup(_) => "group.leave",
             Self::Health => "health",
             Self::SimulateInbound(_) => "test.simulateInbound",
         }
@@ -868,6 +972,7 @@ impl Command {
             Self::React(p) => serde_json::to_value(p),
             Self::Typing(p) => serde_json::to_value(p),
             Self::MediaDownload(p) => serde_json::to_value(p),
+            Self::LeaveGroup(p) => serde_json::to_value(p),
             Self::SimulateInbound(p) => serde_json::to_value(p),
             Self::Health => Ok(Value::Object(Default::default())),
         };
@@ -889,6 +994,7 @@ impl Command {
             "react" => serde_json::from_value(params).map(Self::React),
             "typing" => serde_json::from_value(params).map(Self::Typing),
             "media.download" => serde_json::from_value(params).map(Self::MediaDownload),
+            "group.leave" => serde_json::from_value(params).map(Self::LeaveGroup),
             "health" => Ok(Self::Health),
             "test.simulateInbound" => serde_json::from_value(params).map(Self::SimulateInbound),
             _ => return None,
@@ -938,7 +1044,11 @@ impl CommandResult {
             | Command::SendSticker(_)
             | Command::SendLocation(_)
             | Command::SendContact(_) => Self::Sent(serde_json::from_value(value)?),
-            Command::Edit(_) | Command::Delete(_) | Command::React(_) | Command::Typing(_) => Self::Empty,
+            Command::Edit(_)
+            | Command::Delete(_)
+            | Command::React(_)
+            | Command::Typing(_)
+            | Command::LeaveGroup(_) => Self::Empty,
         })
     }
 

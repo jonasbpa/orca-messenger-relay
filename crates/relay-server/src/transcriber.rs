@@ -13,6 +13,52 @@ use crate::process::{PickedBin, find_on_path, pick_bin, without_secrets};
 
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
 const WHISPER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+#[cfg(target_os = "linux")]
+const MEMORY_RESERVE: u64 = 512 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn usable_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let mut bytes = kb.saturating_mul(1024);
+    // Cgroup v2 limits may be inherited. The process can be in a nested service or container.
+    if let Ok(groups) = std::fs::read_to_string("/proc/self/cgroup")
+        && let Some(relative) = groups.lines().find_map(|line| line.strip_prefix("0::/"))
+    {
+        let root = Path::new("/sys/fs/cgroup");
+        let directory = root.join(relative);
+        for dir in directory.ancestors().take_while(|dir| dir.starts_with(root)) {
+            let amount = |file| std::fs::read_to_string(dir.join(file)).ok()?.trim().parse::<u64>().ok();
+            if let (Some(limit), Some(used)) = (amount("memory.max"), amount("memory.current")) {
+                bytes = bytes.min(limit.saturating_sub(used));
+            }
+        }
+    }
+    Some(bytes.saturating_sub(MEMORY_RESERVE))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn usable_memory() -> Option<u64> {
+    None
+}
+
+/// Whisper.cpp GGML files use this little-endian magic. Never load the whole model to check it.
+pub(crate) fn validate_model(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|_| "The Whisper model could not be opened")?;
+    let mut header = [0; 4];
+    file.read_exact(&mut header).map_err(|_| "The Whisper model header could not be read")?;
+    if header != 0x6767_6d6c_u32.to_le_bytes() {
+        return Err("Choose a Whisper.cpp GGML model file".into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Default)]
 struct Tools {
@@ -26,6 +72,7 @@ struct Tools {
 pub struct Transcriber {
     config: TranscriptionConfig,
     work_dir: PathBuf,
+    inference: tokio::sync::Semaphore,
 }
 
 /// Outcome of one transcription.
@@ -35,13 +82,25 @@ pub struct Transcript {
     pub error: Option<String>,
 }
 
+struct ConvertedAudio(PathBuf);
+
+impl Drop for ConvertedAudio {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl Transcriber {
     pub fn new(config: TranscriptionConfig, work_dir: PathBuf) -> Self {
-        Self { config, work_dir }
+        Self { config, work_dir, inference: tokio::sync::Semaphore::new(1) }
     }
 
     /// Logs whether transcription is usable (at start).
     pub fn report(&self) {
+        if !self.config.enabled() {
+            info!("transcription is off");
+            return;
+        }
         let tools = self.tools();
         for note in &tools.notes {
             warn!("{note}");
@@ -59,7 +118,31 @@ impl Transcriber {
 
     /// Why transcription cannot run right now, if it cannot.
     pub fn unavailable(&self) -> Option<String> {
+        if !self.config.enabled() {
+            return Some("transcription is off".into());
+        }
         self.tools().problem
+    }
+
+    /// Paths are returned only to the local panel. Remote clients see component availability.
+    pub fn settings(&self, local: bool) -> serde_json::Value {
+        let tools = self.tools();
+        let mut view = serde_json::json!({
+            "enabled": self.config.enabled,
+            "ready": self.config.enabled() && tools.problem.is_none(),
+            "ffmpegFound": tools.ffmpeg.is_some(),
+            "whisperFound": tools.whisper.is_some(),
+            "modelFound": self.config.model.as_ref().is_some_and(|m| Path::new(m).is_file()),
+            "language": self.config.language,
+            "cpuThreads": std::thread::available_parallelism().ok().map(usize::from),
+            "usableMemoryBytes": usable_memory(),
+        });
+        if local {
+            view["ffmpeg"] = serde_json::json!(tools.ffmpeg);
+            view["whisper"] = serde_json::json!(tools.whisper);
+            view["model"] = serde_json::json!(self.config.model);
+        }
+        view
     }
 
     fn tools(&self) -> Tools {
@@ -86,6 +169,11 @@ impl Transcriber {
     /// Transcribes an audio file. Tools are resolved on every call: an upgrade can move them
     /// while the relay runs.
     pub async fn transcribe(&self, audio: &Path) -> Transcript {
+        if !self.config.enabled() {
+            return Transcript::default();
+        }
+        let _permit =
+            if self.config.enabled == Some(true) { self.inference.acquire().await.ok() } else { None };
         match self.run(audio).await {
             Ok(text) if text.is_empty() => Transcript::default(),
             Ok(text) => Transcript { text: Some(text), error: None },
@@ -106,8 +194,9 @@ impl Transcriber {
         else {
             return Err("transcription unavailable".into());
         };
-        let wav = PathBuf::from(format!("{}.16k.wav", audio.display()));
-        let result = async {
+        let converted = ConvertedAudio(PathBuf::from(format!("{}.16k.wav", audio.display())));
+        let wav = &converted.0;
+        async {
             let convert = run(
                 &ffmpeg,
                 &[
@@ -153,9 +242,7 @@ impl Transcriber {
             }
             Ok(out.1.split_whitespace().collect::<Vec<_>>().join(" "))
         }
-        .await;
-        let _ = tokio::fs::remove_file(&wav).await;
-        result
+        .await
     }
 }
 

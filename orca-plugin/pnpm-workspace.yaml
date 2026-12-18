@@ -1,0 +1,7 @@
+# Supply-chain guard: never resolve a version published less than a day ago.
+minimumReleaseAge: 1440
+
+# Dependency build scripts are blocked unless listed here (true runs them, false silences it).
+allowBuilds:
+  # Only checks that its platform binary (an optional dependency) is in place.
+  esbuild: false

@@ -14,6 +14,8 @@ let dir;
 let nextId = 0;
 const waiting = new Map();
 const inbound = [];
+const strangers = [];
+let account;
 
 function send(msg) {
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
@@ -35,6 +37,11 @@ before(async () => {
     if (msg.method === 'inbound') {
       inbound.push(msg.params);
       send({ id: msg.id, result: { accepted: true } });
+    } else if (msg.method === 'stranger') {
+      strangers.push(msg.params);
+      send({ id: msg.id, result: { allowed: false } });
+    } else if (msg.method === 'status' && msg.params.state === 'connected') {
+      account = msg.params.account;
     } else if (msg.id !== undefined && waiting.has(msg.id)) {
       waiting.get(msg.id)(msg);
       waiting.delete(msg.id);
@@ -69,6 +76,9 @@ test('fixtures map to inbound messages or are dropped', async () => {
     const res = await request('test.simulateInbound', { fixture });
     assert.equal(res.result.emitted, 0, fixture);
   }
+  assert.equal(account, '15550000002');
+  assert.equal(strangers[0].preview, 'let me in');
+  assert.equal(strangers[1].group.name, 'Fixture group');
   const voice = inbound.find((m) => m.kind === 'audio');
   assert.equal(voice.media.voice, true);
   assert.ok(voice.media.path.startsWith(join(dir, 'inbox')));
@@ -88,12 +98,14 @@ test('commands succeed or fail with the right kind', async () => {
     ['delete', { chat, messageId: 'M1' }],
     ['react', { chat, messageId: 'M1', emoji: '' }],
     ['typing', { chat, on: true }],
+    ['group.leave', { chat: '120363000000000000@g.us' }],
   ]) {
     const res = await request(method, params);
     assert.equal(res.error, undefined, method);
   }
   assert.equal((await request('send.file', { chat, path: join(dir, 'missing.pdf') })).error.data.kind, 'notFound');
   assert.equal((await request('send.poll', { chat, question: 'q', options: ['a', 'b'] })).error.data.kind, 'unsupported');
+  assert.equal((await request('group.leave', { chat })).error.data.kind, 'invalid');
   assert.equal((await request('no.such', {})).error.code, -32601);
   assert.equal((await request('health')).result.connected, true);
 });

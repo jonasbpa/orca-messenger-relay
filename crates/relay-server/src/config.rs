@@ -18,6 +18,9 @@ pub struct Config {
     /// external connector commands too.
     pub base_dir: PathBuf,
     pub bot_name: String,
+    /// The Orca bot this relay serves (the `id` of its `bot.json`), set by the Orca plugin when
+    /// it links the relay, so the plugin finds the relay of a bot by itself.
+    pub orca_bot_id: Option<String>,
     pub state_dir: PathBuf,
     pub inbox_dir: PathBuf,
     pub database: PathBuf,
@@ -30,6 +33,28 @@ pub struct Config {
     pub connectors: Vec<ConnectorConfig>,
     /// Settings that are no longer used (logged at start).
     pub ignored: Vec<String>,
+    /// The `relay.toml` this configuration was read from (none: environment only). The
+    /// connector endpoints of the API write it.
+    pub file: Option<PathBuf>,
+    /// Ids of connectors whose settings come (partly) from `RELAY_*` variables: editing them in
+    /// the file would not take effect, so the API leaves them alone.
+    pub env_managed: Vec<String>,
+    /// The `RELAY_*` variables of settings the API edits (connectors, transcript echo, debounce),
+    /// so an edit is checked with them and refused where a variable decides.
+    pub managed_env: ManagedEnv,
+}
+
+/// The environment variables of settings the API edits. They can hold a bot token: the debug
+/// form shows only their names.
+#[derive(Clone, Default, PartialEq)]
+pub struct ManagedEnv(pub Env);
+
+impl std::fmt::Debug for ManagedEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&String> = self.0.keys().collect();
+        keys.sort();
+        f.debug_tuple("ManagedEnv").field(&keys).finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,12 +100,20 @@ pub struct DebounceConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionConfig {
+    /// Missing in legacy configs, which keep trying to transcribe.
+    pub enabled: Option<bool>,
     pub ffmpeg: String,
     pub whisper: Option<String>,
     pub model: Option<String>,
     pub language: String,
     /// Echo each voice note's transcript (or a failure notice) back to the owner.
     pub echo: bool,
+}
+
+impl TranscriptionConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,7 +130,75 @@ pub struct ConnectorConfig {
     pub enabled: bool,
 }
 
+/// Whether the bot takes part in group chats, and how (`settings.groups`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupMode {
+    /// Group messages are dropped (the default, as before groups existed).
+    #[default]
+    Off,
+    /// Only messages that mention the bot or reply to it.
+    Mentions,
+    /// Every message of an allowed group.
+    All,
+}
+
+impl GroupMode {
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "off" => Some(Self::Off),
+            "mentions" => Some(Self::Mentions),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Mentions => "mentions",
+            Self::All => "all",
+        }
+    }
+}
+
+/// A connector's group settings: `groups`, `allowedGroups` and `groupSenders`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupPolicy {
+    pub mode: GroupMode,
+    /// Group chat ids the bot takes part in; others are never forwarded.
+    pub allowed: Vec<String>,
+    /// `groupSenders = "anyone"`: every member of an allowed group may talk to the bot, not only
+    /// the senders in `allowed`.
+    pub anyone: bool,
+}
+
+/// A list setting given as an array or a comma-separated string.
+fn setting_list(v: Option<&Value>) -> Vec<String> {
+    let list: Vec<String> = match v {
+        Some(Value::String(s)) => s.split(',').map(|s| s.trim().to_string()).collect(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => s.trim().to_string(),
+                other => other.to_string(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    list.into_iter().filter(|s| !s.is_empty()).collect()
+}
+
 impl ConnectorConfig {
+    /// The group settings (invalid values were refused when the configuration loaded).
+    pub fn groups(&self) -> GroupPolicy {
+        let s = &self.settings;
+        GroupPolicy {
+            mode: s.get("groups").and_then(Value::as_str).and_then(GroupMode::parse).unwrap_or_default(),
+            allowed: setting_list(s.get("allowedGroups")),
+            anyone: s.get("groupSenders").and_then(Value::as_str) == Some("anyone"),
+        }
+    }
+
     /// Sender ids the relay accepts from this connector (checked again after the connector).
     pub fn allowed(&self) -> Vec<String> {
         let digits_only = self.channel == "whatsapp";
@@ -126,6 +227,7 @@ impl ConnectorConfig {
 #[serde(default)]
 struct FileConfig {
     bot_name: Option<String>,
+    orca_bot_id: Option<String>,
     state_dir: Option<String>,
     inbox_dir: Option<String>,
     database: Option<String>,
@@ -178,6 +280,7 @@ struct FileDebounce {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct FileTranscription {
+    enabled: Option<bool>,
     ffmpeg: Option<String>,
     whisper: Option<String>,
     model: Option<String>,
@@ -312,15 +415,24 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
 /// Reads `relay.toml` (if given) and the environment into a validated configuration. Relative
 /// paths resolve against `cwd`. Errors name every invalid setting.
 pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
-    let fc: FileConfig = match file {
+    match file {
         Some(path) => {
             let text =
                 std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            toml::from_str(&text)
-                .map_err(|e| format!("invalid {}: {}", path.display(), toml_error(&text, &e)))?
+            parse(&text, path, env, cwd)
         }
-        None => FileConfig::default(),
-    };
+        None => build(FileConfig::default(), None, env, cwd),
+    }
+}
+
+/// [`load`] for the text of `file` (the API checks an edit before it writes it).
+pub fn parse(text: &str, file: &Path, env: &Env, cwd: &Path) -> Result<Config, String> {
+    let fc: FileConfig =
+        toml::from_str(text).map_err(|e| format!("invalid {}: {}", file.display(), toml_error(text, &e)))?;
+    build(fc, Some(file), env, cwd)
+}
+
+fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
     let mut errors = Errors(Vec::new());
     let mut ignored = Vec::new();
 
@@ -328,6 +440,11 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
     let bot_name = bot_name.trim().to_string();
     if bot_name.is_empty() || bot_name.chars().count() > 64 {
         errors.add("RELAY_BOT_NAME", "must be 1-64 characters");
+    }
+
+    let orca_bot_id = fc.orca_bot_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if orca_bot_id.as_ref().is_some_and(|id| id.len() > 128 || id.chars().any(char::is_control)) {
+        errors.add("orca_bot_id", "must be 1-128 printable characters");
     }
 
     let state_dir =
@@ -449,6 +566,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
     };
 
     let transcription = TranscriptionConfig {
+        enabled: env_flag(env, "RELAY_TRANSCRIPTION_ENABLED", &mut errors).or(fc.transcription.enabled),
         ffmpeg: tool_path(
             cwd,
             env_str(env, "RELAY_FFMPEG_BIN").or(fc.transcription.ffmpeg).unwrap_or_else(|| "ffmpeg".into()),
@@ -485,6 +603,16 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         }
         let settings =
             c.settings.map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).unwrap_or_else(|| json!({}));
+        if let Some(g) = settings.get("groups")
+            && g.as_str().and_then(GroupMode::parse).is_none()
+        {
+            errors.add(&format!("{at}.settings.groups"), "must be off, mentions or all");
+        }
+        if let Some(g) = settings.get("groupSenders")
+            && !matches!(g.as_str(), Some("allowed" | "anyone"))
+        {
+            errors.add(&format!("{at}.settings.groupSenders"), "must be allowed or anyone");
+        }
         connectors.push(ConnectorConfig {
             channel: c.channel.unwrap_or_else(|| default_channel(&c.kind, &c.id)),
             id: c.id,
@@ -497,6 +625,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
 
     apply_telegram_env(env, cwd, &mut connectors, &mut errors);
     apply_whatsapp_env(env, &mut connectors, &mut errors);
+    let env_managed = env_managed(env, &connectors);
 
     let mut seen = std::collections::HashSet::new();
     for c in connectors.iter().filter(|c| c.enabled) {
@@ -525,6 +654,7 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
     Ok(Config {
         base_dir: cwd.to_path_buf(),
         bot_name,
+        orca_bot_id,
         state_dir,
         inbox_dir,
         database,
@@ -551,7 +681,55 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
         all_label,
         connectors,
         ignored,
+        file: file.map(Path::to_path_buf),
+        env_managed,
+        managed_env: ManagedEnv(
+            env.iter()
+                .filter(|(k, _)| {
+                    TELEGRAM_ENV.contains(&k.as_str())
+                        || WHATSAPP_ENV.contains(&k.as_str())
+                        || BEHAVIOR_ENV.contains(&k.as_str())
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
     })
+}
+
+/// Variables that configure the Telegram connector, and the WhatsApp one.
+const TELEGRAM_ENV: [&str; 4] = [
+    "RELAY_TELEGRAM_BOT_TOKEN",
+    "RELAY_TELEGRAM_BOT_TOKEN_FILE",
+    "RELAY_TELEGRAM_ALLOWED_USERS",
+    "RELAY_TELEGRAM_API_URL",
+];
+/// Variables of the relay-wide settings the API edits (`PUT /v1/settings`).
+pub const BEHAVIOR_ENV: [&str; 11] = [
+    "RELAY_TRANSCRIPTION_ENABLED",
+    "RELAY_FFMPEG_BIN",
+    "RELAY_WHISPER_BIN",
+    "RELAY_WHISPER_MODEL",
+    "RELAY_WHISPER_LANG",
+    "RELAY_TRANSCRIPT_ECHO",
+    "RELAY_DEBOUNCE_MS",
+    "RELAY_BOT_NAME",
+    "RELAY_WEBHOOK_URL",
+    "RELAY_WEBHOOK_SIGNING_KEY",
+    "RELAY_WEBHOOK_SIGNING_KEY_FILE",
+];
+const WHATSAPP_ENV: [&str; 4] =
+    ["RELAY_WHATSAPP_ENABLED", "RELAY_ALLOWED_NUMBERS", "RELAY_WHATSAPP_CONNECTOR", "RELAY_WA_DB"];
+
+/// Connectors the environment configures (see `Config::env_managed`).
+fn env_managed(env: &Env, connectors: &[ConnectorConfig]) -> Vec<String> {
+    let set = |keys: &[&str]| keys.iter().any(|k| env_str(env, k).is_some());
+    let telegram = set(&TELEGRAM_ENV);
+    let whatsapp = set(&WHATSAPP_ENV);
+    connectors
+        .iter()
+        .filter(|c| (telegram && c.kind == "telegram") || (whatsapp && c.channel == "whatsapp"))
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 fn default_channel(kind: &str, id: &str) -> String {
@@ -721,6 +899,7 @@ impl Config {
             .collect();
         json!({
             "botName": self.bot_name,
+            "orcaBotId": self.orca_bot_id,
             "stateDir": self.state_dir,
             "inboxDir": self.inbox_dir,
             "database": self.database,
@@ -747,6 +926,7 @@ impl Config {
                 "answerMaxWaitMs": self.debounce.answer_max_wait_ms,
             },
             "transcription": {
+                "enabled": self.transcription.enabled(),
                 "ffmpeg": self.transcription.ffmpeg,
                 "whisper": self.transcription.whisper,
                 "model": self.transcription.model,

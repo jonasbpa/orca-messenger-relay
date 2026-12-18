@@ -1,6 +1,6 @@
 //! Pure mapping between whatsapp-rust protobuf messages and the protocol's neutral types.
 
-use relay_connector::{Contact, Inbound, Location, Media, MessageKind, Quoted, Sticker};
+use relay_connector::{Contact, Group, Inbound, Location, Media, MessageKind, Quoted, Sticker};
 use wa::message::protocol_message::Type as ProtocolType;
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -16,6 +16,8 @@ pub struct Origin {
     pub chat: String,
     /// The sender's phone number (LID addressing already followed); empty when unknown.
     pub phone: String,
+    /// The sender's own user part (a LID when the number is unknown), for group members.
+    pub sender_user: String,
     pub push_name: String,
     pub ts: i64,
     pub from_me: bool,
@@ -119,6 +121,29 @@ fn context(m: &wa::Message) -> Option<&wa::ContextInfo> {
     candidates.into_iter().flatten().find(|c| c.stanza_id.as_deref().is_some_and(|s| !s.is_empty()))
 }
 
+/// Whether a group message mentions the bot or replies to one of its messages.
+pub fn mentions_own(m: &wa::Message, own_users: &[String]) -> bool {
+    let is_own = |jid: &str| {
+        let u = user_of(jid);
+        !u.is_empty() && own_users.iter().any(|o| o == u)
+    };
+    let contexts = [
+        m.extended_text_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.image_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.audio_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.document_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.video_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.sticker_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.location_message.as_option().and_then(|x| x.context_info.as_option()),
+        m.contact_message.as_option().and_then(|x| x.context_info.as_option()),
+    ];
+    contexts.into_iter().flatten().any(|ci| {
+        ci.mentioned_jid.iter().any(|j| is_own(j))
+            || (ci.stanza_id.as_deref().is_some_and(|s| !s.is_empty())
+                && ci.participant.as_deref().is_some_and(is_own))
+    })
+}
+
 fn user_of(jid: &str) -> &str {
     jid.split('@').next().unwrap_or("").split(':').next().unwrap_or("")
 }
@@ -156,29 +181,40 @@ fn media(mime: Option<&String>, size: Option<u64>, default_mime: &str) -> Media 
     m
 }
 
-/// Turns a WhatsApp message into an inbound message, or says why it is dropped.
+/// Turns a WhatsApp message into an inbound message, or says why it is dropped. With `groups`
+/// on, group messages are forwarded whoever wrote them, with `group` and `mentioned` set: the
+/// relay applies the group settings (as the whatsmeow connector does).
 pub fn map(
     raw: &wa::Message,
     origin: &Origin,
     allowed: &[String],
     own_users: &[String],
+    groups: bool,
 ) -> Result<Mapped, Drop> {
     if origin.from_me {
         return Err(Drop::Own);
     }
-    if origin.group {
+    if origin.group && !groups {
         return Err(Drop::Group);
     }
     if origin.broadcast {
         return Err(Drop::Broadcast);
     }
-    if origin.phone.is_empty() || !allowed.iter().any(|a| a == &origin.phone) {
+    if !origin.group && (origin.phone.is_empty() || !allowed.iter().any(|a| a == &origin.phone)) {
         return Err(Drop::NotAllowed);
     }
-    let mut msg = Inbound::new(origin.id.clone(), origin.chat.clone(), origin.phone.clone(), origin.ts);
+    // A group member whose number is not known (LID only) is marked so it can never match a
+    // phone number in the allowlist.
+    let sender =
+        if origin.phone.is_empty() { format!("lid:{}", origin.sender_user) } else { origin.phone.clone() };
+    let mut msg = Inbound::new(origin.id.clone(), origin.chat.clone(), sender, origin.ts);
     msg.sender_name = (!origin.push_name.is_empty()).then(|| origin.push_name.clone());
     let edited_wrapper = raw.edited_message.is_set();
     let m = base(raw);
+    if origin.group {
+        msg.group = Some(Group::named(None));
+        msg.mentioned = mentions_own(m, own_users);
+    }
 
     if let Some(pm) = m.protocol_message.as_option() {
         let target = pm.key.as_option().and_then(|k| k.id.clone()).unwrap_or_else(|| origin.id.clone());
@@ -214,9 +250,13 @@ pub fn map(
             ci.quoted_message.as_option().map(|qm| text_of(base(qm)).0).filter(|t| !t.is_empty());
         q.text = quoted_text;
         let participant = ci.participant.as_deref().map(user_of).unwrap_or("");
+        let own = !participant.is_empty() && own_users.iter().any(|u| u == participant);
+        // In a group the quoted member is not necessarily the one writing.
         q.from = Some(
-            if !participant.is_empty() && own_users.iter().any(|u| u == participant) {
+            if own {
                 "bot"
+            } else if origin.group {
+                "unknown"
             } else {
                 "owner"
             }
@@ -325,19 +365,59 @@ mod tests {
     }
 
     #[test]
+    fn forwards_group_messages_with_groups_on_marking_mentions() {
+        let mut o = origin();
+        o.group = true;
+        o.chat = "120363000000000000@g.us".into();
+        o.phone = String::new();
+        o.sender_user = "987654321".into();
+        // Anyone in the group: the relay applies allowedGroups and groupSenders.
+        let plain = map(&text("chatter"), &o, &allowed(), &["15550000002".into()], true).unwrap().message;
+        assert!(plain.group.is_some());
+        assert!(!plain.mentioned);
+        assert_eq!(plain.sender, "lid:987654321");
+        assert_eq!(plain.chat, "120363000000000000@g.us");
+
+        let mut m = wa::Message::default();
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some("@bot hi".into());
+        let mut ci = wa::ContextInfo::default();
+        ci.mentioned_jid = vec!["15550000002@s.whatsapp.net".into()];
+        ext.context_info = MessageField::some(ci);
+        m.extended_text_message = MessageField::some(ext);
+        o.phone = "15551112222".into();
+        let mentioned = map(&m, &o, &allowed(), &["15550000002".into()], true).unwrap().message;
+        assert!(mentioned.mentioned);
+        assert_eq!(mentioned.sender, "15551112222");
+
+        // A reply to the bot's own message counts as a mention; another member's quote is unknown.
+        let mut m = wa::Message::default();
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some("yes".into());
+        let mut ci = wa::ContextInfo::default();
+        ci.stanza_id = Some("Q1".into());
+        ci.participant = Some("15550000002@s.whatsapp.net".into());
+        ext.context_info = MessageField::some(ci);
+        m.extended_text_message = MessageField::some(ext);
+        let reply = map(&m, &o, &allowed(), &["15550000002".into()], true).unwrap().message;
+        assert!(reply.mentioned);
+        assert_eq!(reply.quoted.unwrap().from.as_deref(), Some("bot"));
+    }
+
+    #[test]
     fn maps_text_and_drops_what_is_not_for_the_bot() {
-        let mapped = map(&text("hi"), &origin(), &allowed(), &[]).unwrap();
+        let mapped = map(&text("hi"), &origin(), &allowed(), &[], false).unwrap();
         assert_eq!((mapped.message.text.as_str(), mapped.message.kind), ("hi", MessageKind::Text));
         assert_eq!(mapped.message.sender_name.as_deref(), Some("Alex"));
         let mut o = origin();
         o.from_me = true;
-        assert_eq!(map(&text("x"), &o, &allowed(), &[]).err(), Some(Drop::Own));
+        assert_eq!(map(&text("x"), &o, &allowed(), &[], false).err(), Some(Drop::Own));
         let mut o = origin();
         o.group = true;
-        assert_eq!(map(&text("x"), &o, &allowed(), &[]).err(), Some(Drop::Group));
+        assert_eq!(map(&text("x"), &o, &allowed(), &[], false).err(), Some(Drop::Group));
         let mut o = origin();
         o.phone = "1".into();
-        assert_eq!(map(&text("x"), &o, &allowed(), &[]).err(), Some(Drop::NotAllowed));
+        assert_eq!(map(&text("x"), &o, &allowed(), &[], false).err(), Some(Drop::NotAllowed));
     }
 
     #[test]
@@ -351,7 +431,8 @@ mod tests {
         ext.context_info = MessageField::some(ci);
         let mut m = wa::Message::default();
         m.extended_text_message = MessageField::some(ext);
-        let q = map(&m, &origin(), &allowed(), &["15559876543".into()]).unwrap().message.quoted.unwrap();
+        let q =
+            map(&m, &origin(), &allowed(), &["15559876543".into()], false).unwrap().message.quoted.unwrap();
         assert_eq!((q.id.as_str(), q.text.as_deref(), q.from.as_deref()), ("Q1", Some("ready"), Some("bot")));
 
         let mut audio = wa::message::AudioMessage::default();
@@ -359,7 +440,7 @@ mod tests {
         audio.seconds = Some(3);
         let mut m = wa::Message::default();
         m.audio_message = MessageField::some(audio);
-        let mapped = map(&m, &origin(), &allowed(), &[]).unwrap();
+        let mapped = map(&m, &origin(), &allowed(), &[], false).unwrap();
         assert_eq!(mapped.download, Some(MediaPart::Audio));
         assert!(mapped.message.media.unwrap().voice);
 
@@ -370,7 +451,7 @@ mod tests {
         pm.key = MessageField::some(key);
         let mut m = wa::Message::default();
         m.protocol_message = MessageField::some(pm);
-        let del = map(&m, &origin(), &allowed(), &[]).unwrap().message;
+        let del = map(&m, &origin(), &allowed(), &[], false).unwrap().message;
         assert!(del.deleted);
         assert_eq!(del.id, "ORIG");
     }
