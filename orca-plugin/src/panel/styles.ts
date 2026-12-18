@@ -43,7 +43,8 @@ body {
 .mono, code { font-family: var(--orca-font-mono, ui-monospace, 'Cascadia Code', Menlo, monospace); }
 code { font-size: 12px; background: var(--muted); padding: 1px 5px; border-radius: 4px; }
 h2, h3, h4, p { margin: 0; }
-.app { display: flex; flex-direction: column; min-height: 100vh; }
+.app { position: fixed; inset: 0; display: flex; flex-direction: column; }
+.panel-scroll { flex: 1; min-height: 0; overflow: auto; }
 .icon { flex: none; display: block; }
 .mark { flex: none; display: block; }
 .muted { color: var(--muted-fg); }
@@ -377,14 +378,17 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 }
 .savebar > .grow { display: flex; align-items: center; gap: 7px; font-weight: 500; }
 .toast {
-  position: fixed; left: 10px; right: 10px; bottom: 10px; z-index: 5; display: flex; align-items: center; gap: 8px; padding: 9px 8px 9px 12px;
+  flex: none; align-self: center; width: calc(100% - 20px); max-width: 420px; margin: 10px 0 6px;
+  display: flex; align-items: center; gap: 8px; padding: 9px 8px 9px 12px;
   border-radius: calc(var(--radius) + 2px); background: var(--card); border: 1px solid var(--border); box-shadow: 0 8px 24px rgb(0 0 0 / .22);
-  animation: rise .18s ease-out;
+  animation: toast-enter .18s ease-out;
 }
+.toast .grow { max-height: min(28dvh, 8rem); overflow: auto; overflow-wrap: anywhere; }
 .toast-success > .icon { color: var(--ok); }
 .toast-danger { border-color: color-mix(in srgb, var(--bad) 50%, var(--border)); }
 .toast-danger > .icon { color: var(--bad); }
-@keyframes rise { from { transform: translateY(8px); opacity: 0; } }
+@keyframes toast-enter { from { transform: translateY(-8px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
 .skeleton { border-radius: calc(var(--radius) + 2px); background: linear-gradient(90deg, var(--muted), color-mix(in srgb, var(--muted) 55%, var(--bg)), var(--muted)); background-size: 200% 100%; animation: shimmer 1.4s infinite; }
 @keyframes shimmer { to { background-position: -200% 0; } }
 `

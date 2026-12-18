@@ -1804,11 +1804,13 @@ function Body() {
 export function App() {
   return (
     <div class="app">
-      <Header />
-      <Body />
+      <Toast />
+      <div class="panel-scroll">
+        <Header />
+        <Body />
+      </div>
       <ConfirmRemove />
       <ConfirmWebhookDelete />
-      <Toast />
     </div>
   )
 }
