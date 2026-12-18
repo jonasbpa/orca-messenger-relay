@@ -307,6 +307,8 @@ function Home({ v }: { v: Linked }) {
   const list = checklist(v)
   const left = list.filter((x) => !x.done)
   const problems = (relay?.connectors ?? []).filter((c) => health(c).tone === 'bad')
+  const starting = relay?.connectors.filter((c) => c.enabled && c.state === 'starting') ?? []
+  const waitingForChannel = starting.length > 0 && !relay?.connectors.some((c) => c.enabled && c.state === 'connected')
   const down = relayTone(v)
   const summary: { tone: Tone; title: string; text: string } = !relay
     ? {
@@ -324,7 +326,9 @@ function Home({ v }: { v: Linked }) {
           title: `${problems.length} channel${problems.length > 1 ? 's need' : ' needs'} attention`,
           text: problems.map((c) => `${c.id}: ${problemText(c)}`).join(' · ')
         }
-      : relay.webhook.lastDelivered === false
+      : waitingForChannel
+        ? { tone: 'warn', title: 'Starting channels', text: starting.map((c) => c.id).join(', ') }
+        : relay.webhook.lastDelivered === false
         ? { tone: 'bad', title: 'The last webhook call failed', text: 'Check the webhook URL and that its automation is on.' }
         : !relay.webhook.configured
           ? {
@@ -354,11 +358,11 @@ function Home({ v }: { v: Linked }) {
           </Button>
         ) : null}
       </div>
-      {relay && !relay.webhook.configured ? <FinishWebhook v={v} /> : null}
+      {relay && !relay.webhook.configured && !waitingForChannel ? <FinishWebhook v={v} /> : null}
       {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
       {relay ? <RequestsWaiting relay={relay} /> : null}
       <InstallCard v={v} />
-      {relay && left.length ? (
+      {relay && left.length && !waitingForChannel ? (
         <Card title="Setup" icon="check">
           <ul class="checklist">
             {list.map((x) => (
@@ -524,6 +528,8 @@ function ConnectChannel() {
 function WebhookMissing({ v }: { v: Linked }) {
   const s = useStore()
   if (!v.relay || v.relay.webhook.configured) return null
+  if (v.relay.connectors.some((c) => c.enabled && c.state === 'starting') &&
+      !v.relay.connectors.some((c) => c.enabled && c.state === 'connected')) return null
   return (
     <Note tone="warn">
       Messages arrive but won't reach {v.bot.name} until the webhook is set.{' '}
@@ -626,9 +632,10 @@ function People({ c, locked }: { c: Connector; locked: boolean }) {
                   <Icon name="users" size={16} />
                   <span class="grow">
                     {title ? <strong>{title}</strong> : null}
-                    <CopyId id={p} label={label} value={whatsapp && !title ? shown : `ID ${p}`} />
+                    {telegram && title ? null : <CopyId id={p} label={label} value={whatsapp && !title ? shown : `ID ${p}`} />}
                     {title ? null : <span class="muted small">Name appears once they write.</span>}
                   </span>
+                  {telegram && title ? <IconButton icon="copy" label={`Copy user ID ${p}`} onClick={() => s.copy(p, label)} /> : null}
                   {locked ? null : (
                     <button type="button" class="chip-x" aria-label={`Remove ${title || shown}`} title="Remove" disabled={!!s.state.busy} onClick={() => s.removePerson(c, p)}>
                       <Icon name="x" size={12} />
@@ -641,7 +648,7 @@ function People({ c, locked }: { c: Connector; locked: boolean }) {
         )}
         {locked ? null : (
           <Field
-            label={telegram ? 'Add a Telegram user ID' : whatsapp ? 'Add a phone number' : 'Add someone'}
+            label={telegram ? 'Add by Telegram ID' : whatsapp ? 'Add a phone number' : 'Add someone'}
             hint={
               telegram
                 ? 'Digits only. Several at once: separate them with commas.'
@@ -1368,7 +1375,7 @@ function RemoveRelayCard({ v }: { v: Linked }) {
     <Disclosure icon="trash" title={`Remove relay from ${v.bot.name}`}>
       <p class="muted small">Stops it and deletes its service, its settings and everything it keeps. You confirm first.</p>
       <div class="row">
-        <Button icon="trash" variant="danger" onClick={() => s.set({ confirmRemove: true })}>
+        <Button icon="trash" variant="danger" onClick={() => s.askRemove()}>
           Remove relay from {v.bot.name}…
         </Button>
       </div>
@@ -1396,14 +1403,22 @@ function ConfirmRemove() {
           <li>deletes its data: the WhatsApp session (the phone must link again), history, and messages still waiting;</li>
           <li>forgets it in this plugin.</li>
         </ul>
+        <label class="row">
+          <input type="checkbox" checked={s.state.keepWebhook} disabled={!!s.state.busy}
+            onChange={(e) => s.set({ keepWebhook: e.currentTarget.checked })} />
+          Keep webhook
+        </label>
         <p class="muted small">
-          {name}'s "Messenger inbox" automation in Orca stays; delete it in Orca if you no longer want it. Other bots' relays are not touched.
+          {s.state.removeHookId === undefined
+            ? 'Start this bot’s relay to verify its webhook, or select Keep webhook.'
+            : 'Removal also deletes the bound webhook automation and its run history unless you keep it.'}
         </p>
         <div class="row end">
-          <Button variant="ghost" onClick={() => s.set({ confirmRemove: false })}>
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: false })}>
             Cancel
           </Button>
-          <Button icon="trash" variant="danger" busy="removeRelay" onClick={() => s.removeRelay()}>
+          <Button icon="trash" variant="danger" busy="removeRelay"
+            disabled={!s.state.keepWebhook && s.state.removeHookId === undefined} onClick={() => s.removeRelay()}>
             Remove relay
           </Button>
         </div>
@@ -1445,7 +1460,7 @@ function Settings({ v }: { v: Linked }) {
       <Behavior relay={relay} />
       {v.link.mode ? (
         <div class="row">
-          <button type="button" class="link-like danger-link" onClick={() => s.set({ tab: 'service', confirmRemove: true })}>
+          <button type="button" class="link-like danger-link" onClick={() => { s.setTab('service'); s.askRemove() }}>
             <Icon name="trash" size={14} />
             Remove relay from {v.bot.name}…
           </button>
@@ -1502,7 +1517,7 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
   const urlSet = relay.webhook.configured
   const failed = relay.webhook.lastDelivered === false
   const n = s.state.pasteNote
-  const hookName = s.state.hooks.info?.hooks[0]?.automation ?? 'Messenger inbox'
+  const hookName = shownWebhook(v, s.state.hooks.info?.hooks)?.automation ?? 'Messenger inbox'
   return (
     <Card title="Webhook (required)" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Not set'}</Pill>}>
       <div class="stack">
@@ -1572,7 +1587,10 @@ function Step({ n, done, title }: { n: number; done: boolean; title: string }) {
 function WebhookAutomation({ v }: { v: Linked }) {
   const s = useStore()
   const { status, info } = s.state.hooks
-  const hook = info?.hooks[0]
+  const boundId = v.relay?.webhook.orcaHookId
+  const hook = shownWebhook(v, info?.hooks)
+  const canDelete = !!hook?.deletable && hook.id === boundId && v.link.kind === 'local' && v.relay?.editable &&
+    !v.relay.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))
   return (
     <div class="stack">
       <Step n={1} done={!!hook} title="Webhook automation in Orca" />
@@ -1589,6 +1607,7 @@ function WebhookAutomation({ v }: { v: Linked }) {
             <span class="muted small">{hook.state ?? 'In Orca'}</span>
           </span>
           <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} />
+          {canDelete ? <IconButton icon="trash" label="Delete webhook automation" onClick={() => s.set({ confirmWebhookId: hook.id })} /> : null}
         </div>
       ) : (
         <div class="stack">
@@ -1601,6 +1620,28 @@ function WebhookAutomation({ v }: { v: Linked }) {
           ) : null}
         </div>
       )}
+    </div>
+  )
+}
+
+function shownWebhook(v: Linked, hooks: import('../protocol').WebhookHook[] | undefined) {
+  const boundId = v.relay?.webhook.orcaHookId
+  return hooks?.find((hook) => hook.id === boundId) ?? hooks?.find((hook) => hook.automation === 'Messenger inbox')
+}
+
+function ConfirmWebhookDelete() {
+  const s = useStore()
+  if (!s.state.confirmWebhookId || !s.bot) return null
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-hook-title">
+        <h2 id="delete-hook-title">Delete {s.bot.name}’s webhook automation?</h2>
+        <p>Orca deletes this automation and its run history. The relay keeps incoming messages until you set another webhook.</p>
+        <div class="row end">
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmWebhookId: null })}>Cancel</Button>
+          <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.deleteWebhook()}>Delete webhook</Button>
+        </div>
+      </div>
     </div>
   )
 }
@@ -1766,6 +1807,7 @@ export function App() {
       <Header />
       <Body />
       <ConfirmRemove />
+      <ConfirmWebhookDelete />
       <Toast />
     </div>
   )

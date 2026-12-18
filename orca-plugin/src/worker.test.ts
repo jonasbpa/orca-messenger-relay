@@ -123,7 +123,7 @@ test('a bot without a relay is offered the running ones and a setup', async () =
 })
 
 test('sets a relay up inside Orca, then switches it to a logon service with the same configuration', async () => {
-  const { sys } = setUp()
+  const { relay, sys } = setUp()
   sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
   startsRelays(sys, BOT.id)
   const h = host('bot')
@@ -165,7 +165,27 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
     sys.files.delete('/disc/relay-7781.json')
     return new Response('{"ok":true}', { status: 200 })
   })
-  const removed = await worker.request('relay.removeRelay', { botId: BOT.id })
+  const hookId = 'wh_A1b2C3d4E5f6G7h8'
+  relay.info.webhook.orcaHookId = hookId
+  discover(sys, 7781, ADMIN, BOT.id, config)
+  sys.env.ORCA_CLI_COMMAND = '/opt/orca/bin/orca'
+  sys.files.set('/opt/orca/bin/orca', '')
+  sys.answers.set('webhooks', {
+    code: 0,
+    stdout: JSON.stringify({ ok: true, result: { hooks: [
+      { hookId, botId: BOT.id, automationId: 'bound-automation', deletesAutomation: true }
+    ] } }),
+    stderr: ''
+  })
+  const remove = (expectedHookId: string) => worker.request('relay.removeRelay', { botId: BOT.id, expectedHookId })
+  await assert.rejects(remove('wh_stale'), /verify the relay/)
+  sys.answers.set('automations', { code: 1, stdout: '{"ok":false}', stderr: '' })
+  await assert.rejects(remove(hookId), /did not confirm deletion/)
+  assert.ok(sys.files.has(config))
+  sys.answers.set('automations', { code: 0, stdout: '{"ok":true,"result":{"removed":true}}', stderr: '' })
+  const removed = await remove(hookId)
+  assert.deepEqual(sys.runs.filter((r) => r.args[0] === 'automations').at(-1)?.args.slice(0, 4),
+    ['automations', 'remove', '--id', 'bound-automation'])
   const last = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
   assert.deepEqual(last.slice(-2), [
     ['--instance', 'nova-bot1', 'stop'],
@@ -382,13 +402,44 @@ test("the bot's webhooks are read with Orca's CLI", async () => {
     stderr: ''
   })
   const info = await worker.request('relay.webhooks', { botId: BOT.id })
-  assert.deepEqual(info.hooks, [{ id: 'h1', automation: 'Messenger inbox', state: 'live' }])
+  assert.deepEqual(info.hooks, [{ id: 'h1', automation: 'Messenger inbox', state: 'live', deletable: false }])
   const run = sys.runs.find((r) => r.args[0] === 'webhooks')
   assert.equal(run?.program, '/opt/orca/bin/orca')
   assert.equal(run?.env?.ELECTRON_RUN_AS_NODE, undefined)
   // Orca's CLI missing: the panel is told, nothing breaks.
   sys.files.delete('/opt/orca/bin/orca')
   assert.equal((await worker.request('relay.webhooks', { botId: BOT.id })).available, false)
+})
+
+test('deletes only this bot’s currently bound dedicated webhook and clears the same relay URL', async () => {
+  const { relay, sys } = setUp()
+  const hookId = 'wh_A1b2C3d4E5f6G7h8'
+  relay.info.webhook.orcaHookId = hookId
+  discover(sys, 7781, ADMIN, BOT.id)
+  sys.env.ORCA_CLI_COMMAND = '/opt/orca/bin/orca'
+  sys.files.set('/opt/orca/bin/orca', '')
+  const worker = await mount(host('bot'))
+  const answer = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' })
+  const hook = { hookId, automationId: 'automation-1', automationName: 'Messenger inbox', deletesAutomation: true }
+  const remove = () => worker.request('relay.deleteWebhook', { botId: BOT.id, hookId })
+  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: 'other-bot' }] }))
+  await assert.rejects(remove(), /cannot be safely deleted/)
+  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: BOT.id, deletesAutomation: false }] }))
+  await assert.rejects(remove(), /cannot be safely deleted/)
+  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: BOT.id }] }))
+  relay.info.webhook.orcaHookId = 'wh_other'
+  await assert.rejects(remove(), /webhook changed/)
+  assert.ok(!sys.runs.some((r) => r.args[0] === 'automations'))
+  relay.info.webhook.orcaHookId = hookId
+  sys.answers.set('automations', { code: 1, stdout: '{"ok":false}', stderr: '' })
+  await assert.rejects(remove(), /did not confirm deletion/)
+  assert.ok(!relay.calls.some((r) => r.method === 'PUT'))
+  sys.answers.set('automations', answer({ removed: true }))
+  const view = await remove()
+  assert.ok(view.focus === 'bot')
+  assert.deepEqual(sys.runs.filter((r) => r.args[0] === 'automations').at(-1)?.args,
+    ['automations', 'remove', '--id', 'automation-1', '--environment', 'local', '--json'])
+  assert.deepEqual(relay.calls.find((r) => r.method === 'PUT')?.body, { clearOrcaHook: hookId })
 })
 
 test("Orca's CLI is found by absolute path, never as a bare name next to Orca.exe", async () => {

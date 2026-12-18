@@ -6,6 +6,7 @@ import type { RelayInfo } from './protocol'
 export type BotRelay =
   | { bot: string; state: 'healthy' }
   | { bot: string; state: 'issues'; connectors: string[] }
+  | { bot: string; state: 'starting' }
   /** Running, but not reaching the bot yet: no channel connected, or no webhook. */
   | { bot: string; state: 'setup'; missing: string[] }
   | { bot: string; state: 'not answering' }
@@ -26,6 +27,8 @@ function line(r: BotRelay): string {
     }
     case 'setup':
       return `${r.bot}: ${r.missing.join(', ')}`
+    case 'starting':
+      return `${r.bot}: starting channels`
     case 'not answering':
       return `${r.bot}: relay not answering`
     case 'not starting':
@@ -36,7 +39,7 @@ function line(r: BotRelay): string {
 }
 
 export function statusItem(relays: BotRelay[]): StatusItem {
-  const running = relays.filter((r) => ['healthy', 'issues', 'setup', 'not answering'].includes(r.state)).length
+  const running = relays.filter((r) => ['healthy', 'issues', 'starting', 'setup', 'not answering'].includes(r.state)).length
   const stopped = relays.filter((r) => r.state === 'stopped').length
   const failing = relays.filter((r) => r.state === 'not starting').length
   const bad = relays.some((r) => r.state === 'issues' || r.state === 'not answering' || r.state === 'not starting')
@@ -45,23 +48,26 @@ export function statusItem(relays: BotRelay[]): StatusItem {
   if (stopped) parts.push(`${stopped} stopped`)
   // Orca shows the tooltip on one line (it ignores line breaks): bots that need a look first,
   // worst first, healthy last, joined with a dot.
-  const order: BotRelay['state'][] = ['not starting', 'not answering', 'issues', 'setup', 'stopped', 'healthy']
+  const order: BotRelay['state'][] = ['not starting', 'not answering', 'issues', 'setup', 'stopped', 'starting', 'healthy']
   const sorted = [...relays].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.bot.localeCompare(b.bot))
   return {
     text: parts.join(' · '),
-    tone: bad ? 'danger' : stopped || relays.some((r) => r.state === 'setup') ? 'warning' : running ? 'success' : 'neutral',
+    tone: bad ? 'danger' : stopped || relays.some((r) => r.state === 'setup' || r.state === 'starting') ? 'warning' : running ? 'success' : 'neutral',
     tooltip: sorted.length ? sorted.map(line).join(' · ') : 'No relay serves a bot on this computer.'
   }
 }
 
 /**
- * A running relay's health: channels with problems are issues; healthy needs a connected (or
- * starting) channel and a webhook; what is missing otherwise is setup still to do.
+ * A running relay is healthy with a connected channel and a webhook. A connector in
+ * the middle of startup reports progress before setup checks.
  */
 export function relayHealth(info: RelayInfo): BotRelay {
   const enabled = info.connectors.filter((c) => c.enabled)
   const bad = enabled.filter((c) => c.state && !['connected', 'starting'].includes(c.state)).map((c) => c.id)
   if (bad.length) return { bot: info.botName, state: 'issues', connectors: bad }
+  if (enabled.some((c) => c.state === 'starting') && !enabled.some((c) => c.state === 'connected')) {
+    return { bot: info.botName, state: 'starting' }
+  }
   const missing: string[] = []
   if (!enabled.some((c) => c.state === 'connected' || c.state === 'starting')) missing.push('no channel')
   if (!info.webhook.configured) {

@@ -48,12 +48,15 @@ function failure(r: { code: number | null; stdout: string; stderr: string }): st
   return lines.slice(-2).join(' ').slice(0, 300) || `Orca's CLI ended with code ${r.code}.`
 }
 
-async function orcaCli(sys: Sys, args: string[], timeoutMs: number): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
+async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
   const env = cliEnv(sys)
   let last: string | null = null
   for (const program of await cliPrograms(sys)) {
-    const r = await sys.run(program, [...args, '--json'], timeoutMs, env)
-    if (r.code === null) continue
+    const r = await sys.run(program, [...args, '--environment', 'local', '--json'], timeoutMs, env)
+    if (r.code === null) {
+      if (mutation) return { ok: false, error: 'Orca did not answer.' }
+      continue
+    }
     try {
       const out = JSON.parse(r.stdout) as { ok?: boolean; result?: unknown; error?: { message?: string } }
       if (out.ok) return { ok: true, result: out.result }
@@ -61,6 +64,7 @@ async function orcaCli(sys: Sys, args: string[], timeoutMs: number): Promise<{ o
     } catch {
       // Not Orca's answer: try the next program, and say what this one printed if none works.
       last = failure(r)
+      if (mutation) return { ok: false, error: 'Orca did not confirm the change.' }
     }
   }
   return { ok: false, error: last ?? "Orca's command line (orca) was not found." }
@@ -71,19 +75,46 @@ function str(v: unknown): string | undefined {
 }
 
 /** The bot's webhooks as `orca webhooks list` gives them. */
-export async function listWebhooks(sys: Sys, botName: string): Promise<WebhookInfo> {
-  const r = await orcaCli(sys, ['webhooks', 'list', '--bot', botName], 20000)
+async function hooksForBot(sys: Sys, botId: string) {
+  const r = await orcaCli(sys, ['webhooks', 'list', '--bot', botId], 20000)
+  const raw = r.ok ? (r.result as { hooks?: unknown } | null)?.hooks : null
+  const hooks = Array.isArray(raw) ? (raw as Record<string, unknown>[]) : []
+  return { r, hooks }
+}
+
+export async function listWebhooks(sys: Sys, botId: string): Promise<WebhookInfo> {
+  const { r, hooks } = await hooksForBot(sys, botId)
   if (!r.ok) return { available: false, hooks: [], error: r.error }
-  const raw = (r.result as { hooks?: unknown } | null)?.hooks
-  const hooks: WebhookHook[] = Array.isArray(raw)
-    ? raw.map((h: Record<string, unknown>) => {
-        const automation = h.automation as Record<string, unknown> | undefined
-        return {
-          id: str(h.hookId) ?? str(h.id) ?? '',
-          automation: str(h.automationName) ?? str(automation?.name) ?? str(h.name) ?? null,
-          state: str(h.state) ?? null
-        }
-      })
-    : []
-  return { available: true, hooks, error: null }
+  const shown: WebhookHook[] = hooks.map((h) => {
+    const automation = h.automation as Record<string, unknown> | undefined
+    return {
+      id: str(h.hookId) ?? str(h.id) ?? '',
+      automation: str(h.automationName) ?? str(automation?.name) ?? str(h.name) ?? null,
+      state: str(h.state) ?? null,
+      deletable: !!deletableAutomation(h, botId)
+    }
+  })
+  return { available: true, hooks: shown, error: null }
+}
+
+function deletableAutomation(hook: Record<string, unknown>, botId: string): string | undefined {
+  const id = str(hook.automationId)
+  return hook.botId === botId && hook.deletesAutomation === true && id && /^[A-Za-z0-9][\w-]*$/.test(id)
+    ? id
+    : undefined
+}
+
+/** Rechecks the exact bot, hook and dedicated automation before using Orca's public CLI. */
+export async function deleteWebhook(sys: Sys, botId: string, hookId: string, checkBinding: () => Promise<void>): Promise<void> {
+  const { r, hooks } = await hooksForBot(sys, botId)
+  if (!r.ok) throw new Error('Could not verify this bot’s Orca webhook. Refresh and try again.')
+  const matches = hooks.filter((h) => h.hookId === hookId)
+  if (matches.length !== 1) throw new Error('The webhook changed in Orca. Refresh and try again.')
+  const automationId = deletableAutomation(matches[0], botId)
+  if (!automationId) {
+    throw new Error('This webhook’s automation cannot be safely deleted here. Manage it in Orca.')
+  }
+  await checkBinding()
+  const removed = await orcaCli(sys, ['automations', 'remove', '--id', automationId], 20000, true)
+  if (!removed.ok) throw new Error('Orca did not confirm deletion. Refresh the webhook status before retrying.')
 }

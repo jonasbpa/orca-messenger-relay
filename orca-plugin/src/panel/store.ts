@@ -54,6 +54,9 @@ export type State = {
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
+  keepWebhook: boolean
+  removeHookId?: string | null
+  confirmWebhookId: string | null
   /** Replace was pressed on the saved signing secret: the paste box asks for the new one. */
   replaceSecret: boolean
   /** The bot's webhooks in Orca, asked when the Settings tab opens. */
@@ -87,6 +90,8 @@ export function initial(): State {
     asked: false,
     invites: {},
     confirmRemove: false,
+    keepWebhook: false,
+    confirmWebhookId: null,
     replaceSecret: false,
     hooks: { status: 'idle', info: null },
     now: Date.now()
@@ -540,16 +545,35 @@ export class Store {
   }
 
   /** Removes the relay the panel set up for this bot (after the owner confirmed). */
+  askRemove(): void {
+    const v = this.state.view
+    const webhook = v?.focus === 'bot' && v.link ? v.relay?.webhook : undefined
+    const removeHookId = webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
+    this.set({ confirmRemove: true, keepWebhook: false, removeHookId })
+  }
+
   async removeRelay(): Promise<boolean> {
     const bot = this.bot
     if (!bot) return false
+    const { keepWebhook, removeHookId } = this.state
     const ok = await this.act(
       'removeRelay',
-      () => this.bridge.request('relay.removeRelay', { botId: bot.id }, SLOW),
+      () => this.bridge.request('relay.removeRelay', { botId: bot.id, keepWebhook, expectedHookId: removeHookId }, SLOW),
       `The relay was removed from ${bot.name}.`
     )
-    this.set({ confirmRemove: false })
-    if (ok) this.set({ tab: 'home' })
+    if (ok && this.bot?.id === bot.id) this.set({ confirmRemove: false, tab: 'home' })
+    return ok
+  }
+
+  async deleteWebhook(): Promise<boolean> {
+    const bot = this.bot
+    const hookId = this.state.confirmWebhookId
+    if (!bot || !hookId) return false
+    const ok = await this.act('deleteWebhook', () => this.bridge.request('relay.deleteWebhook', { botId: bot.id, hookId }, SLOW), 'Webhook automation deleted.')
+    if (this.bot?.id === bot.id) {
+      this.set({ confirmWebhookId: null })
+      await this.loadWebhooks()
+    }
     return ok
   }
 

@@ -32,6 +32,8 @@ test('a running relay without a connected channel or a webhook is setup still to
   const off = relayInfo([telegram({ enabled: false })])
   assert.deepEqual(relayHealth(off), { bot: 'Nova', state: 'setup', missing: ['no channel'] })
   assert.deepEqual(relayHealth(relayInfo([telegram()])), { bot: 'Nova', state: 'healthy' })
+  assert.deepEqual(relayHealth(relayInfo([telegram({ state: 'starting' })])), { bot: 'Nova', state: 'starting' })
+  assert.equal(statusItem([{ bot: 'Nova', state: 'starting' }]).tooltip, 'Nova: starting channels')
   assert.deepEqual(relayHealth(relayInfo([telegram({ state: 'error' })])), { bot: 'Nova', state: 'issues', connectors: ['telegram'] })
   const item = statusItem([relayHealth(none)])
   assert.equal(item.tone, 'warning')

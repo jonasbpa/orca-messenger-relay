@@ -72,7 +72,7 @@ export type RelayInfo = {
   connectors: Connector[]
   /** Relay-wide behavior; `envManaged` names the RELAY_* variables that decide instead. */
   settings: RelaySettings
-  webhook: { configured: boolean; lastAttempt: string | null; lastDelivered: boolean | null }
+  webhook: { configured: boolean; orcaHookId?: string | null; lastAttempt: string | null; lastDelivered: boolean | null }
   /** How messages reach the bot: its webhook, or (no webhook yet) the outbox the plugin hands
    *  over as agent mail; older relays leave it out. */
   delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }
@@ -120,7 +120,7 @@ export type Pairing = {
 }
 
 /** A webhook of the bot in Orca, as `orca webhooks list` names it. */
-export type WebhookHook = { id: string; automation: string | null; state: string | null }
+export type WebhookHook = { id: string; automation: string | null; state: string | null; deletable: boolean }
 
 /** The bot's webhooks in Orca; `available` is false when Orca's CLI could not be asked. */
 export type WebhookInfo = { available: boolean; hooks: WebhookHook[]; error: string | null }
@@ -151,6 +151,7 @@ export type SettingsEdit = {
   orcaBotId?: string
   botName?: string
   webhookUrl?: string
+  clearOrcaHook?: string
   /** The signing secret Orca made for the webhook (`whsec_...`); `''` removes it. */
   webhookSigningKey?: string
 }
@@ -203,8 +204,9 @@ declare module 'orca' {
     'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
     /** The selected bot's webhooks in Orca (`orca webhooks list`). */
     'relay.webhooks': { input: BotInput; output: WebhookInfo }
+    'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View }
     /** Removes the relay the panel set up for the selected bot: service, config and data. */
-    'relay.removeRelay': { input: BotInput; output: View }
+    'relay.removeRelay': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View }
     /** Sends a test message through the path messages take now. */
     'relay.test': { input: BotInput; output: { via: string } }
     /** A one-time invite for a channel. */
