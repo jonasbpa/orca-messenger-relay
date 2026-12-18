@@ -415,6 +415,13 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
   // A review is used once.
   await assert.rejects(worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: again.reviewId, trusted: true }, panel),
     /confirm that you trust it/)
+  // The agent prompt never runs an approved build that no longer matches its digest.
+  sys.files.set(running, 'tampered build')
+  const runs = sys.runs.length
+  const inspected = await worker.request('relay.transcriptionHost', { botId: BOT.id })
+  assert.equal(inspected.agent?.program, running)
+  assert.equal(inspected.agent?.cli, false)
+  assert.equal(sys.runs.slice(runs).some((r) => r.program === running), false)
 })
 
 test('the transcription host names this bot\'s relay program and whether it can set transcription up', async () => {

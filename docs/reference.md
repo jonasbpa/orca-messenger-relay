@@ -328,7 +328,7 @@ orca-relay import --from-dir <old data dir> --env <old .env> --to <new state dir
 orca-relay conformance --builtin telegram | -- <connector command>
 ```
 
-They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the bot of `--bot`, else of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. `orca-relay paths` reports `features.transcriptionCli` when the command is there. The Windows scripts of the previous relay (`scripts\relay-send.ps1`, `scripts\relay-history.ps1`) keep working against the same API.
+They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the relay linked to the bot of `--bot`, and only that one; else the bot of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. `orca-relay paths` reports `features.transcriptionCli` when the command is there. The Windows scripts of the previous relay (`scripts\relay-send.ps1`, `scripts\relay-history.ps1`) keep working against the same API.
 
 ## Configuration
 

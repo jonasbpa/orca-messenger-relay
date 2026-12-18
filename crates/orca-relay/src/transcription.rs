@@ -90,8 +90,18 @@ fn http() -> anyhow::Result<reqwest::Client> {
 fn find(bot: Option<&str>) -> anyhow::Result<Found> {
     let dir = setup::discovery_dir().ok_or_else(|| anyhow::anyhow!("no user data folder"))?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let bot = bot.map(String::from).or_else(|| bot_id(&cwd));
-    pick(&instances(&dir), bot.as_deref()).map_err(|e| anyhow::anyhow!(e))
+    choose(&instances(&dir), bot, bot_id(&cwd).as_deref())
+}
+
+/// The relay to change. A bot named with `--bot` must be the one the relay is linked to: this
+/// command restarts the relay, so it never falls back to another (or an unlinked) relay.
+fn choose(found: &[Found], explicit: Option<&str>, folder: Option<&str>) -> anyhow::Result<Found> {
+    match explicit {
+        Some(bot) => found.iter().find(|f| f.orca_bot_id.as_deref() == Some(bot)).cloned().ok_or_else(|| {
+            anyhow::anyhow!("no orca-relay on this computer is linked to bot {bot}: link one in Orca's Messenger Relay panel")
+        }),
+        None => pick(found, folder).map_err(|e| anyhow::anyhow!(e)),
+    }
 }
 
 async fn current(relay: &Found) -> anyhow::Result<Value> {
@@ -192,6 +202,22 @@ mod tests {
             edit_body(&SetArgs { disable: true, ..SetArgs::default() }).unwrap()["transcription"],
             json!({"enabled": false})
         );
+    }
+
+    #[test]
+    fn a_named_bot_only_matches_its_own_relay() {
+        let relay = |bot: Option<&str>, port: u16| Found {
+            url: format!("http://127.0.0.1:{port}"),
+            token: "t".into(),
+            orca_bot_id: bot.map(String::from),
+        };
+        let unlinked = [relay(None, 7780)];
+        assert!(choose(&unlinked, Some("bot-1"), None).is_err());
+        assert_eq!(choose(&unlinked, None, None).unwrap().url, "http://127.0.0.1:7780");
+        let two = [relay(Some("bot-2"), 7780), relay(Some("bot-1"), 7781)];
+        assert_eq!(choose(&two, Some("bot-1"), Some("bot-2")).unwrap().url, "http://127.0.0.1:7781");
+        assert!(choose(&two, Some("bot-3"), None).is_err());
+        assert_eq!(choose(&two, None, Some("bot-2")).unwrap().url, "http://127.0.0.1:7780");
     }
 
     #[test]

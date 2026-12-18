@@ -527,7 +527,10 @@ class Relays {
   async agentContext(botId: string, instance: Instance) {
     const managed = (await this.managed())[botId]
     const program = this.supervisor.binaryFor(botId, instance.pid ?? 0) ?? managed?.binary ?? await findBinary(deps.sys)
-    const info = program ? await binaryInfo(deps.sys, program) : null
+    // An approved local build runs only while it still matches its digest.
+    const approved = !program || !managed?.binarySha256 || !samePath(program, managed.binary) ||
+      await verifyLocalBinary(deps.sys, program, managed.binarySha256).then(() => true, () => false)
+    const info = program && approved ? await binaryInfo(deps.sys, program) : null
     return { program: program ?? null, cli: !!info?.transcriptionCli, platform: deps.sys.platform, configFile: instance.configFile ?? null }
   }
 
@@ -790,7 +793,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { transcription, instance } = await relays.localTranscription(botId)
     const [host, agent] = await Promise.all([
       inspectTranscription(deps.sys, transcription, directory),
-      instance ? relays.agentContext(botId, instance) : undefined
+      // The agent prompt is optional: its context never blocks the host check.
+      instance ? relays.agentContext(botId, instance).catch(() => undefined) : undefined
     ])
     return agent ? { ...host, agent } : host
   })
