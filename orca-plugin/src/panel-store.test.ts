@@ -229,3 +229,23 @@ test('a local relay build is reviewed, then used only after the owner trusts it'
   assert.equal(s.state.trustLocalBuild, false)
   assert.equal(s.state.toast?.text, 'Nova’s relay is running on the selected build.')
 })
+
+test('the transcription prompt for an agent is copied, or the panel says it could not be', async () => {
+  const copied: string[] = []
+  let allow = true
+  const s = new Store({
+    request: async () => linked([]),
+    copy: async (text) => {
+      if (!allow) return false
+      copied.push(text)
+      return true
+    }
+  })
+  await s.refresh()
+  assert.ok(await s.copyAgentPrompt('set it up'))
+  assert.deepEqual(copied, ['set it up'])
+  assert.equal(s.state.toast?.text, 'Prompt copied: paste it into Nova’s chat or another agent.')
+  allow = false
+  assert.equal(await s.copyAgentPrompt('again'), false)
+  assert.equal(s.state.toast?.tone, 'danger')
+})

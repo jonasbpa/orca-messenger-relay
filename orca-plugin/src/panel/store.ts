@@ -502,6 +502,15 @@ export class Store {
     return this.act(key, () => this.bridge.request('relay.saveSettings', { botId: bot.id, ...edit }, SLOW), done)
   }
 
+  /** Copies a prompt for an agent; true when it is on the clipboard. */
+  async copyAgentPrompt(text: string): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return false
+    const ok = (await this.bridge.copy?.(text)) ?? false
+    this.toast(ok ? 'success' : 'danger', ok ? `Prompt copied: paste it into ${bot.name}’s chat or another agent.` : 'Could not copy the prompt.')
+    return ok
+  }
+
   transcriptionRequest(name: string, botId: string, input: Record<string, string> = {}): Promise<unknown> {
     if (this.bot?.id !== botId) return Promise.reject(new Error('Another bot is selected.'))
     return this.bridge.request(name, { botId, ...input }, SLOW)

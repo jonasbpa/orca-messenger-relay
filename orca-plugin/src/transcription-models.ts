@@ -68,3 +68,8 @@ export function recommendWhisper(
 export function modelFilename(id: ModelId): string {
   return `ggml-${id}.bin`
 }
+
+/** The pinned upstream URL of a catalog model. */
+export function modelUrl(id: ModelId): string {
+  return `https://huggingface.co/ggerganov/whisper.cpp/resolve/${MODEL_REVISION}/${modelFilename(id)}`
+}

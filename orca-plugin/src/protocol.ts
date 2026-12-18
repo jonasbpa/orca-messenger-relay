@@ -97,7 +97,13 @@ export type TranscriptionInfo = {
 }
 
 export type TranscriptionEdit = { enabled?: boolean; ffmpeg?: string; whisper?: string; model?: string; language?: string }
-export type TranscriptionHost = { hardware: WhisperHardware; files: ModelFile[]; directory: string }
+export type TranscriptionHost = {
+  hardware: WhisperHardware
+  files: ModelFile[]
+  directory: string
+  /** For the agent prompt: the relay program of this bot, whether it has `orca-relay transcription`, and the OS. */
+  agent?: { program: string | null; cli: boolean; platform: string; configFile: string | null }
+}
 export type LocalRelayBuild = { path: string; sha256: string; reviewId: string }
 
 /** How a relay the plugin set up runs: as a logon service, or inside Orca (started by the plugin). */

@@ -4,7 +4,7 @@ import { link, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, stat
 import { freemem, tmpdir } from 'node:os'
 import type { TranscriptionInfo } from './protocol'
 import { pathsOf, relayPaths, type Sys } from './system'
-import { MODEL_DISK_RESERVE, MODEL_REVISION, modelFilename, WHISPER_MODELS, type ModelFile, type WhisperHardware } from './transcription-models'
+import { MODEL_DISK_RESERVE, modelFilename, modelUrl, WHISPER_MODELS, type ModelFile, type WhisperHardware } from './transcription-models'
 
 export type ModelDownload = { status: 'idle' } | { status: 'downloading'; received: number; total: number } |
   { status: 'ready'; path: string } | { status: 'error'; message: string }
@@ -200,7 +200,7 @@ export async function downloadWhisperModel(
     const part = join(staging, name)
     const file = await open(part, 'wx', 0o600)
     try {
-      const response = await sys.fetch(`https://huggingface.co/ggerganov/whisper.cpp/resolve/${MODEL_REVISION}/${name}`, {
+      const response = await sys.fetch(modelUrl(model.id), {
         signal: AbortSignal.any([signal, AbortSignal.timeout(45 * 60_000)])
       })
       await writeVerifiedModel(response, file, model, signal, progress)

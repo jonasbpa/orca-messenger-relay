@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { follow } from './events'
 import {
+  binaryInfo,
   binaryVersion,
   createRelay,
   findBinary,
@@ -519,7 +520,15 @@ class Relays {
     }
     const { transcription, editable } = await connectors(deps.sys.fetch, reach.url, reach.token)
     if (!transcription) throw new RelayError('Update this relay to manage transcription.', 'conflict')
-    return { transcription, editable }
+    return { transcription, editable, bot, instance: reach.instance }
+  }
+
+  /** What an agent needs to finish the setup on this machine: the relay program it can run. */
+  async agentContext(botId: string, instance: Instance) {
+    const managed = (await this.managed())[botId]
+    const program = this.supervisor.binaryFor(botId, instance.pid ?? 0) ?? managed?.binary ?? await findBinary(deps.sys)
+    const info = program ? await binaryInfo(deps.sys, program) : null
+    return { program: program ?? null, cli: !!info?.transcriptionCli, platform: deps.sys.platform, configFile: instance.configFile ?? null }
   }
 
   modelDownload(botId: string): ModelDownload {
@@ -778,8 +787,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('relay.transcriptionHost', async ({ botId, directory }) => {
-    const { transcription } = await relays.localTranscription(botId)
-    return inspectTranscription(deps.sys, transcription, directory)
+    const { transcription, instance } = await relays.localTranscription(botId)
+    const [host, agent] = await Promise.all([
+      inspectTranscription(deps.sys, transcription, directory),
+      instance ? relays.agentContext(botId, instance) : undefined
+    ])
+    return agent ? { ...host, agent } : host
   })
   orca.panels.handle('relay.transcriptionAcceleration', async ({ botId }) => {
     const { transcription } = await relays.localTranscription(botId)

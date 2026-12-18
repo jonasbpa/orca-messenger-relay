@@ -79,13 +79,13 @@ export async function binaryVersion(sys: Sys, bin: string): Promise<string | nul
   return (await binaryInfo(sys, bin))?.version ?? null
 }
 
-async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean } | null> {
+export async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean; transcriptionCli: boolean } | null> {
   const r = await sys.run(bin, ['paths'], 10000)
   if (r.code !== 0) return null
   try {
-    const v = JSON.parse(r.stdout) as { version?: unknown; features?: { transcriptionSetup?: unknown } }
+    const v = JSON.parse(r.stdout) as { version?: unknown; features?: { transcriptionSetup?: unknown; transcriptionCli?: unknown } }
     return typeof v.version === 'string'
-      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true }
+      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true, transcriptionCli: v.features?.transcriptionCli === true }
       : null
   } catch {
     return null

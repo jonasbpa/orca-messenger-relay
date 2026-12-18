@@ -250,7 +250,7 @@ docker exec orca-relay orca-relay status
 
 ### Local voice transcription
 
-The Messenger Relay panel offers optional transcription in Settings. On the relay machine, install [FFmpeg](https://ffmpeg.org/download.html) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases). For a local relay, reuse a GGML model already on disk or explicitly download a verified model to your chosen folder. Select **Save transcription** when the files are ready.
+The Messenger Relay panel offers optional transcription in Settings. On the relay machine, install [FFmpeg](https://ffmpeg.org/download.html) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases). For a local relay, the panel recommends a model for the host and **Download and turn on** fetches it (SHA-256 checked) and turns transcription on; other models, paths and the language are under **Advanced**. **Copy prompt for an agent** copies instructions with the same recommendation for an agent (such as the bot itself) to install the programs, download the model and finish with `orca-relay transcription set ... --enable` (see [the command line](reference.md#the-command-line)).
 
 For a remote relay or container, set the paths as seen by that relay's process:
 

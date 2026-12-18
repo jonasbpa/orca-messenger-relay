@@ -417,6 +417,23 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
     /confirm that you trust it/)
 })
 
+test('the transcription host names this bot\'s relay program and whether it can set transcription up', async () => {
+  const { relay, sys } = setUp()
+  relay.info.transcription = { enabled: null, ready: false, ffmpegFound: false, whisperFound: false, modelFound: false, language: 'auto', cpuThreads: 4 }
+  const shared = '/home/u/.local/share/orca-relay/bin/orca-relay'
+  sys.files.set(shared, 'program')
+  startsRelays(sys, BOT.id)
+  const worker = await mount(host('bot'))
+  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  const before = await worker.request('relay.transcriptionHost', { botId: BOT.id })
+  assert.deepEqual(before.agent && { ...before.agent, configFile: null }, { program: shared, cli: false, platform: 'linux', configFile: null })
+  assert.ok(before.agent?.configFile?.endsWith('relay.toml'))
+  sys.answers.set('paths', { code: 0, stdout: JSON.stringify({ version: '0.3.0', features: { transcriptionSetup: true, transcriptionCli: true } }), stderr: '' })
+  const after = await worker.request('relay.transcriptionHost', { botId: BOT.id })
+  assert.equal(after.agent?.cli, true)
+  assert.equal(JSON.stringify(after).includes(ADMIN), false)
+})
+
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
   const { relay } = setUp()
   const h = host('bot')
