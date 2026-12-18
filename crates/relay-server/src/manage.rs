@@ -494,6 +494,23 @@ pub struct SettingsEdit {
     pub webhook_signing_key: Option<String>,
     /// Clears a bound Orca webhook only if its ID still matches the confirmation.
     pub clear_orca_hook: Option<String>,
+    pub transcription: Option<TranscriptionEdit>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct TranscriptionEdit {
+    pub enabled: Option<bool>,
+    pub ffmpeg: Option<String>,
+    pub whisper: Option<String>,
+    pub model: Option<String>,
+    pub language: Option<String>,
+}
+
+impl TranscriptionEdit {
+    pub fn changes_paths(&self) -> bool {
+        self.ffmpeg.is_some() || self.whisper.is_some() || self.model.is_some()
+    }
 }
 
 /// Orca's copied URL ends in /hooks/<public hook ID>/<private key>.
@@ -537,6 +554,21 @@ fn clearing_webhook_checks_the_bound_orca_hook_without_disclosing_the_key() {
     assert!(!cleared.contains("signing_key"));
 }
 
+#[cfg(test)]
+#[test]
+fn opting_out_preserves_existing_transcription_files_and_language() {
+    let source = "[transcription]\nmodel = \"models/current.bin\"\nlanguage = \"pt\"\necho = false\n";
+    let edit = SettingsEdit {
+        transcription: Some(TranscriptionEdit { enabled: Some(false), ..TranscriptionEdit::default() }),
+        ..SettingsEdit::default()
+    };
+    let next: toml::Table = toml::from_str(&apply_settings(source, &edit).unwrap()).unwrap();
+    assert_eq!(next["transcription"]["enabled"].as_bool(), Some(false));
+    assert_eq!(next["transcription"]["model"].as_str(), Some("models/current.bin"));
+    assert_eq!(next["transcription"]["language"].as_str(), Some("pt"));
+    assert_eq!(next["transcription"]["echo"].as_bool(), Some(false));
+}
+
 /// Longest quiet time the API sets (the cap, `max_wait_ms`, is raised to it when lower).
 pub const MAX_QUIET_MS: u64 = 120_000;
 
@@ -577,6 +609,31 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
     }
     if let Some(echo) = edit.echo {
         set_in(&mut doc, "transcription", "echo", echo.into())?;
+    }
+    if let Some(t) = &edit.transcription {
+        if let Some(enabled) = t.enabled {
+            set_in(&mut doc, "transcription", "enabled", enabled.into())?;
+        }
+        for (key, path) in [("ffmpeg", &t.ffmpeg), ("whisper", &t.whisper), ("model", &t.model)] {
+            if let Some(path) = path {
+                let path = path.trim();
+                if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
+                    return Err(invalid(format!("transcription {key}: enter an absolute file path")));
+                }
+                set_in(&mut doc, "transcription", key, path.into())?;
+            }
+        }
+        if let Some(language) = &t.language {
+            let language = language.trim().to_ascii_lowercase();
+            if !(language == "auto"
+                || ((2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())))
+            {
+                return Err(invalid(
+                    "transcription language: use auto or a two- or three-letter language code",
+                ));
+            }
+            set_in(&mut doc, "transcription", "language", language.into())?;
+        }
     }
     if let Some(id) = &edit.orca_bot_id {
         let id = id.trim();
@@ -643,8 +700,14 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
             "this relay runs without a relay.toml; its settings come from RELAY_* variables".into(),
         )
     })?;
+    let trans = edit.transcription.as_ref();
     for (key, asked) in [
         ("RELAY_TRANSCRIPT_ECHO", edit.echo.is_some()),
+        ("RELAY_TRANSCRIPTION_ENABLED", trans.is_some_and(|t| t.enabled.is_some())),
+        ("RELAY_FFMPEG_BIN", trans.is_some_and(|t| t.ffmpeg.is_some())),
+        ("RELAY_WHISPER_BIN", trans.is_some_and(|t| t.whisper.is_some())),
+        ("RELAY_WHISPER_MODEL", trans.is_some_and(|t| t.model.is_some())),
+        ("RELAY_WHISPER_LANG", trans.is_some_and(|t| t.language.is_some())),
         ("RELAY_DEBOUNCE_MS", edit.quiet_ms.is_some()),
         ("RELAY_BOT_NAME", edit.bot_name.is_some()),
         ("RELAY_WEBHOOK_URL", edit.webhook_url.is_some() || edit.clear_orca_hook.is_some()),
@@ -664,10 +727,29 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
     let text = std::fs::read_to_string(file)
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
     let next = apply_settings(&text, edit)?;
-    config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
+    let parsed = config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
         let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
         EditError::Invalid(e)
     })?;
+    if let Some(t) = trans {
+        if t.changes_paths()
+            && [&t.ffmpeg, &t.whisper, &t.model]
+                .into_iter()
+                .flatten()
+                .any(|path| !Path::new(path.trim()).is_file())
+        {
+            return Err(invalid("A selected transcription file does not exist on the relay host"));
+        }
+        if let Some(model) = &t.model {
+            crate::transcriber::validate_model(Path::new(model.trim())).map_err(invalid)?;
+        }
+        if t.enabled == Some(true) {
+            let check = crate::transcriber::Transcriber::new(parsed.transcription, parsed.inbox_dir);
+            if check.unavailable().is_some() {
+                return Err(invalid("Transcription needs FFmpeg, whisper-cli, and a readable Whisper model"));
+            }
+        }
+    }
     write_private(file, &next)
         .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
 }

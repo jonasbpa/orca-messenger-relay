@@ -160,7 +160,9 @@ impl Core {
         let mut payload = to_payload(channel, message, &self.config.inbox_dir, stored.as_ref());
         self.decorate(&mut payload);
         let path = payload.attachments.first().map(|a| a.path.clone());
-        if let (MessageKind::Audio, Some(path)) = (message.kind, path) {
+        if let (MessageKind::Audio, Some(path)) = (message.kind, path)
+            && self.config.transcription.enabled()
+        {
             let (transcript, error) = match self.transcriber.unavailable() {
                 Some(problem) => (None, Some(problem)),
                 None => {
@@ -199,8 +201,11 @@ impl Core {
         let mut payload = to_payload(channel, message, &self.config.inbox_dir, stored.as_ref());
         self.decorate(&mut payload);
         if payload.media_error.is_none() {
-            let what =
-                if message.kind == MessageKind::Audio { "not transcribed" } else { "media not processed" };
+            let what = if message.kind == MessageKind::Audio && self.config.transcription.enabled() {
+                "not transcribed"
+            } else {
+                "media not processed"
+            };
             payload.media_error = Some(format!("{what}: {reason}"));
             payload.media_error_late = true;
         }

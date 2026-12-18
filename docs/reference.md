@@ -129,6 +129,8 @@ Taps and votes are not replayed after a crash: the answer is stored before it is
 
 Voice notes are transcribed with ffmpeg + whisper.cpp. A configured path that no longer exists falls back to `ffmpeg` / `whisper-cli` on PATH with a WARN. When transcription is unavailable or fails, the message is still forwarded with the audio attachment and `mediaError: "not transcribed: <why>"`. Unless `RELAY_TRANSCRIPT_ECHO=false`, the relay replies to the voice note with `🎙️ <transcript>` (or `⚠️ Voice note not transcribed: <why>`), kept in the history with `from: "relay"`. A voice note replayed after a restart is not echoed again.
 
+With `[transcription] enabled = false` (or `RELAY_TRANSCRIPTION_ENABLED=false`), the relay forwards voice attachments without attempting transcription or sending a transcription warning. An omitted setting preserves legacy behavior. The plugin's **Skip** action persists the off setting for that bot's relay.
+
 Delivery is retried with backoff (1 s up to 1 min, about 2 min in total) on network errors, 5xx, 408, 425 and 429. If it still fails, the sender gets a short "<bot name> did not receive this message" notice. A message ID seen twice is forwarded once.
 
 ## Outbound: the API
@@ -148,7 +150,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
 | `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, autoLeave?, autoLeaveMinutes?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
 | `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
-| `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?, clearOrcaHook? }` | `{ ok, restarting }`, likewise |
+| `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?, clearOrcaHook?, transcription? }` | `{ ok, restarting }`, likewise |
 | `POST /v1/connectors/{id}/invites` | admin token only; `{ hours? }` (1 to 720, default 24) | `{ ok, code, invite, link?, qr? }`: a one-time code, a Telegram or WhatsApp link when the account is known, and the link's QR code (see [Requests and invites](#requests-and-invites)) |
 | `DELETE /v1/connectors/{id}/invites/{invite}` | admin token only | `{ ok }`: revokes an open invite by the `id` `GET /v1/connectors` lists |
 | `PUT /v1/connectors/{id}/requests` | admin token only; `{ kind, id, ignored?, forget? }` | `{ ok }`: ignores a request (`ignored: false` takes it back) or forgets it |
@@ -244,6 +246,8 @@ The built-in Telegram connector also tries to look up an existing allowed privat
 - `groups`, `allowedGroups` (the whole list) and `groupSenders`: see [Groups](#inbound-the-webhook).
 
 `PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set; `webhookSigningKey: ""` removes the secret, and a new one replaces a `signing_key_file`). A setting decided by a `RELAY_*` variable is refused with `409`.
+
+`GET /v1/connectors` can report transcription readiness, effective enablement (`null` for legacy configs), language, and which components are available. The local session also receives resolved FFmpeg, Whisper and model paths. `PUT /v1/settings` accepts `transcription: { enabled?, language?, ffmpeg?, whisper?, model? }`. Remote admins can change enablement or language for components configured on their relay host. File paths require that relay's local session token and must be absolute.
 
 `GET /v1/events` streams changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line. Events include connector state (`{"type":"connector","id","state","detail","pairing","started"}`), webhook delivery (`{"type":"webhook","delivered","at"}`), group details (`{"type":"group","connector","id"}`), allowlisted contact details (`{"type":"contact","connector"}`), missed events (`{"type":"lagged","missed"}`), and shutdown (`{"type":"stopping","restart"}`). After a restart, a local relay has a new session token. A comment line every 15 s keeps the connection open.
 
@@ -343,6 +347,7 @@ They print the relay's JSON answer and exit 1 on failure. The Windows scripts of
 | `RELAY_ALLOWED_NUMBERS` / `RELAY_WHATSAPP_ENABLED` | (none) / on | WhatsApp numbers allowed to talk (setting them enables WhatsApp); `false` turns it off. |
 | `RELAY_WHATSAPP_CONNECTOR` / `RELAY_WA_DB` | `whatsmeow` | `whatsmeow`, `whatsapp-rust` or a command; the whatsmeow session file. |
 | `RELAY_FFMPEG_BIN` / `RELAY_WHISPER_BIN` / `RELAY_WHISPER_MODEL` / `RELAY_WHISPER_LANG` | `ffmpeg` / (none) / (none) / `auto` | Transcription. |
+| `RELAY_TRANSCRIPTION_ENABLED` | unset (legacy) | Set `false` to skip local transcription or `true` to enable it explicitly. |
 | `RELAY_TRANSCRIPT_ECHO` | `true` | Reply to each voice note with its transcript. |
 | `RELAY_PUBLIC_URL` / `RELAY_TLS_CERT` / `RELAY_TLS_KEY` | (none) | Relay on another machine: attachment URLs and built-in HTTPS. |
 | `RELAY_RESTRICT_FILES` / `RELAY_SEND_DIRS` | off loopback or with `RELAY_PUBLIC_URL`: `true` / (none) | Bots send only uploads, received files and these folders. |

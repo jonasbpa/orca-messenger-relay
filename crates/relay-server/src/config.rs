@@ -100,12 +100,20 @@ pub struct DebounceConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionConfig {
+    /// Missing in legacy configs, which keep trying to transcribe.
+    pub enabled: Option<bool>,
     pub ffmpeg: String,
     pub whisper: Option<String>,
     pub model: Option<String>,
     pub language: String,
     /// Echo each voice note's transcript (or a failure notice) back to the owner.
     pub echo: bool,
+}
+
+impl TranscriptionConfig {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,6 +280,7 @@ struct FileDebounce {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct FileTranscription {
+    enabled: Option<bool>,
     ffmpeg: Option<String>,
     whisper: Option<String>,
     model: Option<String>,
@@ -557,6 +566,7 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
     };
 
     let transcription = TranscriptionConfig {
+        enabled: env_flag(env, "RELAY_TRANSCRIPTION_ENABLED", &mut errors).or(fc.transcription.enabled),
         ffmpeg: tool_path(
             cwd,
             env_str(env, "RELAY_FFMPEG_BIN").or(fc.transcription.ffmpeg).unwrap_or_else(|| "ffmpeg".into()),
@@ -694,7 +704,12 @@ const TELEGRAM_ENV: [&str; 4] = [
     "RELAY_TELEGRAM_API_URL",
 ];
 /// Variables of the relay-wide settings the API edits (`PUT /v1/settings`).
-pub const BEHAVIOR_ENV: [&str; 6] = [
+pub const BEHAVIOR_ENV: [&str; 11] = [
+    "RELAY_TRANSCRIPTION_ENABLED",
+    "RELAY_FFMPEG_BIN",
+    "RELAY_WHISPER_BIN",
+    "RELAY_WHISPER_MODEL",
+    "RELAY_WHISPER_LANG",
     "RELAY_TRANSCRIPT_ECHO",
     "RELAY_DEBOUNCE_MS",
     "RELAY_BOT_NAME",
@@ -911,6 +926,7 @@ impl Config {
                 "answerMaxWaitMs": self.debounce.answer_max_wait_ms,
             },
             "transcription": {
+                "enabled": self.transcription.enabled(),
                 "ffmpeg": self.transcription.ffmpeg,
                 "whisper": self.transcription.whisper,
                 "model": self.transcription.model,

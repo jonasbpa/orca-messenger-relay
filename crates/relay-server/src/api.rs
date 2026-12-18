@@ -468,6 +468,7 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
         "readOnly": read_only,
         "connectors": list,
         "settings": crate::manage::describe_settings(&core.config),
+        "transcription": core.transcriber.settings(session(&core, &headers)),
         "delivery": delivery(&core),
         "webhook": {
             "configured": core.config.webhook.url.is_some(),
@@ -580,9 +581,17 @@ async fn edit_settings(
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
-            None => bad("expected {echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?}"),
+            None => bad("expected {echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?, clearOrcaHook?, transcription?}"),
         }
     })?;
+    if edit.transcription.as_ref().is_some_and(crate::manage::TranscriptionEdit::changes_paths)
+        && !session(&core, &headers)
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Transcription paths can only be changed on the relay host.".into(),
+        ));
+    }
     let _one = core.edit_lock.lock().await;
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));

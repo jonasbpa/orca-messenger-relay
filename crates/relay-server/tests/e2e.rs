@@ -704,6 +704,30 @@ async fn a_replayed_voice_note_is_not_echoed_twice() {
     relay.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn skipping_transcription_keeps_voice_attachment_without_a_failure_or_echo() {
+    let relay = start_relay_with(
+        "transcription-off",
+        &[("RELAY_TRANSCRIPTION_ENABLED", "false"), ("RELAY_TRANSCRIPT_ECHO", "true")],
+    )
+    .await;
+    let path = relay.dir.join("inbox").join("fixture.oga");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"synthetic audio fixture").unwrap();
+    let mut message = inbound("skip-audio", "");
+    message.kind = MessageKind::Audio;
+    let mut media = relay_connector::Media::new("audio/ogg");
+    media.path = Some(path.to_string_lossy().into_owned());
+    message.media = Some(media);
+    relay.mock.sink().inbound(message).await.unwrap();
+    let calls = relay.wait_hook(1).await;
+    assert_eq!(calls[0].1["attachments"].as_array().unwrap().len(), 1);
+    assert!(calls[0].1["transcript"].is_null());
+    assert!(calls[0].1["mediaError"].is_null());
+    assert!(relay.mock.texts().is_empty());
+    relay.stop().await;
+}
+
 fn signing_key_fixture() -> String {
     format!("whsec_{}", STANDARD.encode(b"relay webhook e2e test key"))
 }
@@ -913,6 +937,16 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     assert!(!text.contains(BOT_TOKEN), "a secret went out");
     let list: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(list["editable"], true);
+    assert!(list["transcription"]["modelFound"].is_boolean());
+    assert!(list["transcription"].get("ffmpeg").is_none());
+    let res = client
+        .put(format!("{base}/v1/settings"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"transcription": {"whisper": "/fixture/whisper-cli"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 403);
     let tg = &list["connectors"][0];
     assert_eq!(tg["preset"], "telegram");
     assert_eq!(tg["allowed"], json!(["42"]));
