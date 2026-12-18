@@ -1,8 +1,9 @@
 // Relays on this machine: the ones running (their discovery files), the orca-relay program
 // (found, or downloaded from the project's releases and checked), and the relays the plugin
 // set up itself, run either as a logon service or inside Orca by the worker.
+import { randomUUID } from 'node:crypto'
 import type { Bot, RelayMode } from './protocol'
-import { RelayError } from './relay'
+import { olderVersion, RelayError } from './relay'
 import { pathsOf, relayPaths, type Child, type Sys } from './system'
 
 const REPO = 'jonasbpa/orca-messenger-relay'
@@ -24,6 +25,8 @@ export type Managed = {
   configFile: string
   port: number
   mode: RelayMode
+  /** The verified program installed specifically for this relay. */
+  binary?: string
   /** The bot's name, for the status bar while the relay is not running. */
   botName?: string
   /** Stopped by the owner (not running is then expected, not a failure). */
@@ -71,11 +74,17 @@ export async function instances(sys: Sys): Promise<Instance[]> {
  * have it: the plugin needs the discovery file, named services and `init --orca-bot-id`.
  */
 export async function binaryVersion(sys: Sys, bin: string): Promise<string | null> {
+  return (await binaryInfo(sys, bin))?.version ?? null
+}
+
+async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean } | null> {
   const r = await sys.run(bin, ['paths'], 10000)
   if (r.code !== 0) return null
   try {
-    const v = JSON.parse(r.stdout) as { version?: unknown }
-    return typeof v.version === 'string' ? v.version : null
+    const v = JSON.parse(r.stdout) as { version?: unknown; features?: { transcriptionSetup?: unknown } }
+    return typeof v.version === 'string'
+      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true }
+      : null
   } catch {
     return null
   }
@@ -113,6 +122,37 @@ export function releaseTarget(platform: string, arch: string): { target: string;
 }
 
 type ReleaseAsset = { name: string; browser_download_url: string; digest?: string | null }
+type Release = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: ReleaseAsset[] }
+type Archive = { version: string; name: string; url: string; digest: string }
+
+/** The last release before the panel's compatibility API was 0.2.1. */
+export function supportsPanelRelease(version: string): boolean {
+  return /^\d+\.\d+\.\d+$/.test(version) && olderVersion('0.2.1', version)
+}
+
+function checkedArchive(sys: Sys, version: string, release: Release): Archive | null {
+  const target = releaseTarget(sys.platform, sys.arch)
+  if (!target) return null
+  const name = `orca-relay-${version}-${target.target}.${target.ext}`
+  const asset = release.assets?.find((candidate) => candidate.name === name)
+  const url = `https://github.com/${REPO}/releases/download/v${version}/${name}`
+  if (!asset?.digest || asset.browser_download_url !== url || !/^sha256:[0-9a-f]{64}$/i.test(asset.digest)) return null
+  return { version, name, url, digest: asset.digest.slice(7).toLowerCase() }
+}
+
+export async function relayUpgradeRelease(sys: Sys, running: string, plugin: string): Promise<Archive | null> {
+  if (!releaseTarget(sys.platform, sys.arch)) return null
+  const res = await sys.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(5000)
+  })
+  if (res.status === 404) return null
+  if (!res.ok) throw new RelayError(`Could not check published relay releases (HTTP ${res.status}).`)
+  const release = (await res.json()) as Release
+  const version = /^v(\d+\.\d+\.\d+)$/.exec(release.tag_name ?? '')?.[1]
+  if (!version || release.draft || release.prerelease || !supportsPanelRelease(version) ||
+      !olderVersion(running, version) || olderVersion(version, plugin)) return null
+  return checkedArchive(sys, version, release)
+}
 
 /**
  * Downloads orca-relay and the whatsmeow connector from the project's release `v<version>`,
@@ -121,7 +161,6 @@ type ReleaseAsset = { name: string; browser_download_url: string; digest?: strin
  * `orca-relay mcp` after Orca restarts).
  */
 export async function installBinary(sys: Sys, version: string): Promise<string> {
-  const { join } = pathsOf(sys)
   const t = releaseTarget(sys.platform, sys.arch)
   if (!t) throw new RelayError(`No orca-relay build for ${sys.platform} ${sys.arch}.`)
   const tag = `v${version}`
@@ -129,14 +168,24 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
     headers: { accept: 'application/vnd.github+json' }
   })
   if (!res.ok) throw new RelayError(`Could not read the release ${tag} (HTTP ${res.status}).`)
-  const release = (await res.json()) as { assets?: ReleaseAsset[] }
-  const name = `orca-relay-${version}-${t.target}.${t.ext}`
-  const asset = release.assets?.find((a) => a.name === name)
-  const expected = asset?.digest?.startsWith('sha256:') ? asset.digest.slice('sha256:'.length) : null
-  if (!asset || !expected) throw new RelayError(`The release ${tag} has no checked ${name}.`)
-  const file = await sys.download(asset.browser_download_url)
+  const release = (await res.json()) as Release
+  const archive = checkedArchive(sys, version, release)
+  if (!archive || release.draft || release.prerelease) {
+    throw new RelayError(`The release ${tag} has no verified production archive for this computer.`)
+  }
+  const bin = relayPaths(sys).binDir
+  const program = await unpackBinary(sys, archive, bin)
+  if (sys.platform === 'win32') await addToUserPath(sys, bin)
+  else await linkIntoLocalBin(sys, program)
+  return program
+}
+
+async function unpackBinary(sys: Sys, archive: Archive, bin: string): Promise<string> {
+  const { join } = pathsOf(sys)
+  const { url, digest, name } = archive
+  const file = await sys.download(url)
   try {
-    if (file.sha256.toLowerCase() !== expected.toLowerCase()) {
+    if (file.sha256.toLowerCase() !== digest) {
       throw new RelayError('The downloaded archive does not match its SHA-256: nothing was installed.')
     }
     const out = await sys.tempDir()
@@ -144,19 +193,32 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
       // tar reads .zip too on Windows 10 and later.
       const x = await sys.run('tar', ['-xf', file.path, '-C', out], 120000)
       if (x.code !== 0) throw new RelayError(`Could not unpack ${name}: ${x.stderr.trim()}`)
-      const bin = relayPaths(sys).binDir
       const folder = name.replace(/\.(zip|tar\.gz)$/, '')
       for (const program of ['orca-relay', 'whatsmeow-connector']) {
         await sys.copy(join(out, folder, exe(sys, program)), join(bin, exe(sys, program)))
       }
-      if (sys.platform === 'win32') await addToUserPath(sys, bin)
-      else await linkIntoLocalBin(sys, join(bin, 'orca-relay'))
       return join(bin, exe(sys, 'orca-relay'))
     } finally {
       await sys.remove(out)
     }
   } finally {
     await sys.remove(file.path)
+  }
+}
+
+/** A verified release in this relay's own data folder, with the shared program left alone. */
+export async function stageRelayUpgrade(sys: Sys, archive: Archive, dataDir: string): Promise<string> {
+  const folder = pathsOf(sys).join(dataDir, 'programs', `${archive.version}-${randomUUID()}`)
+  try {
+    const binary = await unpackBinary(sys, archive, folder)
+    const info = await binaryInfo(sys, binary)
+    if (info?.version !== archive.version || !info.transcriptionSetup) {
+      throw new RelayError('The published archive does not provide the required relay compatibility API.')
+    }
+    return binary
+  } catch (err) {
+    await sys.remove(folder).catch(() => undefined)
+    throw err
   }
 }
 
@@ -271,7 +333,8 @@ export async function stopRunning(sys: Sys, inst: Instance, port: number, waitMs
  * the worker closes the pipe or dies; started again (a few times) when they exit on their own.
  */
 export class Supervisor {
-  private children = new Map<string, { child: Child; stopping: boolean }>()
+  private children = new Map<string, { child: Child; stopping: boolean; binary: string }>()
+  private retrying = new Map<string, object>()
   /** When each bot's relay was started again after exiting on its own. */
   private restarts = new Map<string, number[]>()
   /** Set when the worker stops: no relay starts after that. */
@@ -287,11 +350,17 @@ export class Supervisor {
     return this.children.has(botId)
   }
 
+  binaryFor(botId: string, pid: number): string | null {
+    const entry = this.children.get(botId)
+    return entry && pid > 0 && entry.child.pid === pid && !entry.stopping ? entry.binary : null
+  }
+
   start(botId: string, bin: string, m: Managed): void {
     if (this.closed || this.children.has(botId)) return
+    this.retrying.delete(botId)
     const logFile = pathsOf(this.sys).join(relayPaths(this.sys).dataDir, 'bots', m.instance, 'logs', 'relay.log')
     const child = this.sys.start(bin, [...withConfig(m), 'run', '--exit-with-stdin', '--log-file', logFile])
-    const entry = { child, stopping: false }
+    const entry = { child, stopping: false, binary: bin }
     this.children.set(botId, entry)
     child.onExit((code) => {
       if (this.children.get(botId) !== entry) return
@@ -307,13 +376,17 @@ export class Supervisor {
       }
       this.restarts.set(botId, [...recent, now])
       this.log(`relay of bot ${botId} exited (code ${code}); starting it again`)
-      void this.sys.sleep(2000).then(() => this.start(botId, bin, m))
+      this.retrying.set(botId, entry)
+      void this.sys.sleep(2000).then(() => {
+        if (this.retrying.get(botId) === entry) this.start(botId, bin, m)
+      })
     })
     this.onChange()
   }
 
   /** Stops one relay: closes its input (it then stops as on Ctrl+C) and kills it if it lingers. */
   async stop(botId: string, graceMs = 1500): Promise<void> {
+    this.retrying.delete(botId)
     const entry = this.children.get(botId)
     if (!entry) return
     entry.stopping = true
@@ -321,13 +394,14 @@ export class Supervisor {
     entry.child.closeInput()
     const done = await Promise.race([exited, this.sys.sleep(graceMs).then(() => false)])
     if (!done) entry.child.kill()
-    this.children.delete(botId)
+    if (this.children.get(botId) === entry) this.children.delete(botId)
     this.onChange()
   }
 
   /** Every relay, within Orca's 2 s for a stopping worker. */
   async stopAll(): Promise<void> {
     this.closed = true
+    this.retrying.clear()
     await Promise.all([...this.children.keys()].map((id) => this.stop(id, 1500)))
   }
 }

@@ -45,7 +45,7 @@ function setUp(info = relayInfo([telegram()])) {
 function startsRelays(sys: FakeSys, botId: string) {
   sys.onStart = (child) => {
     const config = child.args[child.args.indexOf('--config') + 1]
-    discover(sys, 7781, ADMIN, botId, config)
+    discover(sys, 7781, ADMIN, botId, config, child.pid)
     // Closing its input stops it, and its discovery file goes away.
     const close = child.closeInput
     child.closeInput = () => {
@@ -84,7 +84,7 @@ test('a relay on this machine that serves the bot is found by itself, no token t
   const worker = await mount(host('bot'))
   const v = await worker.request('relay.view')
   assert.ok(v.focus === 'bot' && v.link)
-  assert.deepEqual(v.link, { url: 'http://127.0.0.1:7781', kind: 'local', mode: null, running: true })
+  assert.deepEqual(v.link, { url: 'http://127.0.0.1:7781', kind: 'local', mode: null, running: true, canUpgrade: false, upgradeNeeded: true })
   assert.equal(v.relay?.connectors[0].id, 'telegram')
   assert.ok(!JSON.stringify(v).includes(ADMIN))
   assert.ok(relay.calls.some((c) => c.path === '/v1/connectors' && c.auth === `Bearer ${ADMIN}`))
@@ -264,7 +264,7 @@ test('installs orca-relay only when the download matches its SHA-256', async () 
   sys.answers.set('which', { code: 1, stdout: '', stderr: '' })
   const asset = {
     name: 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
-    browser_download_url: 'https://github.com/x/releases/download/v0.3.0/orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
+    browser_download_url: 'https://github.com/jonasbpa/orca-messenger-relay/releases/download/v0.3.0/orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
     digest: `sha256:${'cd'.repeat(32)}`
   }
   sys.http.set('https://api.github.com/', async () => new Response(JSON.stringify({ assets: [asset] })))
@@ -278,6 +278,68 @@ test('installs orca-relay only when the download matches its SHA-256', async () 
   assert.ok(sys.runs.some((r) => r.program === 'tar'))
   assert.ok(sys.files.has('/home/u/.local/share/orca-relay/bin/orca-relay') && sys.files.has('/home/u/.local/share/orca-relay/bin/whatsmeow-connector'))
   assert.ok(v.focus === 'bot' && v.setup.binary === '/home/u/.local/share/orca-relay/bin/orca-relay')
+})
+
+test('upgrades only this supervised relay after verifying the published build and reconnect', async () => {
+  const { relay, sys } = setUp()
+  const shared = '/home/u/.local/share/orca-relay/bin/orca-relay'
+  sys.files.set(shared, 'legacy program')
+  const version = '0.3.1'
+  const name = `orca-relay-${version}-x86_64-unknown-linux-gnu.tar.gz`
+  const latest = {
+    tag_name: `v${version}`,
+    assets: [{ name, digest: `sha256:${'cd'.repeat(32)}`,
+      browser_download_url: `https://github.com/jonasbpa/orca-messenger-relay/releases/download/v${version}/${name}` }]
+  }
+  let published = false
+  sys.http.set('https://api.github.com/', async () => new Response(JSON.stringify(published ? latest : { tag_name: 'v0.2.1' })))
+  const fixture = { enabled: null, ready: false, ffmpegFound: false, whisperFound: false, modelFound: false, language: 'auto', cpuThreads: 4 }
+  const run = sys.run
+  sys.run = async (bin, args, timeout, env) =>
+    bin.includes('/programs/') && args[0] === 'paths'
+      ? { code: 0, stdout: JSON.stringify({ version, features: { transcriptionSetup: true } }), stderr: '' }
+      : run(bin, args, timeout, env)
+  const fetch = sys.fetch
+  sys.fetch = (url, init) =>
+    fetch(url, new Headers(init?.headers).get('authorization')?.startsWith('Bearer fixture-session-')
+      ? { ...init, headers: { authorization: `Bearer ${ADMIN}` } }
+      : init)
+  startsRelays(sys, BOT.id)
+  const firstStart = sys.onStart!
+  let compatible = false
+  let starts = 0
+  sys.onStart = (child) => {
+    firstStart(child)
+    const config = child.args[child.args.indexOf('--config') + 1]
+    if (++starts > 1) discover(sys, 7781, `fixture-session-${starts}`, BOT.id, config, child.pid)
+    if (!child.args[0].includes('/programs/')) {
+      relay.info.version = '0.2.1'
+      delete relay.info.transcription
+      return
+    }
+    relay.info.version = version
+    if (compatible) relay.info.transcription = fixture
+  }
+  const worker = await mount(host('bot'))
+  const old = await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  assert.ok(old.focus === 'bot' && old.link?.canUpgrade && old.link.upgradeNeeded)
+  assert.equal(await worker.request('relay.checkUpgrade', { botId: BOT.id }), null)
+  assert.equal(sys.children.length, 1)
+  published = true
+  assert.deepEqual(await worker.request('relay.checkUpgrade', { botId: BOT.id }), { version, running: '0.2.1' })
+  const update = () => worker.request('relay.upgrade', { botId: BOT.id, version, running: '0.2.1' })
+  await assert.rejects(update(), /does not match its SHA-256/)
+  assert.equal(sys.children[0].inputClosed, false)
+
+  sys.downloaded.sha256 = 'cd'.repeat(32)
+  await assert.rejects(update(), /previous relay is running again/)
+  assert.equal(sys.children.at(-1)?.args[0], shared)
+  compatible = true
+  const updated = await update()
+  assert.ok(updated.focus === 'bot' && updated.link && updated.relay?.version === version)
+  assert.equal(updated.link.upgradeNeeded, false)
+  assert.ok(sys.children.at(-1)?.args[0].includes('/bots/nova-bot1/programs/'))
+  assert.equal(sys.files.get(shared), 'legacy program')
 })
 
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {

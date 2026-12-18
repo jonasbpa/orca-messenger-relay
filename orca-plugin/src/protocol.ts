@@ -112,6 +112,9 @@ export type LinkInfo = {
   running: boolean
   /** A relay the panel set up, not running: stopped by the owner (else it failed to start). */
   stopped?: boolean
+  /** The worker owns this running process and can restart it by itself. */
+  canUpgrade?: boolean
+  upgradeNeeded?: boolean
 }
 
 /** What the panel needs to set a relay up for a bot. */
@@ -203,6 +206,8 @@ declare module 'orca' {
     'relay.view': { output: View }
     /** Downloads orca-relay (checked against its release's SHA-256) when it is missing. */
     'relay.install': { input: BotInput; output: View }
+    'relay.checkUpgrade': { input: BotInput; output: { version: string; running: string } | null }
+    'relay.upgrade': { input: BotInput & { version: string; running: string }; output: View }
     /** Sets up a new relay for the bot and starts it in the chosen mode. */
     'relay.create': { input: BotInput & { mode: RelayMode }; output: View }
     /** Links a relay running on this machine to the bot (no token typed). */

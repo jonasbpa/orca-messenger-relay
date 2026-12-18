@@ -98,9 +98,9 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
 }
 
 /** Writes the discovery file a running relay would write. */
-export function discover(sys: FakeSys, port: number, token: string, orcaBotId: string | null, configFile: string | null = null): void {
+export function discover(sys: FakeSys, port: number, token: string, orcaBotId: string | null, configFile: string | null = null, pid = 1): void {
   sys.files.set(
     `/disc/relay-${port}.json`,
-    JSON.stringify({ url: `http://127.0.0.1:${port}`, token, pid: 1, version: '0.3.0', botName: 'Demo', orcaBotId, configFile })
+    JSON.stringify({ url: `http://127.0.0.1:${port}`, token, pid, version: '0.3.0', botName: 'Demo', orcaBotId, configFile })
   )
 }

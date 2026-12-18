@@ -29,6 +29,7 @@ export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: num
 export type State = {
   view: View | null
   tab: TabId
+  relayUpgrade: { version: string; running: string } | null
   /** The action running now (its button shows a spinner; the others wait). */
   busy: string | null
   toast: Toast | null
@@ -73,6 +74,7 @@ export function initial(): State {
   return {
     view: null,
     tab: 'home',
+    relayUpgrade: null,
     busy: null,
     toast: null,
     drafts: {},
@@ -200,6 +202,31 @@ export class Store {
       () => this.bridge.request('relay.install', { botId: bot.id }, SLOW),
       update ? 'orca-relay updated.' : 'orca-relay installed.'
     )
+  }
+
+  async checkRelayUpgrade(): Promise<void> {
+    const bot = this.bot
+    if (!bot || this.state.busy) return
+    this.set({ busy: 'checkUpgrade', toast: null })
+    try {
+      const offer = await this.bridge.request('relay.checkUpgrade', { botId: bot.id }) as State['relayUpgrade']
+      if (this.bot?.id !== bot.id) return
+      if (offer) this.set({ relayUpgrade: offer })
+      else this.toast('info', 'No compatible verified release is published for this computer yet.')
+    } catch (err) {
+      if (this.bot?.id === bot.id) this.toast('danger', message(err))
+    } finally {
+      if (this.bot?.id === bot.id) this.set({ busy: null })
+    }
+  }
+
+  async upgradeRelay(): Promise<void> {
+    const bot = this.bot
+    const offer = this.state.relayUpgrade
+    if (!bot || !offer || this.state.busy) return
+    this.set({ relayUpgrade: null })
+    await this.act('upgrade', () => this.bridge.request('relay.upgrade', { botId: bot.id, ...offer }, SLOW),
+      `${bot.name}’s relay is running on v${offer.version}.`)
   }
 
   create(): Promise<boolean> {

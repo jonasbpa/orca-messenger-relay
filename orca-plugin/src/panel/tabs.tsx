@@ -52,6 +52,7 @@ import {
 
 function relayTone(v: Linked): { tone: Tone; text: string } {
   if (v.relay) return { tone: 'ok', text: 'running' }
+  if (v.link.running && v.link.upgradeNeeded) return { tone: 'warn', text: 'update needed' }
   if (v.link.running) return { tone: 'bad', text: 'not answering' }
   // A relay the panel set up that is not running, and was not stopped by the owner, failed.
   if (v.link.mode && v.link.stopped === false) return { tone: 'bad', text: 'not starting' }
@@ -141,6 +142,7 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
   const { setup } = v
   const missing = !setup.binary
   const update = (!!setup.binary && !setup.binaryVersion) || !!setup.updateAvailable
+  if (v.link) return null
   if (!missing && !update) return null
   return (
     <Card title={missing ? 'Install orca-relay' : 'Update orca-relay'} icon="download">
@@ -148,7 +150,7 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
         <p class="muted">
           {missing
             ? `One click downloads release ${setup.version} from GitHub, checks its SHA-256 and installs it for your user.`
-            : `Release ${setup.version} is ready${setup.binaryVersion ? ` (you have ${setup.binaryVersion})` : ''}. Relays this panel runs restart on it.`}
+            : `The plugin requires orca-relay v${setup.version} or newer${setup.binaryVersion ? ` (found v${setup.binaryVersion})` : ''}.`}
         </p>
         {setup.canInstall ? (
           <div class="row">
@@ -157,10 +159,61 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
             </Button>
           </div>
         ) : (
-          <Note tone="warn">There is no release build for this computer: build orca-relay from source.</Note>
+          <Note tone="warn">Use a compatible published release for this computer or build the matching source.</Note>
         )}
       </div>
     </Card>
+  )
+}
+
+function RelayUpgradeCard({ v }: { v: Linked }) {
+  const s = useStore()
+  if (!v.link.upgradeNeeded) return null
+  const current = v.relay?.version
+  return (
+    <Card title="Update relay" icon="download">
+      <div class="stack">
+        <p class="muted">
+          {v.bot.name}’s relay{current ? ` (v${current})` : ''} needs a compatible build for this panel
+          {v.relay?.transcription ? '.' : ', including transcription setup.'}
+        </p>
+        {v.link.canUpgrade ? (
+          <>
+            <div class="row">
+              <Button icon="download" busy="checkUpgrade" onClick={() => s.checkRelayUpgrade()}>Check for update</Button>
+              <ExternalLink href="https://github.com/jonasbpa/orca-messenger-relay/releases">Relay releases</ExternalLink>
+            </div>
+            <p class="muted small">If a compatible release is unavailable, use a relay build from the same revision as this panel.</p>
+          </>
+        ) : (
+          <p class="muted small">
+            {v.link.kind === 'remote' ? 'Update and restart this relay on its host.'
+              : v.link.mode === 'service' ? 'Update the executable used by this bot’s logon service, then restart that service.'
+                : 'Update this relay with the installer or process manager that runs it, then restart its instance.'}{' '}
+            <ExternalLink href="https://github.com/jonasbpa/orca-messenger-relay/releases">Find a compatible release</ExternalLink>
+          </p>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function ConfirmRelayUpgrade() {
+  const s = useStore()
+  const offer = s.state.relayUpgrade
+  const bot = s.bot
+  if (!offer || !bot) return null
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="upgrade-title">
+        <h2 id="upgrade-title">Update {bot.name}’s relay?</h2>
+        <p>Download verified v{offer.version}, then restart the relay that runs inside Orca for this bot. Messages may be delayed while it reconnects. Its settings and data are kept.</p>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ relayUpgrade: null })}>Cancel</Button>
+          <Button variant="primary" icon="download" onClick={() => s.upgradeRelay()}>Update and restart</Button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -279,6 +332,7 @@ function logHint(v: Linked): string {
 }
 
 function RelayDown({ v }: { v: Linked }) {
+  if (v.link.upgradeNeeded) return <RelayUpgradeCard v={v} />
   const s = useStore()
   const down = relayTone(v)
   return (
@@ -353,17 +407,17 @@ function Home({ v }: { v: Linked }) {
           <h2>{summary.title}</h2>
           <p>{summary.text}</p>
         </div>
-        {!relay && v.link.mode ? (
+        {!relay && v.link.mode && !v.link.upgradeNeeded ? (
           <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
             Start
           </Button>
         ) : null}
       </div>
+      <RelayUpgradeCard v={v} />
       {relay && !relay.webhook.configured && !waitingForChannel ? <FinishWebhook v={v} /> : null}
       {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
       {relay ? <RequestsWaiting relay={relay} /> : null}
       {relay ? <OptionalTranscription v={v} /> : null}
-      <InstallCard v={v} />
       {relay && left.length && !waitingForChannel ? (
         <Card title="Setup" icon="check">
           <ul class="checklist">
@@ -1341,6 +1395,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
           {lv.error ? <Note tone="danger">{lv.error}</Note> : null}
         </div>
       </Card>
+      <RelayUpgradeCard v={lv} />
       {link.mode ? <RemoveRelayCard v={lv} /> : null}
       {link.mode ? (
         <Card title="How it runs" icon="power">
@@ -1365,7 +1420,6 @@ function Service({ v }: { v: Linked | Unlinked }) {
           </div>
         </Card>
       )}
-      <InstallCard v={v} />
       <Program v={v} />
     </div>
   )
@@ -1441,7 +1495,7 @@ function Program({ v }: { v: Linked | Unlinked }) {
             value: setup.binaryVersion ? `v${setup.binaryVersion}` : 'too old',
             tone: setup.binaryVersion && !setup.updateAvailable ? 'ok' : 'warn'
           },
-          { label: 'Latest', value: `v${setup.version}` },
+          { label: 'Panel version', value: `v${setup.version}` },
           { label: 'Path', value: <span class="mono small">{setup.binary}</span> }
         ]}
       />
@@ -1460,11 +1514,8 @@ function Settings({ v }: { v: Linked }) {
       <Delivery v={v} relay={relay} />
       <Webhook v={v} relay={relay} />
       <Behavior relay={relay} />
-      {relay.transcription ? <Transcription key={v.bot.id} v={v} t={relay.transcription} /> : (
-        <Card title="Transcription" icon="sparkle">
-          <p class="muted small">Update orca-relay to configure transcription here, or use its settings on the relay host.</p>
-        </Card>
-      )}
+      <RelayUpgradeCard v={v} />
+      {relay.transcription ? <Transcription key={v.bot.id} v={v} t={relay.transcription} /> : null}
       {v.link.mode ? (
         <div class="row">
           <button type="button" class="link-like danger-link" onClick={() => { s.setTab('service'); s.askRemove() }}>
@@ -1818,6 +1869,7 @@ export function App() {
       </div>
       <ConfirmRemove />
       <ConfirmWebhookDelete />
+      <ConfirmRelayUpgrade />
     </div>
   )
 }

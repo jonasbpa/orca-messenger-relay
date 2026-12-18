@@ -13,7 +13,10 @@ import {
   installBinary,
   installService,
   instances,
+  relayUpgradeRelease,
   releaseTarget,
+  stageRelayUpgrade,
+  supportsPanelRelease,
   startService,
   stopRunning,
   stopService,
@@ -91,7 +94,10 @@ async function pluginVersion(): Promise<string> {
   return version
 }
 
-const plainPath = (p: string) => p.replace(/^\\\\\?\\/, '').replace(/\\/g, '/').toLowerCase()
+const plainPath = (p: string) => {
+  const normalized = p.replace(/^\\\\\?\\/, '').replace(/\\/g, '/')
+  return deps.sys.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
 const samePath = (a: string | null | undefined, b: string | null | undefined) => !!a && !!b && plainPath(a) === plainPath(b)
 
 /**
@@ -170,8 +176,8 @@ class Relays {
     return null
   }
 
-  async setup(live: Instance[]): Promise<Setup> {
-    const binary = await findBinary(deps.sys)
+  async setup(live: Instance[], managed?: Managed): Promise<Setup> {
+    const binary = managed?.binary ?? await findBinary(deps.sys)
     const found = binary ? await binaryVersion(deps.sys, binary) : null
     const version = await pluginVersion()
     return {
@@ -179,29 +185,39 @@ class Relays {
       binaryVersion: found,
       version,
       updateAvailable: !!found && olderVersion(found, version),
-      canInstall: releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
+      canInstall: supportsPanelRelease(version) && releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
       candidates: live.filter((i) => !i.orcaBotId).map((i) => ({ url: i.url, botName: i.botName, version: i.version }))
     }
   }
 
   async viewFor(bot: Bot): Promise<View> {
     const live = await instances(deps.sys)
-    const setup = await this.setup(live)
     const reach = await this.reach(bot, live)
     const mine = (await this.managed())[bot.id]
+    const ours = !!mine && reach?.kind === 'local' && samePath(reach.instance?.configFile, mine.configFile)
+    const setup = await this.setup(live, !reach || ours ? mine : undefined)
     if (!reach) {
       if (!mine) return { focus: 'bot', bot, link: null, setup }
       // Set up by the plugin, not running now.
-      const link: LinkInfo = { url: `http://127.0.0.1:${mine.port}`, kind: 'local', mode: mine.mode, running: false, stopped: !!mine.stopped }
+      const link: LinkInfo = {
+        url: `http://127.0.0.1:${mine.port}`, kind: 'local', mode: mine.mode, running: false, stopped: !!mine.stopped,
+        ...(setup.updateAvailable || !setup.binaryVersion ? { upgradeNeeded: true } : {})
+      }
       return { focus: 'bot', bot, link, relay: null, error: null, setup }
     }
-    const ours = !!mine && reach.kind === 'local' && samePath(reach.instance?.configFile, mine.configFile)
-    const link: LinkInfo = { url: reach.url, kind: reach.kind, mode: ours ? mine.mode : null, running: true }
+    const link: LinkInfo = {
+      url: reach.url, kind: reach.kind, mode: ours ? mine.mode : null, running: true,
+      canUpgrade: ours && mine.mode === 'orca' && !!releaseTarget(deps.sys.platform, deps.sys.arch) &&
+        !!this.supervisor.binaryFor(bot.id, reach.instance?.pid ?? 0),
+    }
     this.follow(reach)
     try {
-      return { focus: 'bot', bot, link, relay: await connectors(deps.sys.fetch, reach.url, reach.token), error: null, setup }
+      const relay = await connectors(deps.sys.fetch, reach.url, reach.token)
+      link.upgradeNeeded = !relay.transcription || olderVersion(relay.version, setup.version)
+      return { focus: 'bot', bot, link, relay, error: null, setup }
     } catch (err) {
-      return { focus: 'bot', bot, link: { ...link, running: false }, relay: null, error: message(err), setup }
+      const upgradeNeeded = err instanceof RelayError && err.httpStatus === 404
+      return { focus: 'bot', bot, link: { ...link, running: upgradeNeeded, upgradeNeeded }, relay: null, error: message(err), setup }
     }
   }
 
@@ -221,8 +237,8 @@ class Relays {
     return focus.bot
   }
 
-  async binary(): Promise<string> {
-    const bin = await findBinary(deps.sys)
+  async binary(managed?: Managed): Promise<string> {
+    const bin = managed?.binary ?? await findBinary(deps.sys)
     if (!bin) throw new RelayError('orca-relay is not installed: install it first.', 'conflict')
     if (!(await binaryVersion(deps.sys, bin))) {
       throw new RelayError(`${bin} is too old for this panel: update it first.`, 'conflict')
@@ -248,7 +264,7 @@ class Relays {
 
   /** Starts a relay the plugin set up, in its mode; one an earlier worker left running is stopped first. */
   async start(botId: string, m: Managed): Promise<void> {
-    const bin = await this.binary()
+    const bin = await this.binary(m)
     if (m.mode === 'service') {
       await startService(deps.sys, bin, m)
       return
@@ -266,7 +282,7 @@ class Relays {
 
   async stop(botId: string, m: Managed): Promise<void> {
     if (m.mode === 'service') {
-      await stopService(deps.sys, await this.binary(), m)
+      await stopService(deps.sys, await this.binary(m), m)
       return
     }
     await this.supervisor.stop(botId)
@@ -303,7 +319,7 @@ class Relays {
 
   async remove(botId: string, m: Managed): Promise<void> {
     const { configDir, dataDir } = this.removalPaths(m)
-    const bin = await findBinary(deps.sys)
+    const bin = m.binary ?? await findBinary(deps.sys)
     const live = (await instances(deps.sys)).find((i) => samePath(i.configFile, m.configFile))
     if (live && live.orcaBotId !== botId) throw new RelayError('This relay is now linked to another bot.', 'conflict')
     if (m.mode === 'service' && bin) {
@@ -354,6 +370,85 @@ class Relays {
       if ((await instances(deps.sys)).some((i) => i.orcaBotId === botId)) return
       await deps.sys.sleep(500)
     }
+  }
+
+  /** The panel updates only the exact process it currently runs, with a known rollback binary. */
+  async upgradeTarget(botId: string) {
+    const bot = await this.selected(botId)
+    const managed = (await this.managed())[bot.id]
+    const reach = await this.reach(bot)
+    const instance = reach?.instance
+    const binary = this.supervisor.binaryFor(bot.id, instance?.pid ?? 0)
+    if (!managed || managed.mode !== 'orca' || !instance || !binary ||
+        instance.url !== `http://127.0.0.1:${managed.port}` || !samePath(managed.configFile, instance.configFile)) {
+      throw new RelayError('Update this relay with the service or installer that runs it.', 'conflict')
+    }
+    const { dataDir } = this.removalPaths(managed)
+    const running = await connectors(deps.sys.fetch, instance.url, instance.token).catch((err) => {
+      if (err instanceof RelayError && err.httpStatus === 404 && instance.version) return { version: instance.version }
+      throw err
+    })
+    return { bot, managed, instance, binary, dataDir, running }
+  }
+
+  async verifyUpgrade(botId: string, original: string, managed: Managed & { binary: string }, version?: string) {
+    for (let elapsed = 0; elapsed < deps.localWaitMs; elapsed += 500) {
+      const current = (await instances(deps.sys)).find((i) => i.orcaBotId === botId && i.url === `http://127.0.0.1:${managed.port}` &&
+        samePath(i.configFile, managed.configFile) && i.token !== original &&
+        samePath(this.supervisor.binaryFor(botId, i.pid), managed.binary))
+      if (current) {
+        if (!version) return true
+        const info = await connectors(deps.sys.fetch, current.url, current.token).catch(() => null)
+        if (info?.version === version && info.transcription) return true
+      }
+      await deps.sys.sleep(500)
+    }
+    return false
+  }
+
+  async upgrade(botId: string, version: string, running: string): Promise<View> {
+    const initial = await this.upgradeTarget(botId)
+    const archive = await relayUpgradeRelease(deps.sys, initial.running.version, await pluginVersion())
+    if (initial.running.version !== running || archive?.version !== version) {
+      throw new RelayError('The relay or release changed. Check for an update again.', 'conflict')
+    }
+    const binary = await stageRelayUpgrade(deps.sys, archive, initial.dataDir)
+    const discard = () => deps.sys.remove(pathsOf(deps.sys).dirname(binary)).catch(() => undefined)
+    const next = { ...initial.managed, binary }
+    let stopping = false
+    try {
+      const current = await this.upgradeTarget(botId)
+      if (current.instance.token !== initial.instance.token || current.binary !== initial.binary) {
+        throw new RelayError('The running relay changed. Check for an update again.', 'conflict')
+      }
+      stopping = true
+      await this.supervisor.stop(botId, 5000)
+      if (!(await deps.sys.portFree(next.port))) throw new RelayError('The relay did not release its port.')
+      await this.start(botId, next)
+      if (!(await this.verifyUpgrade(botId, initial.instance.token, next, version))) {
+        throw new RelayError('The updated relay did not reconnect with the expected capabilities.')
+      }
+      await setRecord(this.orca, MANAGED, botId, next)
+    } catch (error) {
+      if (!stopping) {
+        await discard()
+        throw error
+      }
+      await this.supervisor.stop(botId, 5000)
+      try {
+        const previous = { ...initial.managed, binary: initial.binary }
+        await this.start(botId, previous)
+        if (!(await this.verifyUpgrade(botId, initial.instance.token, previous))) {
+          throw new RelayError('The previous relay did not reconnect.')
+        }
+        await discard()
+      } catch {
+        throw new RelayError('The update failed and the previous relay did not reconnect. Check Service before trying again.')
+      }
+      throw new RelayError(`${message(error)} The previous relay is running again.`)
+    }
+    this.notify()
+    return this.viewFor(initial.bot)
   }
 
   /** Waits for a relay to answer again after an edit restarted it. */
@@ -462,14 +557,14 @@ let active: Relays | null = null
 export default function activate(orca: OrcaWorkerApi): void {
   const relays = new Relays(orca)
   active = relays
-  const changingWebhook = new Set<string>()
-  const oneWebhookEdit = async <T>(botId: string, edit: () => Promise<T>): Promise<T> => {
-    if (changingWebhook.has(botId)) throw new RelayError('Another webhook or relay change is in progress.', 'conflict')
-    changingWebhook.add(botId)
+  const changingRelay = new Set<string>()
+  const oneRelayEdit = async <T>(botId: string, edit: () => Promise<T>): Promise<T> => {
+    if (changingRelay.has(botId)) throw new RelayError('Another change to this relay is in progress.', 'conflict')
+    changingRelay.add(botId)
     try {
       return await edit()
     } finally {
-      changingWebhook.delete(botId)
+      changingRelay.delete(botId)
     }
   }
   const managedOf = async (botId: string, what: string) => {
@@ -482,28 +577,26 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.install', async ({ botId }) => {
     const bot = await relays.selected(botId)
-    // An update replaces the program the plugin's relays run: stop those first (a running
-    // program cannot be replaced on Windows), then start them again.
     const live = await instances(deps.sys)
-    const running = Object.entries(await relays.managed()).filter(([, m]) =>
-      live.some((i) => samePath(i.configFile, m.configFile))
-    )
-    for (const [id, m] of running) await relays.stop(id, m)
-    try {
-      await installBinary(deps.sys, await pluginVersion())
-    } finally {
-      for (const [id, m] of running) {
-        try {
-          await relays.start(id, m)
-        } catch (err) {
-          orca.log(`could not start the relay of bot ${id} again: ${message(err)}`)
-        }
-      }
+    if (live.length || await relays.reach(bot, live) || Object.keys(await relays.managed()).length) {
+      throw new RelayError('Use Update relay on the linked bot, or update the shared program from its installer.', 'conflict')
     }
-    if (running.some(([id]) => id === bot.id)) await relays.waitForLocal(bot.id)
+    const version = await pluginVersion()
+    if (!supportsPanelRelease(version)) {
+      throw new RelayError('No matching production release is published for this panel build.')
+    }
+    await installBinary(deps.sys, version)
     relays.notify()
     return relays.viewFor(bot)
   })
+
+  orca.panels.handle('relay.checkUpgrade', async ({ botId }) => {
+    const { running } = await relays.upgradeTarget(botId)
+    const release = await relayUpgradeRelease(deps.sys, running.version, await pluginVersion())
+    return release ? { version: release.version, running: running.version } : null
+  })
+  orca.panels.handle('relay.upgrade', ({ botId, version, running }) =>
+    oneRelayEdit(botId, () => relays.upgrade(botId, version, running)))
 
   orca.panels.handle('relay.create', async ({ botId, mode }) => {
     const bot = await relays.selected(botId)
@@ -563,11 +656,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   })
 
-  orca.panels.handle('relay.setMode', async ({ botId, mode }) => {
+  orca.panels.handle('relay.setMode', ({ botId, mode }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'switched')
     if (m.mode === mode) return relays.viewFor(bot)
-    const bin = await relays.binary()
+    const bin = await relays.binary(m)
     await relays.stop(bot.id, m)
     if (m.mode === 'service') await uninstallService(deps.sys, bin, m)
     const next: Managed = { ...m, mode, botName: bot.name, stopped: false }
@@ -577,9 +670,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     await relays.waitForLocal(bot.id)
     relays.notify()
     return relays.viewFor(bot)
-  })
+  }))
 
-  orca.panels.handle('relay.start', async ({ botId }) => {
+  orca.panels.handle('relay.start', ({ botId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'started')
     await setRecord(orca, MANAGED, bot.id, { ...m, botName: bot.name, stopped: false })
@@ -587,16 +680,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     await relays.waitForLocal(bot.id)
     relays.notify()
     return relays.viewFor(bot)
-  })
+  }))
 
-  orca.panels.handle('relay.stop', async ({ botId }) => {
+  orca.panels.handle('relay.stop', ({ botId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'stopped')
     await relays.stop(bot.id, m)
     await setRecord(orca, MANAGED, bot.id, { ...m, botName: bot.name, stopped: true })
     relays.notify()
     return relays.viewFor(bot)
-  })
+  }))
 
   orca.panels.handle('relay.saveConnector', async (edit: ConnectorEdit): Promise<View> => {
     const { botId, ...rest } = edit
@@ -613,7 +706,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('relay.saveSettings', (edit: SettingsEdit): Promise<View> => {
     const { botId, ...rest } = edit
     if (rest.clearOrcaHook !== undefined) throw new RelayError('Use Delete webhook to clear a binding.', 'conflict')
-    return oneWebhookEdit(botId, () => relays.edited(botId, (url, token) => saveSettings(deps.sys.fetch, url, token, rest)))
+    return oneRelayEdit(botId, () => relays.edited(botId, (url, token) => saveSettings(deps.sys.fetch, url, token, rest)))
   })
 
   orca.panels.handle('relay.transcriptionHost', async ({ botId, directory }) => {
@@ -651,13 +744,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return info
   })
 
-  orca.panels.handle('relay.deleteWebhook', ({ botId, hookId }) => oneWebhookEdit(botId, async () => {
+  orca.panels.handle('relay.deleteWebhook', ({ botId, hookId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     await relays.deleteBoundWebhook(botId, hookId)
     return relays.viewFor(bot)
   }))
 
-  orca.panels.handle('relay.removeRelay', ({ botId, keepWebhook, expectedHookId }) => oneWebhookEdit(botId, async () => {
+  orca.panels.handle('relay.removeRelay', ({ botId, keepWebhook, expectedHookId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'removed')
     relays.removalPaths(m)

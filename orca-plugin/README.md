@@ -8,7 +8,7 @@ An Orca plugin that runs and configures [orca-relay](../README.md), the gateway 
 orca plugin install jonasbpa/orca-messenger-relay
 ```
 
-Orca takes the newest release, shows the access the plugin asks for and prints the command to approve it.
+Orca takes the newest eligible release, shows the access the plugin asks for and prints the command to approve it. Orca manages plugin updates. A Git checkout pinned to a commit stays on that commit. Releases before the plugin was added can be downloaded as relay binaries but do not contain an installable plugin.
 
 ## Use
 
@@ -32,6 +32,8 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
 **Who can talk** shows names the relay learned from messages, approved requests, invites, or a lookup of existing Telegram private chats. People whose names the relay has yet to learn appear by ID. Telegram authorization still uses the numeric ID. Hover over a named row to see its ID, or use its copy control. Groups show their titles when available.
 
 **Transcription** is optional. Skip it on Home or open Settings to use FFmpeg and Whisper.cpp installed on the relay host. The panel can reuse a detected model, accept its absolute path, or download a verified Tiny, Base, Small, Medium, Large v3 Turbo or Large v3 model to a folder you choose. Choosing a model shows its download size. **Download** saves the model and **Save transcription** activates it. Model advice uses usable host memory, CPU threads and available storage. The optional acceleration check runs a locally generated sample through the configured Whisper runtime. For remote relays, install the programs and model on that host and use its local paths.
+
+**Update relay** appears when the connected relay predates this panel or lacks its transcription settings API. For a relay currently running inside Orca under this panel, **Check for update** looks for a compatible stable GitHub release with a SHA-256-verified archive for this computer. **Update and restart** verifies the downloaded build before stopping that bot's relay, then checks that the same relay reconnects with compatible settings. The previous program is available for rollback. Logon services, remote relays and independently managed relays show instructions to update through their own installer or process manager. Development builds can need a matching relay build before a production release is available.
 
 **Requests and invites** (WhatsApp, Telegram): people and groups the relay sees but has yet to allow appear under **Requests** with **Allow** and **Ignore**. **Invite someone** makes a one-time link and QR code. On Telegram, open the link and press **Start**. On WhatsApp, open the link and send the prefilled message. If the paired phone number is unavailable, the panel gives you a code to share. Invites expire after 24 hours.
 

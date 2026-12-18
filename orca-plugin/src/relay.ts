@@ -6,7 +6,7 @@ export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 /** An error the panel may show as is: it never holds the admin token or a bot token. */
 export class RelayError extends Error {
   code: 'invalid_params' | 'action_failed' | 'conflict'
-  constructor(message: string, code: RelayError['code'] = 'action_failed') {
+  constructor(message: string, code: RelayError['code'] = 'action_failed', readonly httpStatus?: number) {
     super(message)
     this.code = code
   }
@@ -79,7 +79,7 @@ async function call(
     throw new RelayError('The relay refused the admin token. Use its api.admin_token.', 'invalid_params')
   }
   if (res.status === 404) {
-    throw new RelayError('This relay is too old for the panel: update orca-relay.')
+    throw new RelayError('This relay is too old for the panel: update orca-relay.', 'action_failed', 404)
   }
   if (!res.ok || !body || body.ok === false) {
     const why = typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
