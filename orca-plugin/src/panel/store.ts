@@ -8,6 +8,7 @@ import {
   checkPerson,
   classifyPaste,
   draftOf,
+  groupsSupported,
   newId,
   splitCommand,
   type Draft,
@@ -519,7 +520,7 @@ export class Store {
     const allowedGroups = c.groups.allowed.includes(r.id) ? c.groups.allowed : [...c.groups.allowed, r.id]
     return this.save(
       `allow:${r.id}`,
-      { id: c.id, allowedGroups, ...(c.groups.mode === 'off' ? { groups: 'mentions' as const } : {}) },
+      { id: c.id, allowedGroups, ...(groupsSupported(c) && c.groups.mode === 'off' ? { groups: 'mentions' as const } : {}) },
       `${r.name ?? 'The group'} is allowed now.`
     )
   }

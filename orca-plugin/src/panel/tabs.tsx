@@ -771,13 +771,17 @@ function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
   const made = s.state.invites[c.id]
   const open = c.invites ?? []
   const telegram = c.channel === 'telegram'
+  const whatsapp = c.channel === 'whatsapp'
+  const whatsappLink = whatsapp && /^\d+$/.test(c.account ?? '')
   return (
     <Card title="Invite someone" icon="link">
       <div class="stack">
         <p class="muted small">
           {telegram
             ? 'A one-time link: whoever opens it and presses Start may talk to the bot, and gets a short welcome.'
-            : 'A one-time code: whoever sends it as their first message may talk to the bot, and gets a short welcome.'}{' '}
+            : whatsappLink
+              ? 'Open the link in WhatsApp and send the prefilled message to join.'
+              : 'A one-time code: whoever sends it as their first message may talk to the bot, and gets a short welcome.'}{' '}
           It works once and expires in 24 hours.
         </p>
         {made ? (
@@ -789,14 +793,12 @@ function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
                 Copy
               </Button>
             </div>
-            {made.link ? null : (
-              <p class="muted small">Ask them to send this code as their first message to the bot's WhatsApp number.</p>
-            )}
+            {made.link || !whatsapp ? null : <p class="muted small">Ask them to send this code to the bot's WhatsApp number.</p>}
           </div>
         ) : null}
         <div class="row">
           <Button icon="plus" variant={made ? 'secondary' : 'primary'} busy={`invite:${c.id}`} onClick={() => s.makeInvite(c)}>
-            {made ? 'Make another' : telegram ? 'Make an invite link' : 'Make an invite code'}
+            {made ? 'Make another' : telegram || whatsappLink ? 'Make an invite link' : 'Make an invite code'}
           </Button>
         </div>
         {open.length ? (
@@ -822,15 +824,18 @@ function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
 
 function Groups({ c, locked }: { c: Connector; locked: boolean }) {
   const s = useStore()
-  if (!groupsSupported(c)) return null
+  const readsGroups = groupsSupported(c)
+  if (!readsGroups && !c.leaveGroupsSupported) return null
   const d = s.draft(c)
   const telegram = c.channel === 'telegram'
-  const off = d.groupMode === 'off'
+  const off = readsGroups && d.groupMode === 'off'
   const choices = groupChoices(c, d.groups).filter((g) => !off || d.groups.includes(g.id))
   return (
     <Card title="Groups" icon="group">
       <div class="stack">
-        <Segmented label="When the bot reads groups" options={GROUP_MODES} value={d.groupMode} onChange={(m) => s.edit(c, { groupMode: m })} disabled={locked} />
+        {readsGroups ? (
+          <Segmented label="When the bot reads groups" options={GROUP_MODES} value={d.groupMode} onChange={(m) => s.edit(c, { groupMode: m })} disabled={locked} />
+        ) : null}
         {c.leaveGroupsSupported ? (
           <Switch
             label={`Leave groups you have not allowed after ${c.autoLeaveMinutes ?? 10} minutes`}
@@ -850,7 +855,7 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
         ) : (
           <div class="stack">
             <p class="muted small">
-              {off ? 'Group messages are off.' : d.groupMode === 'mentions'
+              {!readsGroups ? 'Group messages stay in WhatsApp.' : off ? 'Group messages are off.' : d.groupMode === 'mentions'
                 ? 'In the groups ticked below, the bot reads only messages that mention it or reply to it.'
                 : 'In the groups ticked below, the bot reads every message.'}
             </p>
@@ -896,7 +901,7 @@ function Groups({ c, locked }: { c: Connector; locked: boolean }) {
                 </div>
               </Field>
             )}
-            <Switch label="Anyone in these groups may talk to the bot" checked={d.anyone} onChange={(on) => s.edit(c, { anyone: on })} disabled={locked} />
+            {readsGroups ? <Switch label="Anyone in these groups may talk to the bot" checked={d.anyone} onChange={(on) => s.edit(c, { anyone: on })} disabled={locked} /> : null}
             {telegram && d.groupMode === 'all' ? <Note tone="info">To read every message, turn privacy mode off with /setprivacy in @BotFather.</Note> : null}
           </div>
         )}
