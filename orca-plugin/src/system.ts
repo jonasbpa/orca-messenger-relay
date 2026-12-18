@@ -2,8 +2,11 @@
 // programs, child processes and HTTP. The real one uses Node's modules.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readdir, readFile, rm, copyFile, chmod, writeFile } from 'node:fs/promises'
+import { constants, createWriteStream } from 'node:fs'
+import { mkdir, mkdtemp, open, realpath, readdir, readFile, rm, copyFile, chmod, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
 import type { Fetch } from './relay'
@@ -42,6 +45,8 @@ export type Sys = {
   download(url: string): Promise<{ path: string; sha256: string }>
   tempDir(): Promise<string>
   copy(from: string, to: string): Promise<void>
+  /** Hash a regular local executable, optionally writing the same bytes to a new private file. */
+  relayFile(path: string, to?: string): Promise<{ path: string; sha256: string }>
   remove(path: string): Promise<void>
   sleep(ms: number): Promise<void>
 }
@@ -117,6 +122,49 @@ export function realSys(): Sys {
       await mkdir(join(to, '..'), { recursive: true })
       await copyFile(from, to)
       await chmod(to, 0o755).catch(() => undefined)
+    },
+    relayFile: async (path, to) => {
+      const limit = 256 * 1024 ** 2
+      const resolved = await realpath(path)
+      const native = process.platform === 'win32' ? win32 : posix
+      const name = process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay'
+      if (native.basename(resolved) !== name || (process.platform === 'win32' && !/^[A-Za-z]:\\/.test(resolved))) {
+        throw new Error('Choose an orca-relay executable on this computer.')
+      }
+      const file = await open(resolved, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+      try {
+        const stat = await file.stat()
+        if (!stat.isFile() || stat.size === 0 || stat.size > limit) {
+          throw new Error('Choose a regular relay executable no larger than 256 MiB.')
+        }
+        const hash = createHash('sha256')
+        let size = 0
+        const read = file.createReadStream({ autoClose: false })
+        const record = (chunk: Buffer) => {
+          size += chunk.length
+          if (size > limit) throw new Error('The executable grew during verification.')
+          hash.update(chunk)
+        }
+        if (to) {
+          await mkdir(join(to, '..'), { recursive: true, mode: 0o700 })
+          await pipeline(read, new Transform({
+            transform(chunk: Buffer, _encoding, done) {
+              try {
+                record(chunk)
+                done(null, chunk)
+              } catch (err) {
+                done(err as Error)
+              }
+            }
+          }), createWriteStream(to, { flags: 'wx', mode: 0o500 }))
+        } else {
+          for await (const chunk of read) record(chunk)
+        }
+        if (size !== stat.size) throw new Error('The executable changed during verification.')
+        return { path: resolved, sha256: hash.digest('hex') }
+      } finally {
+        await file.close()
+      }
     },
     remove: (p) => rm(p, { recursive: true, force: true }),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))

@@ -168,14 +168,15 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
 
 function RelayUpgradeCard({ v }: { v: Linked }) {
   const s = useStore()
-  if (!v.link.upgradeNeeded) return null
+  if (!v.link.upgradeNeeded && !v.link.canUpgrade) return null
   const current = v.relay?.version
   return (
     <Card title="Update relay" icon="download">
       <div class="stack">
         <p class="muted">
-          {v.bot.name}’s relay{current ? ` (v${current})` : ''} needs a compatible build for this panel
-          {v.relay?.transcription ? '.' : ', including transcription setup.'}
+          {v.link.upgradeNeeded
+            ? `${v.bot.name}’s relay${current ? ` (v${current})` : ''} needs a compatible build for this panel${v.relay?.transcription ? '.' : ', including transcription setup.'}`
+            : `${v.bot.name}’s relay is running${current ? ` v${current}` : ''}.`}
         </p>
         {v.link.canUpgrade ? (
           <>
@@ -183,7 +184,21 @@ function RelayUpgradeCard({ v }: { v: Linked }) {
               <Button icon="download" busy="checkUpgrade" onClick={() => s.checkRelayUpgrade()}>Check for update</Button>
               <ExternalLink href="https://github.com/jonasbpa/orca-messenger-relay/releases">Relay releases</ExternalLink>
             </div>
-            <p class="muted small">If a compatible release is unavailable, use a relay build from the same revision as this panel.</p>
+            {s.canSelectLocalBuild ? (
+              <Disclosure icon="terminal" title="Use a local build">
+                <div class="stack">
+                  <Field label="Executable path" hint="Paste the absolute path to a trusted orca-relay executable on this computer.">
+                    <TextInput label="Executable path" value={s.state.localBuildPath} mono
+                      onInput={(localBuildPath) => s.set({ localBuildPath })} onEnter={() => s.reviewLocalBuild()} />
+                  </Field>
+                  <div class="row">
+                    <Button busy="reviewLocalBuild" disabled={!s.state.localBuildPath.trim()} onClick={() => s.reviewLocalBuild()}>
+                      Review local build
+                    </Button>
+                  </div>
+                </div>
+              </Disclosure>
+            ) : null}
           </>
         ) : (
           <p class="muted small">
@@ -211,6 +226,33 @@ function ConfirmRelayUpgrade() {
         <div class="row end">
           <Button variant="ghost" onClick={() => s.set({ relayUpgrade: null })}>Cancel</Button>
           <Button variant="primary" icon="download" onClick={() => s.upgradeRelay()}>Update and restart</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function ConfirmLocalRelayBuild() {
+  const s = useStore()
+  const offer = s.state.localBuild
+  const bot = s.bot
+  if (!offer || !bot) return null
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="local-build-title">
+        <h2 id="local-build-title">Use this build for {bot.name}?</h2>
+        <p>Orca will verify and run a copy with your user’s access, then restart this bot’s relay. Its settings and data are kept.</p>
+        <Facts items={[
+          { label: 'Executable', value: <span class="mono" style={{ overflowWrap: 'anywhere' }}>{offer.path}</span> },
+          { label: 'SHA-256', value: <span class="mono" style={{ overflowWrap: 'anywhere' }}>{offer.sha256}</span> }
+        ]} />
+        <label class="row">
+          <input type="checkbox" checked={s.state.trustLocalBuild} onChange={(e) => s.set({ trustLocalBuild: e.currentTarget.checked })} />
+          I trust this executable
+        </label>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ localBuild: null, trustLocalBuild: false })}>Cancel</Button>
+          <Button variant="primary" disabled={!s.state.trustLocalBuild} onClick={() => s.useLocalBuild()}>Run and restart</Button>
         </div>
       </div>
     </div>
@@ -1870,6 +1912,7 @@ export function App() {
       <ConfirmRemove />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />
+      <ConfirmLocalRelayBuild />
     </div>
   )
 }

@@ -342,6 +342,81 @@ test('upgrades only this supervised relay after verifying the published build an
   assert.equal(sys.files.get(shared), 'legacy program')
 })
 
+test('runs a reviewed local build only for this bot, keeps it selected, and refuses a changed file', async () => {
+  const { relay, sys } = setUp()
+  const shared = '/home/u/.local/share/orca-relay/bin/orca-relay'
+  const local = '/home/u/builds/orca-relay'
+  sys.files.set(shared, 'legacy program')
+  sys.files.set(local, 'local build')
+  const version = '0.3.1'
+  const fixture = { enabled: null, ready: false, ffmpegFound: false, whisperFound: false, modelFound: false, language: 'auto', cpuThreads: 4 }
+  const run = sys.run
+  sys.run = async (bin, args, timeout, env) =>
+    bin.includes('/programs/local-') && args[0] === 'paths'
+      ? { code: 0, stdout: JSON.stringify({ version, features: { transcriptionSetup: true } }), stderr: '' }
+      : run(bin, args, timeout, env)
+  const fetch = sys.fetch
+  sys.fetch = (url, init) =>
+    fetch(url, new Headers(init?.headers).get('authorization')?.startsWith('Bearer fixture-session-')
+      ? { ...init, headers: { authorization: `Bearer ${ADMIN}` } }
+      : init)
+  startsRelays(sys, BOT.id)
+  const firstStart = sys.onStart!
+  let starts = 0
+  sys.onStart = (child) => {
+    firstStart(child)
+    const config = child.args[child.args.indexOf('--config') + 1]
+    if (++starts > 1) discover(sys, 7781, `fixture-session-${starts}`, BOT.id, config, child.pid)
+    if (child.args[0].includes('/programs/local-')) {
+      relay.info.version = version
+      relay.info.transcription = fixture
+    } else {
+      relay.info.version = '0.2.1'
+      delete relay.info.transcription
+    }
+  }
+  const h = host('bot')
+  const worker = await mount(h)
+  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  const panel = { panel: 'relay' }
+
+  await assert.rejects(worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: 'builds/orca-relay' }, panel), /absolute path/)
+  await assert.rejects(worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: '/home/u/builds/other' }, panel), /absolute path/)
+  await assert.rejects(worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: local }, { panel: 'elsewhere' }),
+    /in Messenger Relay/)
+
+  const offer = await worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: local }, panel)
+  assert.equal(offer.path, local)
+  assert.match(offer.sha256, /^[0-9a-f]{64}$/)
+  await assert.rejects(worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: offer.reviewId, trusted: false }, panel),
+    /confirm that you trust it/)
+  await assert.rejects(worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: 'other', trusted: true }, panel),
+    /confirm that you trust it/)
+
+  // A file changed after its review is never copied or run.
+  const changed = await worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: local }, panel)
+  sys.files.set(local, 'swapped build')
+  await assert.rejects(worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: changed.reviewId, trusted: true }, panel),
+    /changed/)
+  assert.equal(sys.children.length, 1)
+  assert.ok(![...sys.files.keys()].some((k) => k.includes('/programs/local-')))
+
+  const again = await worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: local }, panel)
+  const updated = await worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: again.reviewId, trusted: true }, panel)
+  assert.ok(updated.focus === 'bot' && updated.link && updated.relay?.version === version && updated.relay.transcription)
+  const running = sys.children.at(-1)!.args[0]
+  assert.ok(running.includes('/bots/nova-bot1/programs/local-'))
+  assert.equal(sys.files.get(running), 'swapped build')
+  assert.equal(sys.files.get(shared), 'legacy program')
+  // The selection is kept for later starts, with the digest that was approved.
+  const kept = JSON.stringify(h.data())
+  assert.ok(kept.includes(running))
+  assert.ok(kept.includes(again.sha256))
+  // A review is used once.
+  await assert.rejects(worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: again.reviewId, trusted: true }, panel),
+    /confirm that you trust it/)
+})
+
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
   const { relay } = setUp()
   const h = host('bot')

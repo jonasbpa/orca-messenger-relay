@@ -27,6 +27,8 @@ export type Managed = {
   mode: RelayMode
   /** The verified program installed specifically for this relay. */
   binary?: string
+  binarySha256?: string
+  binaryVersion?: string
   /** The bot's name, for the status bar while the relay is not running. */
   botName?: string
   /** Stopped by the owner (not running is then expected, not a failure). */
@@ -222,6 +224,52 @@ export async function stageRelayUpgrade(sys: Sys, archive: Archive, dataDir: str
   }
 }
 
+export async function inspectLocalRelay(sys: Sys, path: string) {
+  const { basename, isAbsolute, normalize } = pathsOf(sys)
+  const source = normalize(path.trim())
+  if (!isAbsolute(source) || /[\u0000-\u001f]/.test(source) || basename(source) !== exe(sys, 'orca-relay') ||
+      (sys.platform === 'win32' && !/^[A-Za-z]:\\/.test(source))) {
+    throw new RelayError('Enter the absolute path to an orca-relay executable on this computer.', 'invalid_params')
+  }
+  return sys.relayFile(source)
+}
+
+/** Copy only the approved bytes. Preserve the current bundled connector, if any. */
+export async function stageLocalRelay(
+  sys: Sys, approved: { path: string; sha256: string }, dataDir: string, previous: string, beforeExecute: () => Promise<void>
+): Promise<{ binary: string; version: string; sha256: string }> {
+  const { join, dirname } = pathsOf(sys)
+  const folder = join(dataDir, 'programs', `local-${randomUUID()}`)
+  const binary = join(folder, exe(sys, 'orca-relay'))
+  try {
+    const copied = await sys.relayFile(approved.path, binary)
+    if (copied.path !== approved.path || copied.sha256 !== approved.sha256) {
+      throw new RelayError('The selected executable changed. Review the file again.', 'conflict')
+    }
+    await beforeExecute()
+    await verifyLocalBinary(sys, binary, approved.sha256)
+    const info = await binaryInfo(sys, binary)
+    if (!info?.transcriptionSetup) {
+      throw new RelayError('This build does not report transcription setup support.')
+    }
+    const connector = exe(sys, 'whatsmeow-connector')
+    const bundled = join(dirname(previous), connector)
+    if (await sys.exists(bundled)) await sys.copy(bundled, join(folder, connector))
+    return { binary, version: info.version, sha256: approved.sha256 }
+  } catch (err) {
+    await sys.remove(folder).catch(() => undefined)
+    throw err
+  }
+}
+
+export async function verifyLocalBinary(sys: Sys, binary: string, sha256?: string): Promise<void> {
+  if (!sha256) return
+  const file = await sys.relayFile(binary).catch(() => null)
+  if (file?.sha256 !== sha256) {
+    throw new RelayError('The approved local relay executable changed. Review and select it again.', 'conflict')
+  }
+}
+
 /** Makes `orca-relay` reachable as ~/.local/bin/orca-relay, unless one is there already. */
 async function linkIntoLocalBin(sys: Sys, program: string): Promise<void> {
   const { join } = pathsOf(sys)
@@ -377,8 +425,14 @@ export class Supervisor {
       this.restarts.set(botId, [...recent, now])
       this.log(`relay of bot ${botId} exited (code ${code}); starting it again`)
       this.retrying.set(botId, entry)
-      void this.sys.sleep(2000).then(() => {
-        if (this.retrying.get(botId) === entry) this.start(botId, bin, m)
+      void this.sys.sleep(2000).then(async () => {
+        if (this.retrying.get(botId) !== entry) return
+        try {
+          await verifyLocalBinary(this.sys, bin, m.binarySha256)
+          if (this.retrying.get(botId) === entry) this.start(botId, bin, m)
+        } catch {
+          this.log(`Approved build for relay ${botId} failed verification. Re-select the build before restarting.`)
+        }
       })
     })
     this.onChange()

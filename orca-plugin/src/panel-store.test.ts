@@ -17,9 +17,10 @@ const linked = (connectors: Connector[]): View => ({
 })
 
 /** A store over a worker that answers from `answers` and records what it was asked. */
-function store(answers: Record<string, (input: never) => unknown>) {
+function store(answers: Record<string, (input: never) => unknown>, bridge: { localExecutableSelection?: boolean } = {}) {
   const asked: [string, unknown][] = []
   const s = new Store({
+    ...bridge,
     request: async (name, input) => {
       asked.push([name, input])
       const a = answers[name]
@@ -195,4 +196,36 @@ test('requests: allow a person or a group, ignore; an invite shows once', async 
   assert.deepEqual(asked.at(-1), ['relay.markRequest', { botId: 'bot-1', id: 'telegram', kind: 'person', request: '7', action: 'ignore' }])
   assert.ok(await s.makeInvite(c))
   assert.equal(s.state.invites.telegram.link, 'https://t.me/nova_bot?start=Abc123Def456')
+})
+
+test('a local relay build is reviewed, then used only after the owner trusts it', async () => {
+  const offer = { path: 'C:\\builds\\orca-relay.exe', sha256: 'ab'.repeat(32), reviewId: 'review-1' }
+  const answers = {
+    'relay.view': () => linked([]),
+    'relay.reviewLocalBuild': () => offer,
+    'relay.useLocalBuild': () => linked([])
+  }
+  const hidden = store(answers)
+  await hidden.s.refresh()
+  hidden.s.set({ localBuildPath: offer.path })
+  await hidden.s.reviewLocalBuild()
+  assert.equal(hidden.s.canSelectLocalBuild, false)
+  assert.equal(hidden.asked.length, 1)
+
+  const { s, asked } = store(answers, { localExecutableSelection: true })
+  await s.refresh()
+  await s.reviewLocalBuild()
+  assert.equal(asked.length, 1, 'an empty path is not reviewed')
+  s.set({ localBuildPath: offer.path })
+  await s.reviewLocalBuild()
+  assert.deepEqual(asked.at(-1), ['relay.reviewLocalBuild', { botId: 'bot-1', path: offer.path }])
+  assert.deepEqual(s.state.localBuild, offer)
+  await s.useLocalBuild()
+  assert.equal(asked.length, 2, 'nothing runs before the owner trusts the build')
+  s.set({ trustLocalBuild: true })
+  await s.useLocalBuild()
+  assert.deepEqual(asked.at(-1), ['relay.useLocalBuild', { botId: 'bot-1', reviewId: 'review-1', trusted: true }])
+  assert.equal(s.state.localBuild, null)
+  assert.equal(s.state.trustLocalBuild, false)
+  assert.equal(s.state.toast?.text, 'Nova’s relay is running on the selected build.')
 })

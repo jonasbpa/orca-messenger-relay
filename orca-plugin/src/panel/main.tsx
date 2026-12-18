@@ -13,6 +13,7 @@ import { App } from './tabs'
 import { StoreContext } from './ui'
 
 const bridge: Bridge = {
+  localExecutableSelection: !!orca.shell,
   request: (name, input, options) => orca.plugin.request(name as never, input as never, options as never) as Promise<unknown>,
   openExternal: (url) => orca.shell?.openExternal(url) ?? Promise.resolve(null),
   copy: async (text) => {

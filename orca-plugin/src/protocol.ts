@@ -98,6 +98,7 @@ export type TranscriptionInfo = {
 
 export type TranscriptionEdit = { enabled?: boolean; ffmpeg?: string; whisper?: string; model?: string; language?: string }
 export type TranscriptionHost = { hardware: WhisperHardware; files: ModelFile[]; directory: string }
+export type LocalRelayBuild = { path: string; sha256: string; reviewId: string }
 
 /** How a relay the plugin set up runs: as a logon service, or inside Orca (started by the plugin). */
 export type RelayMode = 'service' | 'orca'
@@ -208,6 +209,8 @@ declare module 'orca' {
     'relay.install': { input: BotInput; output: View }
     'relay.checkUpgrade': { input: BotInput; output: { version: string; running: string } | null }
     'relay.upgrade': { input: BotInput & { version: string; running: string }; output: View }
+    'relay.reviewLocalBuild': { input: BotInput & { path: string }; output: LocalRelayBuild }
+    'relay.useLocalBuild': { input: BotInput & { reviewId: string; trusted: boolean }; output: View }
     /** Sets up a new relay for the bot and starts it in the chosen mode. */
     'relay.create': { input: BotInput & { mode: RelayMode }; output: View }
     /** Links a relay running on this machine to the bot (no token typed). */

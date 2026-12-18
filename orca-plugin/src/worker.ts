@@ -3,29 +3,33 @@
 // typed), one on another machine is linked by URL and admin token (kept in Orca's secrets). It
 // sets relays up and runs them as a logon service or inside Orca, follows their events to keep
 // the panels and the status bar current, and never hands a token to the panel.
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import { follow } from './events'
 import {
   binaryVersion,
   createRelay,
   findBinary,
+  inspectLocalRelay,
   installBinary,
   installService,
   instances,
   relayUpgradeRelease,
   releaseTarget,
   stageRelayUpgrade,
+  stageLocalRelay,
   supportsPanelRelease,
   startService,
   stopRunning,
   stopService,
   Supervisor,
   uninstallService,
+  verifyLocalBinary,
   type Instance,
   type Managed
 } from './local'
-import type { Bot, ConnectorEdit, LinkInfo, SettingsEdit, Setup, View } from './protocol'
+import type { Bot, ConnectorEdit, LinkInfo, LocalRelayBuild, SettingsEdit, Setup, View } from './protocol'
 import {
   checkTelegramToken,
   checkToken,
@@ -178,7 +182,7 @@ class Relays {
 
   async setup(live: Instance[], managed?: Managed): Promise<Setup> {
     const binary = managed?.binary ?? await findBinary(deps.sys)
-    const found = binary ? await binaryVersion(deps.sys, binary) : null
+    const found = managed?.binaryVersion ?? (binary ? await binaryVersion(deps.sys, binary) : null)
     const version = await pluginVersion()
     return {
       binary,
@@ -240,6 +244,10 @@ class Relays {
   async binary(managed?: Managed): Promise<string> {
     const bin = managed?.binary ?? await findBinary(deps.sys)
     if (!bin) throw new RelayError('orca-relay is not installed: install it first.', 'conflict')
+    if (managed?.binarySha256) {
+      await verifyLocalBinary(deps.sys, bin, managed.binarySha256)
+      return bin
+    }
     if (!(await binaryVersion(deps.sys, bin))) {
       throw new RelayError(`${bin} is too old for this panel: update it first.`, 'conflict')
     }
@@ -319,10 +327,11 @@ class Relays {
 
   async remove(botId: string, m: Managed): Promise<void> {
     const { configDir, dataDir } = this.removalPaths(m)
-    const bin = m.binary ?? await findBinary(deps.sys)
     const live = (await instances(deps.sys)).find((i) => samePath(i.configFile, m.configFile))
     if (live && live.orcaBotId !== botId) throw new RelayError('This relay is now linked to another bot.', 'conflict')
+    const bin = m.mode === 'service' ? m.binary ?? await findBinary(deps.sys) : null
     if (m.mode === 'service' && bin) {
+      await verifyLocalBinary(deps.sys, bin, m.binarySha256)
       await stopService(deps.sys, bin, m).catch(() => undefined)
       await uninstallService(deps.sys, bin, m)
     } else {
@@ -413,14 +422,40 @@ class Relays {
       throw new RelayError('The relay or release changed. Check for an update again.', 'conflict')
     }
     const binary = await stageRelayUpgrade(deps.sys, archive, initial.dataDir)
+    return this.replaceRelay(initial, { binary, version })
+  }
+
+  private async confirmUpgradeTarget(initial: Awaited<ReturnType<Relays['upgradeTarget']>>) {
+    const current = await this.upgradeTarget(initial.bot.id)
+    if (current.instance.token !== initial.instance.token || current.instance.pid !== initial.instance.pid ||
+        !samePath(current.binary, initial.binary)) {
+      throw new RelayError('The running relay changed. Review the update again.', 'conflict')
+    }
+  }
+
+  async useLocalBuild(initial: Awaited<ReturnType<Relays['upgradeTarget']>>, approved: LocalRelayBuild, signal: AbortSignal): Promise<View> {
+    const check = async () => {
+      await this.confirmUpgradeTarget(initial)
+      signal.throwIfAborted()
+    }
+    await check()
+    const staged = await stageLocalRelay(deps.sys, approved, initial.dataDir, initial.binary, check)
+    return this.replaceRelay(initial, staged, signal)
+  }
+
+  private async replaceRelay(
+    initial: Awaited<ReturnType<Relays['upgradeTarget']>>,
+    { binary, version, sha256 }: { binary: string; version: string; sha256?: string },
+    signal?: AbortSignal
+  ): Promise<View> {
+    const botId = initial.bot.id
     const discard = () => deps.sys.remove(pathsOf(deps.sys).dirname(binary)).catch(() => undefined)
-    const next = { ...initial.managed, binary }
+    const { binarySha256: _previousDigest, ...settings } = initial.managed
+    const next = { ...settings, binary, binaryVersion: version, ...(sha256 ? { binarySha256: sha256 } : {}) }
     let stopping = false
     try {
-      const current = await this.upgradeTarget(botId)
-      if (current.instance.token !== initial.instance.token || current.binary !== initial.binary) {
-        throw new RelayError('The running relay changed. Check for an update again.', 'conflict')
-      }
+      await this.confirmUpgradeTarget(initial)
+      signal?.throwIfAborted()
       stopping = true
       await this.supervisor.stop(botId, 5000)
       if (!(await deps.sys.portFree(next.port))) throw new RelayError('The relay did not release its port.')
@@ -557,6 +592,18 @@ let active: Relays | null = null
 export default function activate(orca: OrcaWorkerApi): void {
   const relays = new Relays(orca)
   active = relays
+  const localReviews = new Map<string, {
+    offer: LocalRelayBuild
+    initial: Awaited<ReturnType<Relays['upgradeTarget']>>
+    panel: string
+    expires: number
+  }>()
+  const relayPanel = ({ panel }: PanelRequestContext) => {
+    if (panel.surface !== 'panel' || panel.contributionId !== 'relay') {
+      throw new RelayError('Review and confirm the local build in Messenger Relay.', 'conflict')
+    }
+    return panel.id
+  }
   const changingRelay = new Set<string>()
   const oneRelayEdit = async <T>(botId: string, edit: () => Promise<T>): Promise<T> => {
     if (changingRelay.has(botId)) throw new RelayError('Another change to this relay is in progress.', 'conflict')
@@ -597,6 +644,27 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('relay.upgrade', ({ botId, version, running }) =>
     oneRelayEdit(botId, () => relays.upgrade(botId, version, running)))
+
+  orca.panels.handle('relay.reviewLocalBuild', async ({ botId, path }, context) => {
+    const panel = relayPanel(context)
+    const initial = await relays.upgradeTarget(botId)
+    const file = await inspectLocalRelay(deps.sys, path)
+    context.signal.throwIfAborted()
+    const offer = { ...file, reviewId: randomUUID() }
+    localReviews.set(botId, { offer, initial, panel, expires: Date.now() + 5 * 60_000 })
+    return offer
+  })
+
+  orca.panels.handle('relay.useLocalBuild', ({ botId, reviewId, trusted }, context) => oneRelayEdit(botId, async () => {
+    const panel = relayPanel(context)
+    const reviewed = localReviews.get(botId)
+    if (trusted !== true || !reviewed || reviewed.panel !== panel || reviewed.offer.reviewId !== reviewId ||
+        reviewed.expires <= Date.now()) {
+      throw new RelayError('Review the local executable and confirm that you trust it.', 'conflict')
+    }
+    localReviews.delete(botId)
+    return relays.useLocalBuild(reviewed.initial, reviewed.offer, context.signal)
+  }))
 
   orca.panels.handle('relay.create', async ({ botId, mode }) => {
     const bot = await relays.selected(botId)

@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { Bot, Connector, ConnectorEdit, NewInvite, Pairing, Preset, RelayMode, RequestItem, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
+import type { Bot, Connector, ConnectorEdit, LocalRelayBuild, NewInvite, Pairing, Preset, RelayMode, RequestItem, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkGroup,
@@ -22,6 +22,7 @@ export type Bridge = {
   openExternal?(url: string): Promise<unknown>
   /** Puts text on the clipboard; false when the frame may not. */
   copy?(text: string): Promise<boolean>
+  localExecutableSelection?: boolean
 }
 
 export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
@@ -30,6 +31,9 @@ export type State = {
   view: View | null
   tab: TabId
   relayUpgrade: { version: string; running: string } | null
+  localBuildPath: string
+  localBuild: LocalRelayBuild | null
+  trustLocalBuild: boolean
   /** The action running now (its button shows a spinner; the others wait). */
   busy: string | null
   toast: Toast | null
@@ -75,6 +79,9 @@ export function initial(): State {
     view: null,
     tab: 'home',
     relayUpgrade: null,
+    localBuildPath: '',
+    localBuild: null,
+    trustLocalBuild: false,
     busy: null,
     toast: null,
     drafts: {},
@@ -227,6 +234,34 @@ export class Store {
     this.set({ relayUpgrade: null })
     await this.act('upgrade', () => this.bridge.request('relay.upgrade', { botId: bot.id, ...offer }, SLOW),
       `${bot.name}’s relay is running on v${offer.version}.`)
+  }
+
+  get canSelectLocalBuild(): boolean {
+    return this.bridge.localExecutableSelection === true
+  }
+
+  async reviewLocalBuild(): Promise<void> {
+    const bot = this.bot
+    if (!bot || this.state.busy || !this.canSelectLocalBuild || !this.state.localBuildPath.trim()) return
+    this.set({ busy: 'reviewLocalBuild', toast: null, trustLocalBuild: false })
+    try {
+      const offer = await this.bridge.request('relay.reviewLocalBuild', { botId: bot.id, path: this.state.localBuildPath }) as LocalRelayBuild
+      if (this.bot?.id === bot.id) this.set({ localBuild: offer })
+    } catch (err) {
+      if (this.bot?.id === bot.id) this.toast('danger', message(err))
+    } finally {
+      if (this.bot?.id === bot.id) this.set({ busy: null })
+    }
+  }
+
+  async useLocalBuild(): Promise<void> {
+    const bot = this.bot
+    const offer = this.state.localBuild
+    if (!bot || !offer || !this.state.trustLocalBuild || this.state.busy || !this.canSelectLocalBuild) return
+    this.set({ localBuild: null, trustLocalBuild: false })
+    await this.act('upgrade', () => this.bridge.request('relay.useLocalBuild', {
+      botId: bot.id, reviewId: offer.reviewId, trusted: true
+    }, SLOW), `${bot.name}’s relay is running on the selected build.`)
   }
 
   create(): Promise<boolean> {

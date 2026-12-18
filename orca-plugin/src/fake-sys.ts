@@ -1,5 +1,6 @@
 // A stand-in machine for the worker tests: files in memory, recorded program runs and child
 // processes, and HTTP answered by a fake relay or by handlers per URL prefix.
+import { createHash } from 'node:crypto'
 import type { Fetch } from './relay'
 import type { Child, RunResult, Sys } from './system'
 
@@ -86,6 +87,12 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     tempDir: async () => '/tmp/x',
     copy: async (from, to) => {
       sys.files.set(norm(to), `copy of ${from}`)
+    },
+    relayFile: async (path, to) => {
+      const file = sys.files.get(norm(path))
+      if (!file) throw new Error('Could not read the fixture executable.')
+      if (to) sys.files.set(norm(to), file)
+      return { path, sha256: createHash('sha256').update(file).digest('hex') }
     },
     remove: async (p) => {
       const n = norm(p)
