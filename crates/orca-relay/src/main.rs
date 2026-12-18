@@ -350,6 +350,7 @@ fn main() -> ExitCode {
                         "dataDir": setup::user_data_dir(),
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
+                        "features": { "transcriptionSetup": true },
                     })
                 );
                 Ok(true)
