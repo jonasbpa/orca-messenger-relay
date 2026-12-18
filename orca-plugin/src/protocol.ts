@@ -1,4 +1,6 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+import type { ModelFile, ModelId, WhisperHardware } from './transcription-models'
+import type { ModelDownload } from './transcription'
 
 /** The Orca bot selected in the left sidebar, from its home folder's bot.json. */
 export type Bot = { id: string; name: string }
@@ -77,7 +79,25 @@ export type RelayInfo = {
    *  over as agent mail; older relays leave it out. */
   delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }
   pending: { buffered: number }
+  transcription?: TranscriptionInfo
 }
+
+export type TranscriptionInfo = {
+  enabled: boolean | null
+  ready: boolean
+  ffmpegFound: boolean
+  whisperFound: boolean
+  modelFound: boolean
+  language: string
+  cpuThreads: number | null
+  usableMemoryBytes?: number | null
+  ffmpeg?: string | null
+  whisper?: string | null
+  model?: string | null
+}
+
+export type TranscriptionEdit = { enabled?: boolean; ffmpeg?: string; whisper?: string; model?: string; language?: string }
+export type TranscriptionHost = { hardware: WhisperHardware; files: ModelFile[]; directory: string }
 
 /** How a relay the plugin set up runs: as a logon service, or inside Orca (started by the plugin). */
 export type RelayMode = 'service' | 'orca'
@@ -152,6 +172,7 @@ export type SettingsEdit = {
   botName?: string
   webhookUrl?: string
   clearOrcaHook?: string
+  transcription?: TranscriptionEdit
   /** The signing secret Orca made for the webhook (`whsec_...`); `''` removes it. */
   webhookSigningKey?: string
 }
@@ -198,6 +219,11 @@ declare module 'orca' {
     'relay.saveConnector': { input: ConnectorEdit; output: View }
     /** Changes relay-wide behavior, then waits for the relay to come back. */
     'relay.saveSettings': { input: SettingsEdit; output: View }
+    'relay.transcriptionHost': { input: BotInput & { directory?: string }; output: TranscriptionHost }
+    'relay.transcriptionAcceleration': { input: BotInput; output: NonNullable<WhisperHardware['accelerator']> | null }
+    'relay.downloadModel': { input: BotInput & { model: ModelId; directory: string }; output: ModelDownload }
+    'relay.modelDownload': { input: BotInput; output: ModelDownload }
+    'relay.cancelModelDownload': { input: BotInput; output: ModelDownload }
     /** Removes a channel from the bot's relay, then waits for the relay to come back. */
     'relay.removeConnector': { input: BotInput & { id: string }; output: View }
     /** The QR code or code a pairing connector waits for. */

@@ -246,7 +246,24 @@ docker exec orca-relay orca-relay status
 - In the bot's environment set `RELAY_API_URL=http://127.0.0.1:7780` and the same `RELAY_API_TOKEN`. Received files are inside the container: the bot gets them with `orca-relay fetch <url>`.
 - Send files with `orca-relay send --file <path> --upload`. The address is local, so without `--upload` the client passes a path the container cannot see.
 - `/healthz` answers only inside the container, where the image's health check uses it.
-- State is in the `orca-relay` volume. For voice notes, build an image on top of this one that adds ffmpeg, whisper.cpp and a model (see the [Dockerfile](../Dockerfile)).
+- State is in the `orca-relay` volume. For voice transcription, add FFmpeg, whisper.cpp and a model to a derived image or mount compatible files from the host. See the [Dockerfile](../Dockerfile).
+
+### Local voice transcription
+
+The Messenger Relay panel offers optional transcription in Settings. On the relay machine, install [FFmpeg](https://ffmpeg.org/download.html) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases). For a local relay, reuse a GGML model already on disk or explicitly download a verified model to your chosen folder. Select **Save transcription** when the files are ready.
+
+For a remote relay or container, set the paths as seen by that relay's process:
+
+```toml
+[transcription]
+enabled = true
+ffmpeg = "/usr/bin/ffmpeg"
+whisper = "/usr/local/bin/whisper-cli"
+model = "/models/ggml-base.bin"
+language = "auto"
+```
+
+Set `enabled = false` to skip transcription. Voice attachments still reach the bot. Keep separate paths per relay when their hosts or model selections differ.
 
 ## 7. Troubleshooting
 

@@ -43,6 +43,8 @@ import {
 import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
 import { deleteWebhook, listWebhooks } from './webhooks'
+import { downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
+import { WHISPER_MODELS } from './transcription-models'
 
 /** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
 const REMOTE = 'links'
@@ -134,6 +136,7 @@ function message(err: unknown): string {
 }
 
 class Relays {
+  private modelJobs = new Map<string, { progress: ModelDownload; abort: AbortController }>()
   private supervisor: Supervisor
   private following = new Map<string, AbortController>()
   private changed: ReturnType<typeof setTimeout> | null = null
@@ -317,6 +320,7 @@ class Relays {
   }
 
   async stopAll(): Promise<void> {
+    for (const job of this.modelJobs.values()) job.abort.abort()
     for (const stop of this.following.values()) stop.abort()
     await this.supervisor.stopAll()
   }
@@ -375,6 +379,47 @@ class Relays {
     await this.restarted(reach)
     this.notify()
     return this.viewFor(bot)
+  }
+
+  async localTranscription(botId: string) {
+    const bot = await this.selected(botId)
+    const reach = await this.reach(bot)
+    if (reach?.kind !== 'local' || reach.instance?.orcaBotId !== botId) {
+      throw new RelayError('Manage model files on the machine running this bot’s relay.', 'conflict')
+    }
+    const { transcription, editable } = await connectors(deps.sys.fetch, reach.url, reach.token)
+    if (!transcription) throw new RelayError('Update this relay to manage transcription.', 'conflict')
+    return { transcription, editable }
+  }
+
+  modelDownload(botId: string): ModelDownload {
+    return this.modelJobs.get(botId)?.progress ?? { status: 'idle' }
+  }
+
+  async downloadModel(botId: string, id: string, directory: string): Promise<ModelDownload> {
+    const { editable } = await this.localTranscription(botId)
+    if (!editable) throw new RelayError('Model downloads require an editable local relay.', 'conflict')
+    const model = WHISPER_MODELS.find((m) => m.id === id)
+    if (!model) throw new RelayError('Choose a supported Whisper model.', 'invalid_params')
+    if (this.modelDownload(botId).status === 'downloading') {
+      throw new RelayError('A model is already downloading for this bot.', 'conflict')
+    }
+    const job: { progress: ModelDownload; abort: AbortController } = {
+      progress: { status: 'downloading', total: model.bytes, received: 0 }, abort: new AbortController()
+    }
+    this.modelJobs.set(botId, job)
+    void downloadWhisperModel(deps.sys, id, directory, job.abort.signal, (received, total) => {
+      job.progress = { status: 'downloading', received, total }
+    }).then(
+      (path) => { job.progress = { status: 'ready', path } },
+      (error) => { job.progress = { status: 'error', message: job.abort.signal.aborted ? 'Model download cancelled.' : message(error) } }
+    )
+    return job.progress
+  }
+
+  cancelModel(botId: string): ModelDownload {
+    this.modelJobs.get(botId)?.abort.abort()
+    return this.modelDownload(botId)
   }
 
   /** Fetch the current binding using the relay's local, bot-specific discovery record. */
@@ -569,6 +614,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { botId, ...rest } = edit
     if (rest.clearOrcaHook !== undefined) throw new RelayError('Use Delete webhook to clear a binding.', 'conflict')
     return oneWebhookEdit(botId, () => relays.edited(botId, (url, token) => saveSettings(deps.sys.fetch, url, token, rest)))
+  })
+
+  orca.panels.handle('relay.transcriptionHost', async ({ botId, directory }) => {
+    const { transcription } = await relays.localTranscription(botId)
+    return inspectTranscription(deps.sys, transcription, directory)
+  })
+  orca.panels.handle('relay.transcriptionAcceleration', async ({ botId }) => {
+    const { transcription } = await relays.localTranscription(botId)
+    return inspectAcceleration(deps.sys, transcription)
+  })
+  orca.panels.handle('relay.downloadModel', ({ botId, model, directory }) => relays.downloadModel(botId, model, directory))
+  orca.panels.handle('relay.modelDownload', async ({ botId }) => {
+    await relays.selected(botId)
+    return relays.modelDownload(botId)
+  })
+  orca.panels.handle('relay.cancelModelDownload', async ({ botId }) => {
+    await relays.selected(botId)
+    return relays.cancelModel(botId)
   })
 
   orca.panels.handle('relay.removeConnector', ({ botId, id }) =>

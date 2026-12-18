@@ -2,6 +2,7 @@
 // The panel's views: the header, the tab bar and one view per tab (Home, WhatsApp, Telegram,
 // Custom, Service, Settings). They read the store's state and call its actions.
 import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
+import { OptionalTranscription, Transcription } from './transcription'
 import {
   ago,
   checklist,
@@ -361,6 +362,7 @@ function Home({ v }: { v: Linked }) {
       {relay && !relay.webhook.configured && !waitingForChannel ? <FinishWebhook v={v} /> : null}
       {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
       {relay ? <RequestsWaiting relay={relay} /> : null}
+      {relay ? <OptionalTranscription v={v} /> : null}
       <InstallCard v={v} />
       {relay && left.length && !waitingForChannel ? (
         <Card title="Setup" icon="check">
@@ -1458,6 +1460,11 @@ function Settings({ v }: { v: Linked }) {
       <Delivery v={v} relay={relay} />
       <Webhook v={v} relay={relay} />
       <Behavior relay={relay} />
+      {relay.transcription ? <Transcription key={v.bot.id} v={v} t={relay.transcription} /> : (
+        <Card title="Transcription" icon="sparkle">
+          <p class="muted small">Update orca-relay to configure transcription here, or use its settings on the relay host.</p>
+        </Card>
+      )}
       {v.link.mode ? (
         <div class="row">
           <button type="button" class="link-like danger-link" onClick={() => { s.setTab('service'); s.askRemove() }}>

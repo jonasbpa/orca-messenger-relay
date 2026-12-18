@@ -440,6 +440,11 @@ export class Store {
     return this.act(key, () => this.bridge.request('relay.saveSettings', { botId: bot.id, ...edit }, SLOW), done)
   }
 
+  transcriptionRequest(name: string, botId: string, input: Record<string, string> = {}): Promise<unknown> {
+    if (this.bot?.id !== botId) return Promise.reject(new Error('Another bot is selected.'))
+    return this.bridge.request(name, { botId, ...input }, SLOW)
+  }
+
   /** The webhook paste box: recognises a URL or a signing secret and saves it at once. */
   async pasteWebhook(text: string): Promise<boolean> {
     const p = classifyPaste(text)
