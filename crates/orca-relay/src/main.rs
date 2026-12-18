@@ -9,6 +9,7 @@ mod mcp;
 mod pair;
 mod service;
 mod setup;
+mod transcription;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -89,6 +90,9 @@ enum Cmd {
     /// Serve MCP on stdio: tools an Orca bot uses to answer through its relay (the Orca plugin
     /// offers it to the agents Orca launches).
     Mcp,
+    /// Show or set up voice note transcription of a relay on this computer (for agents: no
+    /// token needed, it uses the relay's discovery file).
+    Transcription(transcription::TranscriptionArgs),
     /// Print where orca-relay keeps its configuration, data and discovery files (JSON).
     Paths,
 }
@@ -342,6 +346,7 @@ fn main() -> ExitCode {
             Cmd::Conformance(a) => conformance(a).await,
             Cmd::Schema(a) => schema(a),
             Cmd::Mcp => mcp::serve().await,
+            Cmd::Transcription(a) => transcription::transcription(a).await,
             Cmd::Paths => {
                 println!(
                     "{}",
@@ -350,7 +355,7 @@ fn main() -> ExitCode {
                         "dataDir": setup::user_data_dir(),
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
-                        "features": { "transcriptionSetup": true },
+                        "features": { "transcriptionSetup": true, "transcriptionCli": true },
                     })
                 );
                 Ok(true)
