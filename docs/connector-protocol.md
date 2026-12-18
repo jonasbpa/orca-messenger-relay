@@ -26,7 +26,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 ```jsonc
 // relay → connector
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-  "protocol":"1.2",
+  "protocol":"1.3",
   "relay":{"version":"2.0.0"},
   "instance":"whatsapp",                         // connector id from the config
   "stateDir":"/abs/data/connectors/whatsapp",    // the connector's own files (session keys)
@@ -37,7 +37,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 
 // connector → relay
 {"jsonrpc":"2.0","id":1,"result":{
-  "protocol":"1.2",
+  "protocol":"1.3",
   "connector":{"kind":"whatsmeow","platform":"whatsapp","version":"0.1.0"},
   "capabilities":{ /* see Capabilities */ }}}
 ```
@@ -139,7 +139,7 @@ The connector shows `toast` as the tap acknowledgement (Telegram `answerCallback
 
 ### Notifications
 
-- `status` `{state, detail?}`: `starting | pairing | connected | disconnected | loggedOut | error`.
+- `status` `{state, detail?, account?}`: `starting | pairing | connected | disconnected | loggedOut | error`. With protocol 1.3, include the optional `account` on `connected` if the identity becomes available after the handshake. For WhatsApp, use international phone digits from the paired account. Omit it if WhatsApp only supplies a linked identifier (LID) and its phone number is unavailable.
 - `pairing` `{kind: "qr" | "code", value, expiresAt?}`: shown by `orca-relay pair` and `GET /v1/connectors/{id}/pairing`.
 - `log` `{level: "error" | "warn" | "info" | "debug", message}`.
 - `audit` `{event, fields?}`: written to the relay's `audit.jsonl` (no message text ever).

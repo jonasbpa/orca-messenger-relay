@@ -13,7 +13,7 @@ export class FakePlatform {
     this.read = [];
   }
   async start(connector) {
-    connector.status('connected', 'conformance mode');
+    connector.status('connected', 'conformance mode', BOT);
   }
   async stop() {}
   connected() {
@@ -33,6 +33,8 @@ export class FakePlatform {
     this.read.push(key.id);
   }
   async presence() {}
+  async groupName() { return 'Fixture group'; }
+  async leaveGroup() {}
   async phoneOf(wa) {
     const jid = wa.key?.remoteJid ?? '';
     return jid.endsWith('@s.whatsapp.net') ? userOf(jid) : '';

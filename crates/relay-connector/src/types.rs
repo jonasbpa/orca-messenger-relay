@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol version this crate speaks.
-pub const PROTOCOL_VERSION: &str = "1.2";
+pub const PROTOCOL_VERSION: &str = "1.3";
 
 /// Answer to `initialize` for a relay offering `offered`: `Some(version)` when the major
 /// matches ours, `None` otherwise.
@@ -641,11 +641,14 @@ pub struct Status {
     pub state: ConnectorState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// (1.3) The connected account, if it only becomes known after initialize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Status {
     pub fn new(state: ConnectorState, detail: Option<String>) -> Self {
-        Self { state, detail }
+        Self { state, detail, account: None }
     }
 }
 

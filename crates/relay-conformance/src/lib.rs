@@ -651,6 +651,19 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     if caps.typing.is_some() {
         let _ = driver.request("typing", json!({"chat": chat, "on": false})).await;
     }
+    if caps.leave_groups == Some(true) {
+        let group = if parsed.connector.platform == "whatsapp" {
+            "120363000000000000@g.us"
+        } else {
+            "-1001234567890"
+        };
+        let leave = driver.request("group.leave", json!({"chat": group})).await;
+        report.check(
+            "group.leave (leaveGroups) succeeds",
+            leave.is_ok(),
+            leave.err().map(|e| e.to_string()).unwrap_or_default(),
+        );
+    }
     let unknown = driver.request("does.not.exist", json!({})).await;
     report.check(
         "unknown methods answer method-not-found",

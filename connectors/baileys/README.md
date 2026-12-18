@@ -2,6 +2,8 @@
 
 An example external WhatsApp connector for orca-relay in Node, on [Baileys](https://github.com/WhiskeySockets/Baileys). It speaks the same [protocol](../../docs/connector-protocol.md) and passes the same conformance suite as the Go connector; use it if you prefer Node, or as a template for a connector of your own.
 
+After pairing, Baileys reports its phone number when available for one-tap WhatsApp invites. It reports new people and group activity to the relay for access requests. Group messages stay in WhatsApp, and the relay can leave groups the owner has yet to allow. Set `autoLeave = false` under `[connector.settings]` to opt out.
+
 ## Install
 
 Node 24 with Corepack:

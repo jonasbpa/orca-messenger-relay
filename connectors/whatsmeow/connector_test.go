@@ -20,6 +20,7 @@ type relaySide struct {
 	nextID    int
 	inbound   []map[string]any
 	strangers []map[string]any
+	account   string
 }
 
 func startConnector(t *testing.T) *relaySide {
@@ -83,6 +84,13 @@ func (r *relaySide) request(method string, params any) map[string]any {
 				r.send(map[string]any{"id": m["id"], "result": map[string]any{"allowed": false}})
 				continue
 			}
+			if m["method"] == "status" {
+				p := m["params"].(map[string]any)
+				if p["state"] == "connected" {
+					r.account, _ = p["account"].(string)
+				}
+				continue
+			}
 			if m["method"] != nil && m["id"] == nil {
 				continue // notification
 			}
@@ -107,7 +115,7 @@ func TestHandshakeAndFixtures(t *testing.T) {
 	r := startConnector(t)
 	init := r.initialize(dir)
 	result := init["result"].(map[string]any)
-	if result["protocol"] != "1.0" || result["connector"].(map[string]any)["platform"] != "whatsapp" {
+	if result["protocol"] != "1.3" || result["connector"].(map[string]any)["platform"] != "whatsapp" {
 		t.Fatalf("initialize = %v", init)
 	}
 	r.send(map[string]any{"method": "initialized"})
@@ -132,6 +140,9 @@ func TestHandshakeAndFixtures(t *testing.T) {
 	// Both are told to the relay as strangers (protocol 1.2): a person, and a group with its name.
 	if len(r.strangers) != 2 || r.strangers[0]["sender"] == "" || r.strangers[1]["group"].(map[string]any)["name"] != "Fixture group" {
 		t.Fatalf("strangers = %v", r.strangers)
+	}
+	if r.account != fixtureBot {
+		t.Fatalf("expected paired account in connected status, got %q", r.account)
 	}
 	voice := r.inbound[2]
 	media := voice["media"].(map[string]any)

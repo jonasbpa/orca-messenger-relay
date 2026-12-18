@@ -468,11 +468,13 @@ impl WhatsAppConnector {
                     ctx.events.pairing(Pairing::new("code", code)).await;
                 }
             })
-            .on_connected(move |_client| {
+            .on_connected(move |client| {
                 let (ctx, me) = (conn_ctx.clone(), me_conn.clone());
                 async move {
                     me.inner.connected.store(true, Ordering::SeqCst);
-                    ctx.events.status(Status::new(ConnectorState::Connected, None)).await;
+                    let mut status = Status::new(ConnectorState::Connected, None);
+                    status.account = client.pn().map(|jid| jid.user.to_string());
+                    ctx.events.status(status).await;
                 }
             })
             .on_logged_out(move |_info| {
@@ -651,7 +653,9 @@ impl Connector for WhatsAppConnector {
         if ctx.params.conformance {
             self.inner.fake.store(true, Ordering::SeqCst);
             self.inner.connected.store(true, Ordering::SeqCst);
-            ctx.events.status(Status::new(ConnectorState::Connected, Some("conformance mode".into()))).await;
+            let mut status = Status::new(ConnectorState::Connected, Some("conformance mode".into()));
+            status.account = Some(FIXTURE_BOT.into());
+            ctx.events.status(status).await;
         } else {
             ctx.events.status(Status::new(ConnectorState::Starting, None)).await;
             let me = self.clone();

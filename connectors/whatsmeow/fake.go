@@ -26,7 +26,7 @@ type fakePlatform struct {
 func newFakePlatform() *fakePlatform { return &fakePlatform{} }
 
 func (f *fakePlatform) start(_ context.Context, c *connector) error {
-	c.status("connected", "conformance mode")
+	c.connected(fixtureBot)
 	return nil
 }
 func (f *fakePlatform) stop()           {}

@@ -14,6 +14,13 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "account": {
+      "description": "(1.3) The connected account, if it only becomes known after initialize.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "detail": {
       "type": [
         "string",

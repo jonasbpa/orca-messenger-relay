@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildVcard, extensionFor, mapMessage, MAX_INBOUND_BYTES, vcardPhones } from '../src/mapping.js';
+import { buildVcard, extensionFor, mapMessage, MAX_INBOUND_BYTES, phoneFromJid, vcardPhones } from '../src/mapping.js';
 
 const chat = '15551234567@s.whatsapp.net';
 const opts = { phone: '15551234567', allowed: new Set(['15551234567']), ownUsers: ['15559876543'] };
@@ -14,6 +14,12 @@ const wa = (message, key = {}) => ({
 test('maps a text message', () => {
   const { msg } = mapMessage(wa({ conversation: 'hi' }), opts);
   assert.deepEqual(msg, { id: 'ABC123', chat, sender: '15551234567', senderName: 'Alex', ts: 1700000000, text: 'hi', kind: 'text' });
+});
+
+test('only phone JIDs can become the paired account number', () => {
+  assert.equal(phoneFromJid('15550000002:14@s.whatsapp.net'), '15550000002');
+  assert.equal(phoneFromJid('15550000002@lid'), '');
+  assert.equal(phoneFromJid(undefined), '');
 });
 
 test('drops own, group, broadcast and strangers', () => {

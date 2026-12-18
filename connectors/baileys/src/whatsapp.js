@@ -1,7 +1,7 @@
 // The real platform: a Baileys socket linked as a secondary device.
 import { join } from 'node:path';
 import makeWASocket, { DisconnectReason, downloadMediaMessage, useMultiFileAuthState } from 'baileys';
-import { digitsOnly, userOf } from './mapping.js';
+import { digitsOnly, phoneFromJid, userOf } from './mapping.js';
 import { log } from './rpc.js';
 
 /** Baileys wants a pino-like logger; route everything worth reading to stderr. */
@@ -42,7 +42,14 @@ export class WhatsApp {
       }
       if (update.connection === 'open') {
         this.open = true;
-        connector.status('connected');
+        const user = sock.user;
+        let account = phoneFromJid(user?.id) || phoneFromJid(user?.phoneNumber);
+        const lid = user?.lid || (user?.id?.endsWith('@lid') ? user.id : null);
+        if (!account && lid) {
+          const pn = await sock.signalRepository?.lidMapping?.getPNForLID(lid).catch(() => null);
+          account = phoneFromJid(pn);
+        }
+        if (this.sock === sock && this.open) connector.status('connected', undefined, account);
       }
       if (update.connection === 'close') {
         this.open = false;
@@ -101,6 +108,15 @@ export class WhatsApp {
 
   async presence(chat, on) {
     await this.sock.sendPresenceUpdate(on ? 'composing' : 'paused', chat);
+  }
+
+  async groupName(chat) {
+    const group = await this.sock.groupMetadata(chat).catch(() => null);
+    return group?.subject;
+  }
+
+  async leaveGroup(chat) {
+    await this.sock.groupLeave(chat);
   }
 
   /** The sender's phone number, following LID addressing. */

@@ -71,7 +71,11 @@ func (w *whatsApp) start(ctx context.Context, c *connector) error {
 		case *events.Message:
 			c.enqueue(v)
 		case *events.Connected:
-			c.status("connected", "")
+			var account string
+			if jid := w.client.Store.ID; jid != nil && jid.Server == types.DefaultUserServer {
+				account = jid.User
+			}
+			c.connected(account)
 		case *events.Disconnected:
 			c.status("disconnected", "")
 		case *events.LoggedOut:

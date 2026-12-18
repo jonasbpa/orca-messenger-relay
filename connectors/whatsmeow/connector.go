@@ -415,6 +415,14 @@ func (c *connector) status(state, detail string) {
 	c.relay.notify("status", params)
 }
 
+func (c *connector) connected(account string) {
+	params := map[string]any{"state": "connected"}
+	if account != "" {
+		params["account"] = account
+	}
+	c.relay.notify("status", params)
+}
+
 // enqueue keeps messages in arrival order: one worker downloads and forwards them in turn.
 func (c *connector) enqueue(evt *events.Message) {
 	if c.queue != nil {

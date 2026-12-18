@@ -2,7 +2,7 @@ package main
 
 // Wire types of connector protocol v1 (docs/connector-protocol.md, schema/v1).
 
-const protocolVersion = "1.0"
+const protocolVersion = "1.3"
 
 type initializeParams struct {
 	Protocol    string         `json:"protocol"`

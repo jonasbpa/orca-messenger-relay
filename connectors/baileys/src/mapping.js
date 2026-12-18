@@ -17,6 +17,12 @@ export const userOf = (jid) => String(jid ?? '').split('@')[0].split(':')[0];
 
 const server = (jid) => String(jid ?? '').split('@')[1] ?? '';
 
+/** A phone JID can include a device suffix. A LID is not a phone number. */
+export function phoneFromJid(jid) {
+  const user = userOf(jid);
+  return server(jid) === 's.whatsapp.net' && /^\d+$/.test(user) ? user : '';
+}
+
 /** Unwraps ephemeral, view-once, edited and document-with-caption wrappers. */
 export function unwrap(message) {
   let m = message;
