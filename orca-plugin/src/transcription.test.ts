@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto'
 import { assert, test } from 'orca/testing'
-import { writeVerifiedModel } from './transcription'
+import { detectedAccelerator, writeVerifiedModel } from './transcription'
+
+test('Whisper may name a numbered device and fall back to CPU when initialization fails', () => {
+  const use = 'whisper_backend_init_gpu: using CUDA0 backend'
+  assert.equal(detectedAccelerator(use), 'CUDA')
+  assert.equal(detectedAccelerator(use + '\nwhisper_backend_init_gpu: failed to initialize CUDA0 backend'), null)
+  assert.equal(detectedAccelerator('whisper_backend_init_gpu: using Metal backend'), 'Metal')
+  assert.equal(detectedAccelerator('whisper_backend_init_gpu: no GPU found'), null)
+})
 
 test('streams and verifies a model before it can be published', async () => {
   const fixture = new TextEncoder().encode('synthetic model bytes')

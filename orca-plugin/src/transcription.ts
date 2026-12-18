@@ -103,6 +103,19 @@ function probe(program: string, args: string[], sys: Sys): Promise<string | null
   })
 }
 
+/** Whisper logs the selected device before attempting to initialize it. */
+export function detectedAccelerator(output: string): string | null {
+  const failed = new Set<string>()
+  const selected: { device: string; backend: string }[] = []
+  for (const line of output.split(/\r?\n/)) {
+    const failure = /\bfailed to initialize ((?:CUDA|Metal|Vulkan|HIP|SYCL)\d*) backend\b/i.exec(line)
+    if (failure) failed.add(failure[1].toLowerCase())
+    const use = /\busing ((CUDA|Metal|Vulkan|HIP|SYCL)\d*) backend\b/i.exec(line)
+    if (use) selected.push({ device: use[1].toLowerCase(), backend: use[2] })
+  }
+  return selected.find(({ device }) => !failed.has(device))?.backend ?? null
+}
+
 /** Run an opt-in check of the configured runtime with generated silence, never a message. */
 export async function inspectAcceleration(sys: Sys, info: TranscriptionInfo): Promise<NonNullable<WhisperHardware['accelerator']> | null> {
   if (!info.whisper || !info.model || !info.modelFound) throw new Error('Set a Whisper runtime and model before checking acceleration.')
@@ -118,13 +131,15 @@ export async function inspectAcceleration(sys: Sys, info: TranscriptionInfo): Pr
     await writeFile(path, wav)
     const output = await probe(info.whisper, ['-m', info.model, '-f', path, '-l', 'auto', '-dl'], sys)
     if (output === null) throw new Error('The Whisper runtime could not complete its acceleration check.')
-    const backend = /using (CUDA|Metal|Vulkan|HIP|SYCL) backend/i.exec(output)?.[1]
+    const backend = detectedAccelerator(output)
     if (!backend) return null
     const smi = sys.platform === 'win32' && sys.env.SystemRoot
       ? join(sys.env.SystemRoot, 'System32', 'nvidia-smi.exe')
       : '/usr/bin/nvidia-smi'
     const memory = backend.toLowerCase() === 'cuda'
-      ? Number((await probe(smi, ['--id=0', '--query-gpu=memory.free', '--format=csv,noheader,nounits'], sys))?.trim())
+      // Device indices can differ between CUDA and the driver tool. Use VRAM only when
+      // the driver sees one device. Number rejects multiple output rows.
+      ? Number((await probe(smi, ['--query-gpu=memory.free', '--format=csv,noheader,nounits'], sys))?.trim())
       : NaN
     return { backend, availableMemoryBytes: Number.isFinite(memory) && memory > 0 ? memory * 1024 ** 2 : null }
   } finally {
