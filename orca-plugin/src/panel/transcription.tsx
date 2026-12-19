@@ -1,11 +1,11 @@
 /** @jsxImportSource preact */
 import { useEffect, useState } from 'preact/hooks'
 import type { TranscriptionEdit, TranscriptionHost, TranscriptionInfo } from '../protocol'
-import type { ModelDownload } from '../transcription'
+import type { ModelDownload, PathCheck, PathKind } from '../transcription'
 import { recommendWhisper, WHISPER_MODELS, type ModelGoal, type ModelId, type WhisperHardware } from '../transcription-models'
 import { transcriptionAgentPrompt } from '../transcription-prompt'
-import type { Linked } from './logic'
-import { Button, Card, Disclosure, ExternalLink, Field, Note, Pill, Select, Steps, TextInput, useStore } from './ui'
+import { toolStatus, type Linked } from './logic'
+import { Button, Card, Disclosure, ExternalLink, Field, Icon, Note, Pill, Select, Steps, TextInput, useStore } from './ui'
 
 const guide = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md'
 const amount = (bytes: number) => bytes < 1024 ** 3
@@ -37,12 +37,84 @@ export function OptionalTranscription({ v }: { v: Linked }) {
   )
 }
 
+const LABELS: Record<PathKind, string> = { ffmpeg: 'FFmpeg', whisper: 'Whisper.cpp', model: 'Model' }
+
+
+/** A program or model path with the system's file dialog and a check before it is used. */
+function PathField({ kind, label, botId, value, onChange, onUse, status, disabled }: {
+  kind: PathKind
+  label: string
+  botId: string
+  value: string
+  onChange: (path: string) => void
+  onUse: (path: string) => Promise<boolean>
+  status?: string
+  disabled?: boolean
+}) {
+  const s = useStore()
+  const [busy, setBusy] = useState<'' | 'pick' | 'check'>('')
+  const [result, setResult] = useState<PathCheck | null>(null)
+  const check = async (path: string) => {
+    setBusy('check')
+    setResult(null)
+    try {
+      const r = await s.transcriptionRequest('relay.checkTranscriptionPath', botId, { kind, path }) as PathCheck
+      if (r.ok) {
+        onChange(r.path)
+        const saved = await onUse(r.path)
+        setResult(saved ? r : { ok: false, message: `${r.detail}, but the relay did not save it: see the message at the top.` })
+      } else {
+        setResult(r)
+      }
+    } catch (e) {
+      setResult({ ok: false, message: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setBusy('')
+    }
+  }
+  const pick = async () => {
+    setBusy('pick')
+    setResult(null)
+    try {
+      const r = await s.transcriptionRequest('relay.pickTranscriptionPath', botId, { kind }) as { path: string | null; supported: boolean }
+      setBusy('')
+      if (!r.supported) {
+        s.toast('info', 'This computer has no file dialog Orca can open. Paste the path instead.')
+      } else if (r.path) {
+        onChange(r.path)
+        await check(r.path)
+      }
+    } catch (e) {
+      setResult({ ok: false, message: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setBusy('')
+    }
+  }
+  const message = result ? (result.ok ? null : result.message) : null
+  return (
+    <div class={`field${message ? ' has-error' : ''}`}>
+      <span class="field-label">{label}</span>
+      <div class="input-row">
+        <TextInput label={label} value={value} mono disabled={disabled || !!busy} onInput={(p) => { onChange(p); setResult(null) }}
+          onEnter={() => void check(value)} placeholder={kind === 'model' ? 'Absolute path of ggml-*.bin' : 'Absolute path, or the folder that holds it'} />
+        <Button small disabled={disabled || !!busy} onClick={pick}>{busy === 'pick' ? 'Choosing…' : 'Choose…'}</Button>
+        <Button small variant="primary" disabled={disabled || !!busy || !value.trim()} onClick={() => check(value)}>
+          {busy === 'check' ? 'Checking…' : 'Check and use'}
+        </Button>
+      </div>
+      {result?.ok ? <span class="field-ok"><Icon name="check" size={13} />{result.detail}. Saved to the relay.</span> : null}
+      {message ? <span class="field-error"><Icon name="alert" size={13} />{message}</span> : null}
+      {!result && status ? <span class="field-hint">{status}</span> : null}
+    </div>
+  )
+}
+
 export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
   const s = useStore()
   const local = v.link.kind === 'local'
   const botId = v.bot.id
-  const [ffmpeg, setFfmpeg] = useState(t.ffmpeg ?? '')
-  const [whisper, setWhisper] = useState(t.whisper ?? '')
+  const [ffmpeg, setFfmpeg] = useState(t.ffmpeg ?? (t.ffmpegConfigured && /[\\/]/.test(t.ffmpegConfigured) ? t.ffmpegConfigured : ''))
+  const [whisper, setWhisper] = useState(t.whisper ?? t.whisperConfigured ?? '')
   const [modelPath, setModelPath] = useState(t.model ?? '')
   const [language, setLanguage] = useState(t.language)
   const [directory, setDirectory] = useState('')
@@ -109,12 +181,9 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     const enable = over.enable ?? true
     if (enable && !env.includes('RELAY_TRANSCRIPTION_ENABLED')) edit.enabled = true
     if (language && language !== t.language) edit.language = language
-    if (local) {
-      const model = over.model ?? modelPath
-      if (ffmpeg && ffmpeg !== t.ffmpeg) edit.ffmpeg = ffmpeg
-      if (whisper && whisper !== t.whisper) edit.whisper = whisper
-      if (model && model !== t.model) edit.model = model
-    }
+    // Program paths are saved only once checked (PathField): an unchecked one would make the
+    // relay refuse the whole edit.
+    if (local && over.model && over.model !== t.model) edit.model = over.model
     if (!Object.keys(edit).length) return Promise.resolve(true)
     const done = edit.enabled ? 'Transcription is on.' : 'Transcription settings saved.'
     return s.saveSettings('transcription', { transcription: edit }, done)
@@ -126,6 +195,15 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     setEnableAfter(false)
     if (job.status === 'ready') void save({ model: job.path, enable: tools })
   }, [enableAfter, job.status])
+
+  const usePath = (kind: PathKind, path: string) => {
+    const ready = { ffmpeg: t.ffmpegFound, whisper: t.whisperFound, model: t.modelFound, [kind]: true }
+    const edit: TranscriptionEdit = { [kind]: path }
+    if (ready.ffmpeg && ready.whisper && ready.model && !env.includes('RELAY_TRANSCRIPTION_ENABLED')) edit.enabled = true
+    return s.saveSettings('transcription', { transcription: edit }, edit.enabled ? 'Transcription is on.' : `${LABELS[kind]} path saved.`)
+  }
+  const ffmpegState = toolStatus(t, 'ffmpeg')
+  const whisperState = toolStatus(t, 'whisper')
 
   const checkHost = async (gpu = false) => {
     setChecking(true)
@@ -178,7 +256,7 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
   const installed = advice?.path ?? (t.modelFound ? t.model : null)
   const primary = t.ready ? null : installed ? (
     <Button variant="primary" small busy="transcription" disabled={locked || downloading || !tools}
-      onClick={() => { if (advice?.path) setModelPath(advice.path); void save({ model: installed }) }}>
+      onClick={() => { if (advice?.path) setModelPath(advice.path); void save({ model: installed ?? undefined }) }}>
       Turn on transcription
     </Button>
   ) : (
@@ -196,16 +274,28 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
         {local ? (
           <>
             <Steps steps={[
-              { done: t.ffmpegFound, title: t.ffmpegFound ? 'FFmpeg found' : 'Install FFmpeg' },
-              { done: t.whisperFound, title: t.whisperFound ? 'Whisper.cpp found' : 'Install Whisper.cpp' },
+              { done: t.ffmpegFound, title: t.ffmpegFound ? 'FFmpeg found' : 'Install FFmpeg or choose it' },
+              { done: t.whisperFound, title: t.whisperFound ? 'Whisper.cpp found' : 'Install Whisper.cpp or choose it' },
               { done: t.modelFound || !!installed, title: t.modelFound || installed ? 'Model ready' : 'Download a model' },
               { done: t.ready, title: t.ready ? 'Transcription on' : 'Turn on' }
             ]} />
             {!t.ready && !tools ? (
               <Note tone="warn">
-                {!t.ffmpegFound && !t.whisperFound ? 'FFmpeg and Whisper.cpp are' : !t.ffmpegFound ? 'FFmpeg is' : 'Whisper.cpp is'} not installed on this computer.
-                Install {t.ffmpegFound ? 'it' : 'FFmpeg'} from the links below, or copy the prompt and let an agent do the whole setup.
+                {[ffmpegState, whisperState].filter((x) => !x.found).map((x) => x.text).join(' ')} Choose the program below, install it from the
+                links, or copy the prompt and let an agent do the whole setup.
               </Note>
+            ) : null}
+            {!t.ready && !t.ffmpegFound ? (
+              <PathField kind="ffmpeg" label="FFmpeg (ffmpeg)" botId={botId} value={ffmpeg} onChange={setFfmpeg}
+                onUse={(p) => usePath('ffmpeg', p)} disabled={locked || env.includes('RELAY_FFMPEG_BIN')} />
+            ) : null}
+            {!t.ready && !t.whisperFound ? (
+              <PathField kind="whisper" label="Whisper.cpp (whisper-cli)" botId={botId} value={whisper} onChange={setWhisper}
+                onUse={(p) => usePath('whisper', p)} disabled={locked || env.includes('RELAY_WHISPER_BIN')} />
+            ) : null}
+            {!t.ready && !t.modelFound && !installed ? (
+              <PathField kind="model" label="Or use a model file you have" botId={botId} value={modelPath} onChange={setModelPath}
+                onUse={(p) => usePath('model', p)} disabled={modelLocked || downloading} />
             ) : null}
             {recommended && advice && !t.ready ? (
               <p class="small"><strong>Recommended: {recommended.label}</strong> <span class="muted">({amount(recommended.bytes)}). {advice.reason}</span></p>
@@ -266,21 +356,18 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
                     options={host.files.map((f) => ({ value: f.path, label: f.name, detail: amount(f.bytes) }))} onChange={setModelPath} />
                 </Field>
               ) : null}
-              <Field label="Model file" hint="Absolute path of a GGML model (ggml-*.bin).">
-                <TextInput label="Model file" value={modelPath} onInput={setModelPath} mono disabled={modelLocked} />
-              </Field>
-              <Field label="FFmpeg path" hint={t.ffmpegFound ? 'Detected on the relay host.' : 'Install FFmpeg or enter its absolute path.'}>
-                <TextInput label="FFmpeg path" value={ffmpeg} onInput={setFfmpeg} mono disabled={locked || env.includes('RELAY_FFMPEG_BIN')} />
-              </Field>
-              <Field label="Whisper.cpp path" hint={t.whisperFound ? 'Detected on the relay host.' : 'Install whisper-cli or enter its absolute path.'}>
-                <TextInput label="Whisper.cpp path" value={whisper} onInput={setWhisper} mono disabled={locked || env.includes('RELAY_WHISPER_BIN')} />
-              </Field>
+              <PathField kind="model" label="Model file" botId={botId} value={modelPath} onChange={setModelPath}
+                onUse={(p) => usePath('model', p)} disabled={modelLocked || downloading} status={t.model ? `In use: ${t.model}` : undefined} />
+              <PathField kind="ffmpeg" label="FFmpeg path" botId={botId} value={ffmpeg} onChange={setFfmpeg} status={ffmpegState.text}
+                onUse={(p) => usePath('ffmpeg', p)} disabled={locked || env.includes('RELAY_FFMPEG_BIN')} />
+              <PathField kind="whisper" label="Whisper.cpp path" botId={botId} value={whisper} onChange={setWhisper} status={whisperState.text}
+                onUse={(p) => usePath('whisper', p)} disabled={locked || env.includes('RELAY_WHISPER_BIN')} />
               <Field label="Spoken language" hint="auto, or a Whisper language code such as pt or en.">
                 <TextInput label="Spoken language" value={language} onInput={setLanguage} disabled={locked || env.includes('RELAY_WHISPER_LANG')} />
               </Field>
               <div class="row">
-                <Button small busy="transcription" disabled={locked || downloading} onClick={() => void save({ enable: tools && (t.modelFound || !!modelPath) })}>
-                  Save advanced settings
+                <Button small busy="transcription" disabled={locked || downloading} onClick={() => void save({ enable: tools && t.modelFound })}>
+                  Save language
                 </Button>
               </div>
             </Disclosure>

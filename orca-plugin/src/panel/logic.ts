@@ -1,6 +1,6 @@
 // What the panel decides without the DOM or the worker: which connectors belong to which tab,
 // input checks, and what a pasted text is. Unit-tested in panel-logic.test.ts.
-import type { Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, View } from '../protocol'
+import type { Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, TranscriptionInfo, View } from '../protocol'
 
 export type TabId = 'home' | 'telegram' | 'whatsapp' | 'custom' | 'service' | 'settings'
 export const TABS: { id: TabId; label: string }[] = [
@@ -244,4 +244,16 @@ export function checklist(v: Linked): { id: string; label: string; done: boolean
     { id: 'channel', label: 'A channel connected', done: channels.some((c) => c.state === 'connected'), tab: firstChannelTab(channels) },
     { id: 'people', label: 'Someone allowed to talk', done: channels.some((c) => c.allowed.length > 0), tab: firstChannelTab(channels) }
   ]
+}
+
+/** What the relay says about a program: found, a configured path it cannot use, or nothing. */
+export function toolStatus(t: TranscriptionInfo, kind: 'ffmpeg' | 'whisper'): { found: boolean; text: string } {
+  const found = kind === 'ffmpeg' ? t.ffmpegFound : t.whisperFound
+  const used = kind === 'ffmpeg' ? t.ffmpeg : t.whisper
+  const configured = kind === 'ffmpeg' ? t.ffmpegConfigured : t.whisperConfigured
+  const name = kind === 'ffmpeg' ? 'FFmpeg' : 'Whisper.cpp'
+  if (found) return { found, text: used ? `${name} found at ${used}.` : `${name} found.` }
+  // A bare name ("ffmpeg") means "look on PATH", not a configured path.
+  if (configured && /[\\/]/.test(configured)) return { found, text: `${name}: configured path ${configured}: not found.` }
+  return { found, text: `${name} is not installed on this computer.` }
 }

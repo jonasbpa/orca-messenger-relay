@@ -16,6 +16,8 @@ export type FakeSys = Sys & {
   http: Map<string, Fetch>
   /** What `download` returns. */
   downloaded: { path: string; sha256: string }
+  /** What `pickFile` returns (`undefined`: no dialog program on this system). */
+  picked: string | null | undefined
   onStart?: (child: FakeChild) => void
 }
 
@@ -34,6 +36,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     answers: new Map(),
     http: new Map(),
     downloaded: { path: '/tmp/archive', sha256: 'ab'.repeat(32) },
+    picked: null,
     fetch: async (url, init) => {
       for (const [prefix, handler] of sys.http) if (url.startsWith(prefix)) return handler(url, init)
       return relayFetch(url, init)
@@ -94,6 +97,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       if (to) sys.files.set(norm(to), file)
       return { path, sha256: createHash('sha256').update(file).digest('hex') }
     },
+    pickFile: async () => sys.picked,
     remove: async (p) => {
       const n = norm(p)
       for (const k of [...sys.files.keys()]) if (k === n || k.startsWith(`${n}/`)) sys.files.delete(k)

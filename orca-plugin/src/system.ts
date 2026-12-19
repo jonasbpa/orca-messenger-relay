@@ -1,8 +1,8 @@
 // What the worker needs from the machine, behind one object so tests replace it: files,
 // programs, child processes and HTTP. The real one uses Node's modules.
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { constants, createWriteStream } from 'node:fs'
+import { accessSync, constants, createWriteStream } from 'node:fs'
 import { mkdir, mkdtemp, open, realpath, readdir, readFile, rm, copyFile, chmod, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { Transform } from 'node:stream'
@@ -49,6 +49,70 @@ export type Sys = {
   relayFile(path: string, to?: string): Promise<{ path: string; sha256: string }>
   remove(path: string): Promise<void>
   sleep(ms: number): Promise<void>
+  /**
+   * Shows the system's own open-file dialog on this computer and returns the chosen path (null
+   * when cancelled). Orca's panel API has no open dialog, and a file input never reveals the
+   * path, so the worker asks the OS. `undefined` when this system has no dialog program.
+   */
+  pickFile(kind: PickKind, signal?: AbortSignal): Promise<string | null | undefined>
+}
+
+export type PickKind = 'ffmpeg' | 'whisper' | 'model'
+
+const PICK_TITLES: Record<PickKind, string> = {
+  ffmpeg: 'Choose ffmpeg',
+  whisper: 'Choose whisper-cli (Whisper.cpp)',
+  model: 'Choose a Whisper model (ggml-*.bin)'
+}
+
+const WINDOWS_FILTERS: Record<PickKind, string> = {
+  ffmpeg: 'ffmpeg.exe|ffmpeg.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
+  whisper: 'whisper-cli.exe|whisper-cli.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
+  model: 'Whisper models (ggml-*.bin)|ggml-*.bin|All files (*.*)|*.*'
+}
+
+/** The dialog program and its arguments for this OS (fixed strings only: nothing typed by a person). */
+export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Record<string, string | undefined>,
+  has: (name: string) => boolean): { program: string; args: string[] } | undefined {
+  const title = PICK_TITLES[kind]
+  if (platform === 'win32') {
+    const script = [
+      '$ErrorActionPreference = "Stop"',
+      '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$owner.ShowInTaskbar = $false',
+      '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
+      `$dialog.Title = '${title}'`,
+      `$dialog.Filter = '${WINDOWS_FILTERS[kind]}'`,
+      '$dialog.CheckFileExists = $true',
+      'if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.FileName) }'
+    ].join('\n')
+    const root = env.SystemRoot ?? env.SYSTEMROOT ?? 'C:\\Windows'
+    return {
+      program: win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      args: ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]
+    }
+  }
+  if (platform === 'darwin') {
+    return { program: '/usr/bin/osascript', args: ['-e', `POSIX path of (choose file with prompt "${title}")`] }
+  }
+  if (has('zenity')) return { program: 'zenity', args: ['--file-selection', `--title=${title}`] }
+  if (has('kdialog')) return { program: 'kdialog', args: ['--getopenfilename', env.HOME ?? '.', '--title', title] }
+  return undefined
+}
+
+function onPath(name: string, env: Record<string, string | undefined>): boolean {
+  const dirs = (env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':').filter(Boolean)
+  return dirs.some((dir) => {
+    try {
+      accessSync(join(dir, name), constants.X_OK)
+      return true
+    } catch {
+      return false
+    }
+  })
 }
 
 export function realSys(): Sys {
@@ -167,7 +231,18 @@ export function realSys(): Sys {
       }
     },
     remove: (p) => rm(p, { recursive: true, force: true }),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    pickFile: (kind, signal) => {
+      const command = pickCommand(process.platform, kind, process.env, (name) => onPath(name, process.env))
+      if (!command) return Promise.resolve(undefined)
+      return new Promise((resolve) => {
+        // Asynchronous: the dialog can stay open for minutes without blocking the worker.
+        execFile(command.program, command.args, { timeout: 10 * 60_000, maxBuffer: 64 * 1024, encoding: 'utf8', ...(signal ? { signal } : {}) }, (err, stdout) => {
+          const path = (stdout ?? '').replace(/\r?\n$/, '').trim()
+          resolve(err || !path ? null : path)
+        })
+      })
+    }
   }
 }
 

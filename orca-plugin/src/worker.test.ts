@@ -441,6 +441,23 @@ test('the transcription host names this bot\'s relay program and whether it can 
   assert.equal(JSON.stringify(after).includes(ADMIN), false)
 })
 
+test('paths are checked and picked only for this bot\'s local relay; the dialog answer reaches the panel', async () => {
+  const { relay, sys } = setUp()
+  relay.info.transcription = { enabled: null, ready: false, ffmpegFound: false, whisperFound: false, modelFound: false, language: 'auto', cpuThreads: 4 }
+  discover(sys, 7781, ADMIN, BOT.id)
+  const worker = await mount(host('bot'))
+  sys.picked = '/opt/whisper/whisper-cli'
+  assert.deepEqual(await worker.request('relay.pickTranscriptionPath', { botId: BOT.id, kind: 'whisper' }), { path: '/opt/whisper/whisper-cli', supported: true })
+  sys.picked = null
+  assert.deepEqual(await worker.request('relay.pickTranscriptionPath', { botId: BOT.id, kind: 'model' }), { path: null, supported: true })
+  sys.picked = undefined
+  assert.deepEqual(await worker.request('relay.pickTranscriptionPath', { botId: BOT.id, kind: 'ffmpeg' }), { path: null, supported: false })
+  await assert.rejects(worker.request('relay.pickTranscriptionPath', { botId: BOT.id, kind: 'shell' as never }), /Unknown path kind/)
+  const missing = await worker.request('relay.checkTranscriptionPath', { botId: BOT.id, kind: 'whisper', path: '"/definitely/missing/whisper-cli"' })
+  assert.deepEqual(missing, { ok: false, message: 'Configured path /definitely/missing/whisper-cli: not found.' })
+  await assert.rejects(worker.request('relay.checkTranscriptionPath', { botId: 'bot-2', kind: 'whisper', path: '/x' }), /./)
+})
+
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
   const { relay } = setUp()
   const h = host('bot')

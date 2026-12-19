@@ -215,3 +215,84 @@ export async function downloadWhisperModel(
     await rm(staging, { recursive: true, force: true })
   }
 }
+
+export type PathKind = 'ffmpeg' | 'whisper' | 'model'
+export type PathCheck = { ok: true; path: string; detail: string; version: string | null } | { ok: false; message: string }
+
+const PROGRAMS: Record<Exclude<PathKind, 'model'>, { name: string; args: string[]; looks: RegExp; version: RegExp }> = {
+  ffmpeg: { name: 'ffmpeg', args: ['-version'], looks: /ffmpeg version/i, version: /ffmpeg version (\S+)/i },
+  whisper: { name: 'whisper-cli', args: ['--help'], looks: /whisper|usage:/i, version: /whisper(?:\.cpp)?[^\n]*?\bv?(\d+\.\d+\.\d+)/i }
+}
+
+/** A path as typed or pasted: trimmed, without one pair of quotes (Windows' Copy as path). */
+export function unquotePath(raw: string): string {
+  const p = raw.trim()
+  return p.length > 1 && p.startsWith('"') && p.endsWith('"') ? p.slice(1, -1).trim() : p
+}
+
+function tryRun(program: string, args: string[], sys: Sys): Promise<{ ok: boolean; output: string; reason: string }> {
+  const env = Object.fromEntries(Object.entries(sys.env).filter(([key]) => /^(PATH|SystemRoot|WINDIR|TEMP|TMP|HOME)$/i.test(key)))
+  return new Promise((resolve) => {
+    const done = (err: Error | null, stdout: string, stderr: string) => {
+      const output = `${stdout}\n${stderr}`
+      if (!err) return resolve({ ok: true, output, reason: '' })
+      const failure = err as NodeJS.ErrnoException & { code?: string | number; killed?: boolean }
+      // A program that prints its usage and exits non-zero still ran.
+      if (typeof failure.code === 'number') return resolve({ ok: true, output, reason: '' })
+      const reason = failure.killed ? 'it did not finish within 15 seconds' : typeof failure.code === 'string' ? failure.code : err.message.split('\n')[0]
+      resolve({ ok: false, output, reason })
+    }
+    try {
+      execFile(program, args, { env, timeout: 15000, maxBuffer: 512 * 1024, windowsHide: true }, (err, stdout, stderr) => done(err, stdout, stderr))
+    } catch (err) {
+      // Windows throws at once for a file it cannot start (spawn UNKNOWN).
+      done(err as Error, '', '')
+    }
+  })
+}
+
+/**
+ * Checks a path before it goes to the relay: it exists, is the right kind of file, and (for
+ * programs) runs and looks like the tool. A folder is searched for the program. The messages
+ * name the path, so "configured path X: not found" never reads as "not installed".
+ */
+export async function checkTranscriptionPath(sys: Sys, kind: PathKind, raw: string): Promise<PathCheck> {
+  const { isAbsolute, join } = pathsOf(sys)
+  let path = unquotePath(raw)
+  const exe = (name: string) => sys.platform === 'win32' ? `${name}.exe` : name
+  const what = kind === 'model' ? 'Whisper model (ggml-*.bin)' : exe(PROGRAMS[kind].name)
+  if (!path) return { ok: false, message: `Enter the absolute path of ${what}.` }
+  if (!isAbsolute(path) || /[\u0000-\u001f]/.test(path)) return { ok: false, message: `Enter the absolute path of ${what}, not ${path}.` }
+  let info = await stat(path).catch(() => null)
+  if (!info) return { ok: false, message: `Configured path ${path}: not found.` }
+  if (info.isDirectory()) {
+    if (kind === 'model') return { ok: false, message: `${path} is a folder: choose the model file (ggml-*.bin) inside it.` }
+    const name = exe(PROGRAMS[kind].name)
+    const inside = [join(path, name), join(path, 'Release', name), join(path, 'bin', name), join(path, 'build', 'bin', name)]
+    const found = (await Promise.all(inside.map(async (p) => ((await stat(p).catch(() => null))?.isFile() ? p : null)))).find(Boolean)
+    if (!found) return { ok: false, message: `${path} is a folder without ${name} inside.` }
+    path = found
+    info = await stat(path)
+  }
+  if (!info.isFile()) return { ok: false, message: `Configured path ${path}: not a file.` }
+  if (kind === 'model') {
+    const file = await open(path, 'r').catch(() => null)
+    if (!file) return { ok: false, message: `Configured path ${path}: not readable.` }
+    try {
+      const header = Buffer.alloc(4)
+      const read = await file.read(header, 0, 4, 0)
+      if (read.bytesRead !== 4 || header.readUInt32LE() !== 0x67676d6c) return { ok: false, message: `${path} is not a GGML Whisper model.` }
+    } finally {
+      await file.close()
+    }
+    const name = path.split(/[\\/]/).pop() ?? ''
+    const model = WHISPER_MODELS.find((m) => name === modelFilename(m.id))
+    return { ok: true, path, version: null, detail: `${model ? model.label : name} model, ${Math.round(info.size / 1024 ** 2)} MiB` }
+  }
+  const tool = PROGRAMS[kind]
+  const run = await tryRun(path, tool.args, sys)
+  if (!run.ok) return { ok: false, message: `Configured path ${path}: not executable (${run.reason}).` }
+  if (!tool.looks.test(run.output)) return { ok: false, message: `${path} runs, but it does not look like ${exe(tool.name)}.` }
+  const version = tool.version.exec(run.output)?.[1] ?? null
+  return { ok: true, path, version, detail: `${exe(tool.name)}${version ? ` ${version}` : ''} runs` }
+}

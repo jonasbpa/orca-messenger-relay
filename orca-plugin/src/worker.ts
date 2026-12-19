@@ -51,7 +51,7 @@ import {
 import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
 import { deleteWebhook, listWebhooks } from './webhooks'
-import { downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
+import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
 
 /** Storage: relays on other machines, `{ [botId]: { url } }` (their tokens are secrets). */
@@ -801,6 +801,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('relay.transcriptionAcceleration', async ({ botId }) => {
     const { transcription } = await relays.localTranscription(botId)
     return inspectAcceleration(deps.sys, transcription)
+  })
+  orca.panels.handle('relay.checkTranscriptionPath', async ({ botId, kind, path }) => {
+    await relays.localTranscription(botId)
+    if (!['ffmpeg', 'whisper', 'model'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
+    return checkTranscriptionPath(deps.sys, kind, String(path ?? ''))
+  })
+  let picking = false
+  // The dialog closes with the request (the panel's timeout, or the panel closing).
+  orca.panels.handle('relay.pickTranscriptionPath', async ({ botId, kind }, context) => {
+    await relays.localTranscription(botId)
+    if (!['ffmpeg', 'whisper', 'model'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
+    if (picking) throw new RelayError('A file dialog is already open.', 'conflict')
+    picking = true
+    try {
+      const path = await deps.sys.pickFile(kind, context.signal)
+      return { path: path ?? null, supported: path !== undefined }
+    } finally {
+      picking = false
+    }
   })
   orca.panels.handle('relay.downloadModel', ({ botId, model, directory }) => relays.downloadModel(botId, model, directory))
   orca.panels.handle('relay.modelDownload', async ({ botId }) => {

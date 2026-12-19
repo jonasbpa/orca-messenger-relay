@@ -1,6 +1,6 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 import type { ModelFile, ModelId, WhisperHardware } from './transcription-models'
-import type { ModelDownload } from './transcription'
+import type { ModelDownload, PathCheck, PathKind } from './transcription'
 
 /** The Orca bot selected in the left sidebar, from its home folder's bot.json. */
 export type Bot = { id: string; name: string }
@@ -94,6 +94,11 @@ export type TranscriptionInfo = {
   ffmpeg?: string | null
   whisper?: string | null
   model?: string | null
+  /** Local session only (newer relays): the configured paths and why transcription cannot run. */
+  ffmpegConfigured?: string | null
+  whisperConfigured?: string | null
+  problem?: string | null
+  notes?: string[]
 }
 
 export type TranscriptionEdit = { enabled?: boolean; ffmpeg?: string; whisper?: string; model?: string; language?: string }
@@ -236,6 +241,10 @@ declare module 'orca' {
     'relay.transcriptionHost': { input: BotInput & { directory?: string }; output: TranscriptionHost }
     'relay.transcriptionAcceleration': { input: BotInput; output: NonNullable<WhisperHardware['accelerator']> | null }
     'relay.downloadModel': { input: BotInput & { model: ModelId; directory: string }; output: ModelDownload }
+    /** Checks a program or model path on the relay's computer before it is saved. */
+    'relay.checkTranscriptionPath': { input: BotInput & { kind: PathKind; path: string }; output: PathCheck }
+    /** Shows the system's open-file dialog; `supported: false` when this system has none. */
+    'relay.pickTranscriptionPath': { input: BotInput & { kind: PathKind }; output: { path: string | null; supported: boolean } }
     'relay.modelDownload': { input: BotInput; output: ModelDownload }
     'relay.cancelModelDownload': { input: BotInput; output: ModelDownload }
     /** Removes a channel from the bot's relay, then waits for the relay to come back. */
