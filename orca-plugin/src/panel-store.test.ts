@@ -249,3 +249,25 @@ test('the transcription prompt for an agent is copied, or the panel says it coul
   assert.equal(await s.copyAgentPrompt('again'), false)
   assert.equal(s.state.toast?.tone, 'danger')
 })
+
+test('Choose opens the system dialog for a local build, then shows the same review', async () => {
+  const offer = { path: '/home/u/build/orca-relay', sha256: 'ab'.repeat(32), reviewId: 'r1' }
+  let picked: { path: string | null; supported: boolean } = { path: offer.path, supported: true }
+  const { s, asked } = store({
+    'relay.view': () => linked([]),
+    'relay.pickLocalBuild': () => picked,
+    'relay.reviewLocalBuild': () => offer
+  }, { localExecutableSelection: true })
+  await s.refresh()
+  await s.chooseLocalBuild()
+  assert.deepEqual(asked.slice(1), [['relay.pickLocalBuild', { botId: 'bot-1' }], ['relay.reviewLocalBuild', { botId: 'bot-1', path: offer.path }]])
+  assert.equal(s.state.localBuildPath, offer.path)
+  assert.deepEqual(s.state.localBuild, offer)
+  s.set({ localBuild: null })
+  picked = { path: null, supported: true }
+  await s.chooseLocalBuild()
+  assert.equal(asked.length, 4, 'a cancelled dialog reviews nothing')
+  picked = { path: null, supported: false }
+  await s.chooseLocalBuild()
+  assert.match(s.state.toast?.text ?? '', /no file dialog/)
+})

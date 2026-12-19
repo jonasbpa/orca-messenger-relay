@@ -254,6 +254,29 @@ export class Store {
     }
   }
 
+  /** The system's file dialog for the build, then the same review (path and SHA-256). */
+  async chooseLocalBuild(): Promise<void> {
+    const bot = this.bot
+    if (!bot || this.state.busy || !this.canSelectLocalBuild) return
+    this.set({ busy: 'chooseLocalBuild', toast: null })
+    let picked: { path: string | null; supported: boolean } | null = null
+    try {
+      picked = await this.bridge.request('relay.pickLocalBuild', { botId: bot.id }, SLOW) as { path: string | null; supported: boolean }
+    } catch (err) {
+      if (this.bot?.id === bot.id) this.toast('danger', message(err))
+    } finally {
+      if (this.bot?.id === bot.id) this.set({ busy: null })
+    }
+    if (!picked || this.bot?.id !== bot.id) return
+    if (!picked.supported) {
+      this.toast('info', 'This computer has no file dialog Orca can open. Paste the path instead.')
+      return
+    }
+    if (!picked.path) return
+    this.set({ localBuildPath: picked.path })
+    await this.reviewLocalBuild()
+  }
+
   async useLocalBuild(): Promise<void> {
     const bot = this.bot
     const offer = this.state.localBuild

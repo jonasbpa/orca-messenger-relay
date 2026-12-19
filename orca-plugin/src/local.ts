@@ -142,7 +142,11 @@ function checkedArchive(sys: Sys, version: string, release: Release): Archive | 
   return { version, name, url, digest: asset.digest.slice(7).toLowerCase() }
 }
 
-export async function relayUpgradeRelease(sys: Sys, running: string, plugin: string): Promise<Archive | null> {
+/**
+ * The newest verified release this panel can move a relay to: newer than the running one, or,
+ * for a local build, the same version too (going back to the official program).
+ */
+export async function relayUpgradeRelease(sys: Sys, running: string, plugin: string, localBuild = false): Promise<Archive | null> {
   if (!releaseTarget(sys.platform, sys.arch)) return null
   const res = await sys.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
     headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(5000)
@@ -152,7 +156,7 @@ export async function relayUpgradeRelease(sys: Sys, running: string, plugin: str
   const release = (await res.json()) as Release
   const version = /^v(\d+\.\d+\.\d+)$/.exec(release.tag_name ?? '')?.[1]
   if (!version || release.draft || release.prerelease || !supportsPanelRelease(version) ||
-      !olderVersion(running, version) || olderVersion(version, plugin)) return null
+      (localBuild ? olderVersion(version, running) : !olderVersion(running, version)) || olderVersion(version, plugin)) return null
   return checkedArchive(sys, version, release)
 }
 

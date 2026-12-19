@@ -246,6 +246,13 @@ export function checklist(v: Linked): { id: string; label: string; done: boolean
   ]
 }
 
+/** A relay that says it is not an official release program (older relays say nothing). */
+export function localBuild(relay: RelayInfo | null | undefined): { title: string; path: string | null } | null {
+  if (relay?.build?.official !== false) return null
+  const path = relay.build.executable ?? null
+  return { title: `Local build, not an official release${path ? `: ${path}` : ''}`, path }
+}
+
 /** What the relay says about a program: found, a configured path it cannot use, or nothing. */
 export function toolStatus(t: TranscriptionInfo, kind: 'ffmpeg' | 'whisper'): { found: boolean; text: string } {
   const found = kind === 'ffmpeg' ? t.ffmpegFound : t.whisperFound

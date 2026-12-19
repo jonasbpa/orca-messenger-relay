@@ -393,6 +393,10 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
   await assert.rejects(worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: 'other', trusted: true }, panel),
     /confirm that you trust it/)
 
+  sys.picked = '/home/u/builds/orca-relay'
+  assert.deepEqual(await worker.request('relay.pickLocalBuild', { botId: BOT.id }, panel), { path: local, supported: true })
+  await assert.rejects(worker.request('relay.pickLocalBuild', { botId: BOT.id }, { panel: 'elsewhere' }), /in Messenger Relay/)
+
   // A file changed after its review is never copied or run.
   const changed = await worker.request('relay.reviewLocalBuild', { botId: BOT.id, path: local }, panel)
   sys.files.set(local, 'swapped build')

@@ -64,6 +64,9 @@ const STATUS_ITEM = 'relay'
 type Focus = { kind: 'bot'; bot: Bot } | { kind: 'none' } | { kind: 'unknown'; reason: string }
 type Reach = { url: string; token: string; kind: 'local' | 'remote'; instance?: Instance }
 
+/** The relay says it is not an official release program (older relays say nothing). */
+const isLocalBuild = (running: { version: string; build?: { official?: boolean } }) => running.build?.official === false
+
 /** Test seams. */
 export const deps: {
   sys: Sys
@@ -418,7 +421,7 @@ class Relays {
 
   async upgrade(botId: string, version: string, running: string): Promise<View> {
     const initial = await this.upgradeTarget(botId)
-    const archive = await relayUpgradeRelease(deps.sys, initial.running.version, await pluginVersion())
+    const archive = await relayUpgradeRelease(deps.sys, initial.running.version, await pluginVersion(), isLocalBuild(initial.running))
     if (initial.running.version !== running || archive?.version !== version) {
       throw new RelayError('The relay or release changed. Check for an update again.', 'conflict')
     }
@@ -616,6 +619,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     return panel.id
   }
+  // One system file dialog at a time.
+  let picking = false
+  const pickOnce = async (pick: () => Promise<string | null | undefined>) => {
+    if (picking) throw new RelayError('A file dialog is already open.', 'conflict')
+    picking = true
+    try {
+      const path = await pick()
+      return { path: path ?? null, supported: path !== undefined }
+    } finally {
+      picking = false
+    }
+  }
   const changingRelay = new Set<string>()
   const oneRelayEdit = async <T>(botId: string, edit: () => Promise<T>): Promise<T> => {
     if (changingRelay.has(botId)) throw new RelayError('Another change to this relay is in progress.', 'conflict')
@@ -651,7 +666,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.checkUpgrade', async ({ botId }) => {
     const { running } = await relays.upgradeTarget(botId)
-    const release = await relayUpgradeRelease(deps.sys, running.version, await pluginVersion())
+    const release = await relayUpgradeRelease(deps.sys, running.version, await pluginVersion(), isLocalBuild(running))
     return release ? { version: release.version, running: running.version } : null
   })
   orca.panels.handle('relay.upgrade', ({ botId, version, running }) =>
@@ -665,6 +680,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const offer = { ...file, reviewId: randomUUID() }
     localReviews.set(botId, { offer, initial, panel, expires: Date.now() + 5 * 60_000 })
     return offer
+  })
+
+  orca.panels.handle('relay.pickLocalBuild', async ({ botId }, context) => {
+    relayPanel(context)
+    await relays.upgradeTarget(botId)
+    return pickOnce(() => deps.sys.pickFile('relay', context.signal))
   })
 
   orca.panels.handle('relay.useLocalBuild', ({ botId, reviewId, trusted }, context) => oneRelayEdit(botId, async () => {
@@ -807,19 +828,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!['ffmpeg', 'whisper', 'model'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
     return checkTranscriptionPath(deps.sys, kind, String(path ?? ''))
   })
-  let picking = false
   // The dialog closes with the request (the panel's timeout, or the panel closing).
   orca.panels.handle('relay.pickTranscriptionPath', async ({ botId, kind }, context) => {
     await relays.localTranscription(botId)
     if (!['ffmpeg', 'whisper', 'model'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
-    if (picking) throw new RelayError('A file dialog is already open.', 'conflict')
-    picking = true
-    try {
-      const path = await deps.sys.pickFile(kind, context.signal)
-      return { path: path ?? null, supported: path !== undefined }
-    } finally {
-      picking = false
-    }
+    return pickOnce(() => deps.sys.pickFile(kind, context.signal))
   })
   orca.panels.handle('relay.downloadModel', ({ botId, model, directory }) => relays.downloadModel(botId, model, directory))
   orca.panels.handle('relay.modelDownload', async ({ botId }) => {

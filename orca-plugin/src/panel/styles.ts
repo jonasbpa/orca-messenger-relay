@@ -67,7 +67,7 @@ h2, h3, h4, p { margin: 0; }
 .avatar-lg { width: 44px; height: 44px; font-size: 19px; }
 .top-text { flex: 1; min-width: 0; }
 .top-name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.top-sub { margin-top: 2px; }
+.top-sub { margin-top: 2px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
 /* Tabs */
 .tabs {

@@ -57,18 +57,20 @@ export type Sys = {
   pickFile(kind: PickKind, signal?: AbortSignal): Promise<string | null | undefined>
 }
 
-export type PickKind = 'ffmpeg' | 'whisper' | 'model'
+export type PickKind = 'ffmpeg' | 'whisper' | 'model' | 'relay'
 
 const PICK_TITLES: Record<PickKind, string> = {
   ffmpeg: 'Choose ffmpeg',
   whisper: 'Choose whisper-cli (Whisper.cpp)',
-  model: 'Choose a Whisper model (ggml-*.bin)'
+  model: 'Choose a Whisper model (ggml-*.bin)',
+  relay: 'Choose an orca-relay build'
 }
 
 const WINDOWS_FILTERS: Record<PickKind, string> = {
   ffmpeg: 'ffmpeg.exe|ffmpeg.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
   whisper: 'whisper-cli.exe|whisper-cli.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
-  model: 'Whisper models (ggml-*.bin)|ggml-*.bin|All files (*.*)|*.*'
+  model: 'Whisper models (ggml-*.bin)|ggml-*.bin|All files (*.*)|*.*',
+  relay: 'orca-relay.exe|orca-relay.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*'
 }
 
 /** The dialog program and its arguments for this OS (fixed strings only: nothing typed by a person). */

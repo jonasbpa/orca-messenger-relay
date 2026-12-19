@@ -80,7 +80,11 @@ export type RelayInfo = {
   delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }
   pending: { buffered: number }
   transcription?: TranscriptionInfo
+  /** Newer relays: an official release program, or a local build (`executable` only for the relay's own session). */
+  build?: RelayBuild
 }
+
+export type RelayBuild = { official: boolean; release: string | null; executable?: string | null }
 
 export type TranscriptionInfo = {
   enabled: boolean | null
@@ -221,6 +225,8 @@ declare module 'orca' {
     'relay.checkUpgrade': { input: BotInput; output: { version: string; running: string } | null }
     'relay.upgrade': { input: BotInput & { version: string; running: string }; output: View }
     'relay.reviewLocalBuild': { input: BotInput & { path: string }; output: LocalRelayBuild }
+    /** Shows the system's open-file dialog for an orca-relay build; `supported: false` when this system has none. */
+    'relay.pickLocalBuild': { input: BotInput; output: { path: string | null; supported: boolean } }
     'relay.useLocalBuild': { input: BotInput & { reviewId: string; trusted: boolean }; output: View }
     /** Sets up a new relay for the bot and starts it in the chosen mode. */
     'relay.create': { input: BotInput & { mode: RelayMode }; output: View }

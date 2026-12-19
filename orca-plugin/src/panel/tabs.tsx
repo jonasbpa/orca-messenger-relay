@@ -10,6 +10,7 @@ import {
   dirty,
   groupsSupported,
   health,
+  localBuild,
   problemText,
   tabOf,
   tabHealth,
@@ -66,6 +67,7 @@ function Header() {
   const v = s.state.view
   if (v?.focus !== 'bot') return null
   const status = v.link ? relayTone(v) : { tone: 'off' as Tone, text: 'not set up' }
+  const built = v.link ? localBuild(v.relay) : null
   return (
     <header class="top">
       <div class="avatar" aria-hidden="true">
@@ -75,6 +77,8 @@ function Header() {
         <div class="top-name">{v.bot.name}</div>
         <div class="top-sub">
           <Pill tone={status.tone}>Relay {status.text}</Pill>
+          {v.link && v.relay ? <span class="muted small">v{v.relay.version}</span> : null}
+          {built ? <span title={built.title} aria-label={built.title}><Pill tone="warn">Local build</Pill></span> : null}
         </div>
       </div>
       <IconButton icon="refresh" label="Refresh" onClick={() => s.refresh()} />
@@ -168,11 +172,21 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
 
 function RelayUpgradeCard({ v }: { v: Linked }) {
   const s = useStore()
-  if (!v.link.upgradeNeeded && !v.link.canUpgrade) return null
+  const built = localBuild(v.relay)
+  if (!v.link.upgradeNeeded && !v.link.canUpgrade && !built) return null
   const current = v.relay?.version
   return (
-    <Card title="Update relay" icon="download">
+    <Card title="Update relay" icon="download" extra={built ? <span title={built.title}><Pill tone="warn">Local build</Pill></span> : undefined}>
       <div class="stack">
+        {built ? (
+          <Note tone="warn">
+            <strong>Local build, not an official release.</strong>{' '}
+            {v.link.canUpgrade
+              ? 'To go back to the official release, use Check for update below; it installs the newest verified release even when its version number is the same.'
+              : 'To go back to the official release, install it with the program that runs this relay.'}
+            {built.path ? <div class="mono small" style={{ overflowWrap: 'anywhere', marginTop: '4px' }}>{built.path}</div> : null}
+          </Note>
+        ) : null}
         <p class="muted">
           {v.link.upgradeNeeded
             ? `${v.bot.name}’s relay${current ? ` (v${current})` : ''} needs a compatible build for this panel${v.relay?.transcription ? '.' : ', including transcription setup.'}`
@@ -187,9 +201,12 @@ function RelayUpgradeCard({ v }: { v: Linked }) {
             {s.canSelectLocalBuild ? (
               <Disclosure icon="terminal" title="Use a local build">
                 <div class="stack">
-                  <Field label="Executable path" hint="Paste the absolute path to a trusted orca-relay executable on this computer.">
-                    <TextInput label="Executable path" value={s.state.localBuildPath} mono
-                      onInput={(localBuildPath) => s.set({ localBuildPath })} onEnter={() => s.reviewLocalBuild()} />
+                  <Field label="Executable path" hint="Choose or paste the absolute path to a trusted orca-relay executable on this computer.">
+                    <div class="input-row">
+                      <TextInput label="Executable path" value={s.state.localBuildPath} mono
+                        onInput={(localBuildPath) => s.set({ localBuildPath })} onEnter={() => s.reviewLocalBuild()} />
+                      <Button small busy="chooseLocalBuild" onClick={() => s.chooseLocalBuild()}>Choose…</Button>
+                    </div>
                   </Field>
                   <div class="row">
                     <Button busy="reviewLocalBuild" disabled={!s.state.localBuildPath.trim()} onClick={() => s.reviewLocalBuild()}>
