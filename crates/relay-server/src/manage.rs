@@ -556,6 +556,24 @@ fn clearing_webhook_checks_the_bound_orca_hook_without_disclosing_the_key() {
 
 #[cfg(test)]
 #[test]
+fn pasted_quoted_paths_are_unquoted() {
+    assert_eq!(unquote("  \"C:\\tools\\whisper-cli.exe\" "), "C:\\tools\\whisper-cli.exe");
+    assert_eq!(unquote("/opt/whisper-cli"), "/opt/whisper-cli");
+    assert_eq!(unquote("\"half"), "\"half");
+    let source = "[transcription]\nlanguage = \"auto\"\n";
+    let quoted = if cfg!(windows) { "\"C:\\tools\\whisper-cli.exe\"" } else { "\"/opt/whisper-cli\"" };
+    let edit = SettingsEdit {
+        transcription: Some(TranscriptionEdit {
+            whisper: Some(quoted.into()),
+            ..TranscriptionEdit::default()
+        }),
+        ..SettingsEdit::default()
+    };
+    let next: toml::Table = toml::from_str(&apply_settings(source, &edit).unwrap()).unwrap();
+    assert_eq!(next["transcription"]["whisper"].as_str(), Some(unquote(quoted)));
+}
+
+#[test]
 fn opting_out_preserves_existing_transcription_files_and_language() {
     let source = "[transcription]\nmodel = \"models/current.bin\"\nlanguage = \"pt\"\necho = false\n";
     let edit = SettingsEdit {
@@ -616,7 +634,8 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
         }
         for (key, path) in [("ffmpeg", &t.ffmpeg), ("whisper", &t.whisper), ("model", &t.model)] {
             if let Some(path) = path {
-                let path = path.trim();
+                // Windows' "Copy as path" wraps the path in quotes.
+                let path = unquote(path);
                 if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
                     return Err(invalid(format!("transcription {key}: enter an absolute file path")));
                 }
@@ -692,6 +711,12 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
     Ok(doc.to_string())
 }
 
+/// A path as typed or pasted: trimmed, without one pair of surrounding quotes.
+pub fn unquote(path: &str) -> &str {
+    let p = path.trim();
+    p.strip_prefix('"').and_then(|p| p.strip_suffix('"')).map(str::trim).unwrap_or(p)
+}
+
 /// Applies a relay-wide settings edit to `relay.toml` (refused where a `RELAY_*` variable
 /// decides), checked and written like a connector edit. The caller restarts the relay.
 pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditError> {
@@ -736,12 +761,12 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
             && [&t.ffmpeg, &t.whisper, &t.model]
                 .into_iter()
                 .flatten()
-                .any(|path| !Path::new(path.trim()).is_file())
+                .any(|path| !Path::new(unquote(path)).is_file())
         {
             return Err(invalid("A selected transcription file does not exist on the relay host"));
         }
         if let Some(model) = &t.model {
-            crate::transcriber::validate_model(Path::new(model.trim())).map_err(invalid)?;
+            crate::transcriber::validate_model(Path::new(unquote(model))).map_err(invalid)?;
         }
         if t.enabled == Some(true) {
             let check = crate::transcriber::Transcriber::new(parsed.transcription, parsed.inbox_dir);

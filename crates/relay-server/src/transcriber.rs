@@ -141,6 +141,12 @@ impl Transcriber {
             view["ffmpeg"] = serde_json::json!(tools.ffmpeg);
             view["whisper"] = serde_json::json!(tools.whisper);
             view["model"] = serde_json::json!(self.config.model);
+            // What the settings say, and why a configured path is not the one used: a panel can
+            // tell "configured path X: not found" from "not installed".
+            view["ffmpegConfigured"] = serde_json::json!(self.config.ffmpeg);
+            view["whisperConfigured"] = serde_json::json!(self.config.whisper);
+            view["problem"] = serde_json::json!(tools.problem);
+            view["notes"] = serde_json::json!(tools.notes);
         }
         view
     }
@@ -273,5 +279,54 @@ async fn run(
         Ok(Ok(out)) => Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())),
         Ok(Err(e)) => Err(format!("{} failed: {e}", bin.display())),
         Err(_) => Err(format!("{} timed out", bin.file_name().unwrap_or_default().to_string_lossy())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(whisper: Option<String>, model: Option<String>) -> TranscriptionConfig {
+        TranscriptionConfig {
+            enabled: Some(true),
+            ffmpeg: "ffmpeg".into(),
+            whisper,
+            model,
+            language: "auto".into(),
+            echo: false,
+        }
+    }
+
+    #[test]
+    fn the_local_view_names_a_configured_path_that_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("relay-transcriber-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing").join(if cfg!(windows) { "whisper-cli.exe" } else { "whisper-cli" });
+        let missing = missing.to_string_lossy().into_owned();
+        let ffmpeg = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        std::fs::write(&ffmpeg, b"").unwrap();
+        let ffmpeg = ffmpeg.to_string_lossy().into_owned();
+        let mut c = config(Some(missing.clone()), None);
+        c.ffmpeg = ffmpeg.clone();
+        let t = Transcriber::new(c, dir.clone());
+        let local = t.settings(true);
+        assert_eq!(local["whisperConfigured"], serde_json::json!(missing));
+        assert_eq!(local["ffmpegConfigured"], serde_json::json!(ffmpeg));
+        assert_eq!(local["ffmpegFound"], serde_json::json!(true));
+        // Not installed and moved away read differently: the configured path is named either way.
+        let said = format!("{} {}", local["problem"].as_str().unwrap_or(""), local["notes"]);
+        assert!(said.contains(&format!("not found at {missing}")), "{said}");
+        // Remote admins never see paths or the reasons that name them.
+        let remote = t.settings(false);
+        for key in ["whisperConfigured", "ffmpegConfigured", "problem", "notes", "whisper", "model"] {
+            assert!(remote.get(key).is_none(), "{key} leaked");
+        }
+
+        let model = dir.join("ggml-base.bin");
+        std::fs::write(&model, b"lmgg").unwrap();
+        let found =
+            Transcriber::new(config(Some(missing), Some(model.to_string_lossy().into_owned())), dir.clone());
+        assert_eq!(found.settings(true)["modelFound"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
