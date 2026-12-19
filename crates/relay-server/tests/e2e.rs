@@ -951,6 +951,12 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     assert_eq!(list["editable"], true);
     assert!(list["transcription"]["modelFound"].is_boolean());
     assert!(list["transcription"].get("ffmpeg").is_none());
+    // A test build is a local build; only the relay's own session learns its executable.
+    assert_eq!(
+        list["build"]["official"],
+        option_env!("ORCA_RELAY_RELEASE").is_some_and(|r| !r.trim().is_empty())
+    );
+    assert!(list["build"].get("executable").is_none());
     let res = client
         .put(format!("{base}/v1/settings"))
         .bearer_auth(ADMIN)

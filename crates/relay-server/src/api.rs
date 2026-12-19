@@ -469,6 +469,7 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
         "connectors": list,
         "settings": crate::manage::describe_settings(&core.config),
         "transcription": core.transcriber.settings(session(&core, &headers)),
+        "build": crate::core::build_info(session(&core, &headers)),
         "delivery": delivery(&core),
         "webhook": {
             "configured": core.config.webhook.url.is_some(),

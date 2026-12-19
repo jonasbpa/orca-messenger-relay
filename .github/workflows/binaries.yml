@@ -80,6 +80,9 @@ jobs:
       # The Linux programs are built in a container of the oldest supported system (see the script).
       - name: Build
         shell: bash
+        env:
+          # Marks the program as this official release (`build.official` in the relay's API).
+          ORCA_RELAY_RELEASE: ${{ env.TAG }}
         run: |
           archive="$(bash scripts/build-archive.sh "${TAG#v}" ${{ matrix.target }})"
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"

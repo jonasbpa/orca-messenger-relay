@@ -356,6 +356,7 @@ fn main() -> ExitCode {
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
                         "features": { "transcriptionSetup": true, "transcriptionCli": true },
+                        "build": relay_server::core::build_info(false),
                     })
                 );
                 Ok(true)

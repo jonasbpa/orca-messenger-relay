@@ -8,9 +8,11 @@
 #     -e RELAY_TELEGRAM_ALLOWED_USERS=... ghcr.io/jonasbpa/orca-relay
 
 FROM rust:1.100-bookworm AS relay
+# Set by the release workflow only: an image built anywhere else reports a local build.
+ARG ORCA_RELAY_RELEASE=
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p orca-relay --features whatsapp-rust,tls \
+RUN ORCA_RELAY_RELEASE="$ORCA_RELAY_RELEASE" cargo build --release --locked -p orca-relay --features whatsapp-rust,tls \
  && cp target/release/orca-relay /orca-relay
 
 FROM golang:1.27-bookworm AS whatsmeow

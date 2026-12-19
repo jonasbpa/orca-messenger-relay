@@ -26,6 +26,23 @@ use crate::transcriber::Transcriber;
 /// Relay version, announced to connectors and in `/v1/status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The release tag of an official build: the release workflows set `ORCA_RELAY_RELEASE` when
+/// they compile the archives and images. Any other build (cargo build, a local or dev archive)
+/// has none and reports itself as a local build.
+pub fn release() -> Option<&'static str> {
+    option_env!("ORCA_RELAY_RELEASE").map(str::trim).filter(|r| !r.is_empty())
+}
+
+/// What `GET /v1/connectors` and `orca-relay paths` say about this program. The executable's
+/// path goes only to the relay's own session (a program of its user on its machine).
+pub fn build_info(local: bool) -> serde_json::Value {
+    let mut build = serde_json::json!({ "official": release().is_some(), "release": release() });
+    if local {
+        build["executable"] = serde_json::json!(std::env::current_exe().ok());
+    }
+    build
+}
+
 /// Builds built-in connectors by kind (`telegram`, `whatsapp-rust`); `None` for unknown kinds.
 pub type ConnectorFactory = Arc<dyn Fn(&ConnectorConfig) -> Option<Arc<dyn Connector>> + Send + Sync>;
 
@@ -1056,6 +1073,22 @@ impl Core {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    #[test]
+    fn a_build_without_the_release_marker_is_local_and_names_its_program_only_locally() {
+        let local = super::build_info(true);
+        assert_eq!(local["official"], super::release().is_some());
+        assert_eq!(local["release"].as_str(), super::release());
+        assert!(
+            local["executable"]
+                .as_str()
+                .is_some_and(|p| p.contains("relay_server") || p.contains("relay-server"))
+        );
+        assert!(super::build_info(false).get("executable").is_none());
     }
 }
 

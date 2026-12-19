@@ -123,6 +123,7 @@ jobs:
           context: .
           file: Dockerfile
           platforms: linux/${{ matrix.arch }}
+          build-args: ORCA_RELAY_RELEASE=${{ needs.prepare.outputs.tag }}
           labels: ${{ steps.labels.outputs.value }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-${{ matrix.arch }}
