@@ -54,7 +54,7 @@ pub fn render_qr(value: &str) -> Option<String> {
 
 pub async fn pair(global: &Global, a: PairArgs) -> anyhow::Result<bool> {
     let mut api = Api::resolve(global, &a.api)?;
-    if a.api.token.is_none()
+    if api.from_config
         && let Ok(l) = crate::setup::load(global)
     {
         api.token = l.config.api.admin_token.or(api.token);

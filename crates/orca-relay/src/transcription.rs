@@ -210,6 +210,7 @@ mod tests {
             url: format!("http://127.0.0.1:{port}"),
             token: "t".into(),
             orca_bot_id: bot.map(String::from),
+            bot_name: None,
         };
         let unlinked = [relay(None, 7780)];
         assert!(choose(&unlinked, Some("bot-1"), None).is_err());

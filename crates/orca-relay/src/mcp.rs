@@ -20,6 +20,7 @@ pub struct Found {
     pub url: String,
     pub token: String,
     pub orca_bot_id: Option<String>,
+    pub bot_name: Option<String>,
 }
 
 /// The discovery files of `dir`, newest first.
@@ -38,6 +39,7 @@ pub fn instances(dir: &Path) -> Vec<Found> {
                     url: v.get("url")?.as_str()?.to_string(),
                     token: v.get("token")?.as_str()?.to_string(),
                     orca_bot_id: v.get("orcaBotId").and_then(Value::as_str).map(String::from),
+                    bot_name: v.get("botName").and_then(Value::as_str).map(String::from),
                 },
             ))
         })
@@ -239,7 +241,12 @@ mod tests {
     use super::*;
 
     fn found(bot: Option<&str>) -> Found {
-        Found { url: "http://127.0.0.1:1".into(), token: "t".into(), orca_bot_id: bot.map(String::from) }
+        Found {
+            url: "http://127.0.0.1:1".into(),
+            token: "t".into(),
+            orca_bot_id: bot.map(String::from),
+            bot_name: None,
+        }
     }
 
     #[test]
