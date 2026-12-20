@@ -48,7 +48,7 @@ function failure(r: { code: number | null; stdout: string; stderr: string }): st
   return lines.slice(-2).join(' ').slice(0, 300) || `Orca's CLI ended with code ${r.code}.`
 }
 
-async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
+export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
   const env = cliEnv(sys)
   let last: string | null = null
   for (const program of await cliPrograms(sys)) {

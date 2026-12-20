@@ -51,6 +51,7 @@ import {
 import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
 import { deleteWebhook, listWebhooks } from './webhooks'
+import { ensureRelayTool, toolCommand } from './bot-tools'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
 
@@ -219,6 +220,7 @@ class Relays {
         !!this.supervisor.binaryFor(bot.id, reach.instance?.pid ?? 0),
     }
     this.follow(reach)
+    if (ours) void this.ensureTool(bot.id, reach.instance).catch((err) => this.orca.log(`could not give bot ${bot.id} its relay tools: ${message(err)}`))
     try {
       const relay = await connectors(deps.sys.fetch, reach.url, reach.token)
       link.upgradeNeeded = !relay.transcription || olderVersion(relay.version, setup.version)
@@ -306,6 +308,7 @@ class Relays {
       if (m.mode !== 'orca' || m.stopped) continue
       try {
         await this.start(botId, m)
+        await this.ensureTool(botId).catch((err) => this.orca.log(`could not give bot ${botId} its relay tools: ${message(err)}`))
       } catch (err) {
         this.orca.log(`could not start the relay of bot ${botId}: ${message(err)}`)
       }
@@ -524,6 +527,55 @@ class Relays {
     const { transcription, editable } = await connectors(deps.sys.fetch, reach.url, reach.token)
     if (!transcription) throw new RelayError('Update this relay to manage transcription.', 'conflict')
     return { transcription, editable, bot, instance: reach.instance }
+  }
+
+  /** Bots whose relay tool was checked in this worker's life, with the programs it was checked for. */
+  private toolsChecked = new Map<string, string>()
+
+  /**
+   * Registers the bot's relay tools (orca-relay mcp) as one of the bot's own MCP servers. The
+   * plugin's stable program serves it when it can pin the bot (features.mcpBot), else the bot's
+   * own relay program, else the stable one unpinned (it then finds the bot by its folder).
+   */
+  async ensureTool(botId: string, instance?: Instance): Promise<void> {
+    const managed = (await this.managed())[botId]
+    const running = instance ? this.supervisor.binaryFor(botId, instance.pid ?? 0) : null
+    const own = running ?? managed?.binary ?? null
+    // Checked once per program pair in this worker's life (and one check at a time).
+    const key = `${own ?? ''}|${managed?.binarySha256 ?? ''}`
+    if (this.toolsChecked.get(botId) === key || this.toolsChecking.has(botId)) return
+    // Orca's CLI runs synchronously: after a failure, wait before asking it again.
+    if (Date.now() - (this.toolsFailed.get(botId) ?? 0) < 10 * 60_000) return
+    this.toolsChecking.add(botId)
+    try {
+      await this.registerTool(botId, own, managed)
+      this.toolsChecked.set(botId, key)
+      this.toolsFailed.delete(botId)
+    } catch (err) {
+      this.toolsFailed.set(botId, Date.now())
+      throw err
+    } finally {
+      this.toolsChecking.delete(botId)
+    }
+  }
+
+  private toolsChecking = new Set<string>()
+  private toolsFailed = new Map<string, number>()
+
+  private async registerTool(botId: string, own: string | null, managed: Managed | undefined): Promise<void> {
+    const shared = await findBinary(deps.sys)
+    const supports = async (program: string | null) => {
+      if (!program) return false
+      if (managed?.binarySha256 && samePath(program, managed.binary) &&
+          !(await verifyLocalBinary(deps.sys, program, managed.binarySha256).then(() => true, () => false))) return false
+      return !!(await binaryInfo(deps.sys, program))?.mcpBot
+    }
+    const command = shared && await supports(shared) ? toolCommand(shared, botId)
+      : own && await supports(own) ? toolCommand(own, botId)
+        : shared ? toolCommand(shared, null) : null
+    if (!command) return
+    const result = await ensureRelayTool(deps.sys, botId, command)
+    if (result !== 'present') this.orca.log(`relay tools ${result} for bot ${botId}`)
   }
 
   /** What an agent needs to finish the setup on this machine: the relay program it can run. */
