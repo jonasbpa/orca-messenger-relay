@@ -23,6 +23,8 @@ export type Bridge = {
   /** Puts text on the clipboard; false when the frame may not. */
   copy?(text: string): Promise<boolean>
   localExecutableSelection?: boolean
+  /** The panel's own small preferences (plugin storage). */
+  prefs?: { get(key: string): Promise<unknown>; set(key: string, value: string): Promise<void> }
 }
 
 export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
@@ -64,6 +66,8 @@ export type State = {
   confirmWebhookId: string | null
   /** Replace was pressed on the saved signing secret: the paste box asks for the new one. */
   replaceSecret: boolean
+  /** The saved webhook URL is being replaced: its paste box shows again. */
+  replaceUrl: boolean
   /** The bot's webhooks in Orca, asked when the Settings tab opens. */
   hooks: { status: 'idle' | 'loading' | 'ready'; info: WebhookInfo | null }
   /** Adding a connector of your own. */
@@ -102,6 +106,7 @@ export function initial(): State {
     keepWebhook: false,
     confirmWebhookId: null,
     replaceSecret: false,
+    replaceUrl: false,
     hooks: { status: 'idle', info: null },
     now: Date.now()
   }
@@ -525,6 +530,16 @@ export class Store {
     return this.act(key, () => this.bridge.request('relay.saveSettings', { botId: bot.id, ...edit }, SLOW), done)
   }
 
+  /** A panel preference of the selected bot (null when unset or unavailable). */
+  async pref(name: string, botId: string): Promise<string | null> {
+    const value = await this.bridge.prefs?.get(`panel:${name}:${botId}`).catch(() => null)
+    return typeof value === 'string' ? value : null
+  }
+
+  async setPref(name: string, botId: string, value: string): Promise<void> {
+    await this.bridge.prefs?.set(`panel:${name}:${botId}`, value).catch(() => undefined)
+  }
+
   /** Copies a prompt for an agent; true when it is on the clipboard. */
   async copyAgentPrompt(text: string): Promise<boolean> {
     const bot = this.bot
@@ -554,7 +569,7 @@ export class Store {
       p.kind === 'url' ? 'Webhook URL saved.' : 'Signing secret saved: calls are signed now.'
     )
     if (this.bot?.id === botId) {
-      if (ok && p.kind === 'secret') this.set({ replaceSecret: false })
+      if (ok) this.set(p.kind === 'secret' ? { replaceSecret: false } : { replaceUrl: false })
       this.set(ok ? { paste: '', pasteNote: null } : { pasteNote: null })
     }
     return ok

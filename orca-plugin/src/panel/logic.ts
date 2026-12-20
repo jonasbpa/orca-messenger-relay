@@ -264,3 +264,23 @@ export function toolStatus(t: TranscriptionInfo, kind: 'ffmpeg' | 'whisper'): { 
   if (configured && /[\\/]/.test(configured)) return { found, text: `${name}: configured path ${configured}: not found.` }
   return { found, text: `${name} is not installed on this computer.` }
 }
+
+/** The saved URL never comes back from the relay: only its public hook ID, so the rest is masked. */
+export function maskedWebhookUrl(orcaHookId: string | null | undefined): string {
+  return orcaHookId ? `https://connector.orca.dev/hooks/${orcaHookId}/••••••••` : '••••••••••••••••'
+}
+
+/** Languages Whisper transcribes well, by their Whisper code. */
+export const LANGUAGES: [string, string][] = [
+  ['auto', 'Detect automatically'], ['en', 'English'], ['pt', 'Portuguese'], ['es', 'Spanish'], ['fr', 'French'], ['de', 'German'],
+  ['it', 'Italian'], ['nl', 'Dutch'], ['pl', 'Polish'], ['ru', 'Russian'], ['uk', 'Ukrainian'], ['tr', 'Turkish'], ['ar', 'Arabic'],
+  ['hi', 'Hindi'], ['ja', 'Japanese'], ['ko', 'Korean'], ['zh', 'Chinese'], ['sv', 'Swedish'], ['da', 'Danish'], ['no', 'Norwegian'],
+  ['fi', 'Finnish'], ['cs', 'Czech'], ['el', 'Greek'], ['he', 'Hebrew'], ['id', 'Indonesian'], ['vi', 'Vietnamese'], ['th', 'Thai'],
+  ['ro', 'Romanian'], ['hu', 'Hungarian'], ['ca', 'Catalan']
+]
+
+export function languageOptions(current: string) {
+  const known = LANGUAGES.some(([code]) => code === current)
+  return [...LANGUAGES, ...(known || !current ? [] : [[current, current] as [string, string]])]
+    .map(([value, label]) => ({ value, label, detail: value === 'auto' ? undefined : value }))
+}

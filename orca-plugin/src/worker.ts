@@ -883,7 +883,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // The dialog closes with the request (the panel's timeout, or the panel closing).
   orca.panels.handle('relay.pickTranscriptionPath', async ({ botId, kind }, context) => {
     await relays.localTranscription(botId)
-    if (!['ffmpeg', 'whisper', 'model'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
+    if (!['ffmpeg', 'whisper', 'model', 'folder'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
     return pickOnce(() => deps.sys.pickFile(kind, context.signal))
   })
   orca.panels.handle('relay.downloadModel', ({ botId, model, directory }) => relays.downloadModel(botId, model, directory))

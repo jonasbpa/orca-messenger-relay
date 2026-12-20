@@ -57,20 +57,22 @@ export type Sys = {
   pickFile(kind: PickKind, signal?: AbortSignal): Promise<string | null | undefined>
 }
 
-export type PickKind = 'ffmpeg' | 'whisper' | 'model' | 'relay'
+export type PickKind = 'ffmpeg' | 'whisper' | 'model' | 'relay' | 'folder'
 
 const PICK_TITLES: Record<PickKind, string> = {
   ffmpeg: 'Choose ffmpeg',
   whisper: 'Choose whisper-cli (Whisper.cpp)',
   model: 'Choose a Whisper model (ggml-*.bin)',
-  relay: 'Choose an orca-relay build'
+  relay: 'Choose an orca-relay build',
+  folder: 'Choose the folder for Whisper models'
 }
 
 const WINDOWS_FILTERS: Record<PickKind, string> = {
   ffmpeg: 'ffmpeg.exe|ffmpeg.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
   whisper: 'whisper-cli.exe|whisper-cli.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
   model: 'Whisper models (ggml-*.bin)|ggml-*.bin|All files (*.*)|*.*',
-  relay: 'orca-relay.exe|orca-relay.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*'
+  relay: 'orca-relay.exe|orca-relay.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
+  folder: ''
 }
 
 /** The dialog program and its arguments for this OS (fixed strings only: nothing typed by a person). */
@@ -85,11 +87,20 @@ export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Reco
       '$owner = New-Object System.Windows.Forms.Form',
       '$owner.TopMost = $true',
       '$owner.ShowInTaskbar = $false',
-      '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
-      `$dialog.Title = '${title}'`,
-      `$dialog.Filter = '${WINDOWS_FILTERS[kind]}'`,
-      '$dialog.CheckFileExists = $true',
-      'if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.FileName) }'
+      ...(kind === 'folder'
+        ? [
+            '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+            `$dialog.Description = '${title}'`,
+            '$dialog.ShowNewFolderButton = $true',
+            'if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }'
+          ]
+        : [
+            '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
+            `$dialog.Title = '${title}'`,
+            `$dialog.Filter = '${WINDOWS_FILTERS[kind]}'`,
+            '$dialog.CheckFileExists = $true',
+            'if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.FileName) }'
+          ])
     ].join('\n')
     const root = env.SystemRoot ?? env.SYSTEMROOT ?? 'C:\\Windows'
     return {
@@ -98,10 +109,10 @@ export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Reco
     }
   }
   if (platform === 'darwin') {
-    return { program: '/usr/bin/osascript', args: ['-e', `POSIX path of (choose file with prompt "${title}")`] }
+    return { program: '/usr/bin/osascript', args: ['-e', `POSIX path of (choose ${kind === 'folder' ? 'folder' : 'file'} with prompt "${title}")`] }
   }
-  if (has('zenity')) return { program: 'zenity', args: ['--file-selection', `--title=${title}`] }
-  if (has('kdialog')) return { program: 'kdialog', args: ['--getopenfilename', env.HOME ?? '.', '--title', title] }
+  if (has('zenity')) return { program: 'zenity', args: ['--file-selection', ...(kind === 'folder' ? ['--directory'] : []), `--title=${title}`] }
+  if (has('kdialog')) return { program: 'kdialog', args: [kind === 'folder' ? '--getexistingdirectory' : '--getopenfilename', env.HOME ?? '.', '--title', title] }
   return undefined
 }
 

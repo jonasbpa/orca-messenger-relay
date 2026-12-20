@@ -250,7 +250,7 @@ declare module 'orca' {
     /** Checks a program or model path on the relay's computer before it is saved. */
     'relay.checkTranscriptionPath': { input: BotInput & { kind: PathKind; path: string }; output: PathCheck }
     /** Shows the system's open-file dialog; `supported: false` when this system has none. */
-    'relay.pickTranscriptionPath': { input: BotInput & { kind: PathKind }; output: { path: string | null; supported: boolean } }
+    'relay.pickTranscriptionPath': { input: BotInput & { kind: PathKind | 'folder' }; output: { path: string | null; supported: boolean } }
     'relay.modelDownload': { input: BotInput; output: ModelDownload }
     'relay.cancelModelDownload': { input: BotInput; output: ModelDownload }
     /** Removes a channel from the bot's relay, then waits for the relay to come back. */

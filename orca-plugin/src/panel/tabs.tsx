@@ -11,6 +11,7 @@ import {
   groupsSupported,
   health,
   localBuild,
+  maskedWebhookUrl,
   problemText,
   tabOf,
   tabHealth,
@@ -1570,7 +1571,6 @@ function Settings({ v }: { v: Linked }) {
   if (!relay) return <RelayDown v={v} />
   return (
     <div class="stack-lg">
-      <Delivery v={v} relay={relay} />
       <Webhook v={v} relay={relay} />
       <Behavior relay={relay} />
       <RelayUpgradeCard v={v} />
@@ -1601,30 +1601,36 @@ function StatusRow({ label, tone, text }: { label: string; tone: Tone; text: str
 
 const SETUP_GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca'
 
-/** How messages reach the bot now, with a test. */
-function Delivery({ v, relay }: { v: Linked; relay: RelayInfo }) {
+/** The paste box of the webhook card: a URL or a signing secret, saved as soon as it is pasted. */
+function PasteBox({ relay, placeholder }: { relay: RelayInfo; placeholder: string }) {
   const s = useStore()
-  const set = relay.webhook.configured
-  const held = relay.pending.buffered
+  const n = s.state.pasteNote
   return (
-    <Card title="Delivery" icon="send" extra={<Pill tone={set ? 'ok' : 'warn'}>{set ? 'Webhook set' : 'Waiting for the webhook'}</Pill>}>
-      <div class="stack">
-        {set ? (
-          <p class="muted small">Each message starts a run of {v.bot.name}'s webhook automation in its Chat.</p>
-        ) : (
-          <Note tone="warn">
-            Messages do not reach {v.bot.name} until the webhook is set: the relay keeps them ({held} waiting now) and delivers them once it is.
-          </Note>
-        )}
-        {set ? (
-          <div class="row">
-            <Button icon="send" busy="test" onClick={() => s.sendTest()}>
-              Send test message
-            </Button>
-          </div>
-        ) : null}
+    <>
+      <div class={`paste${s.state.busy === 'webhook' ? ' is-busy' : ''}${n?.tone === 'danger' ? ' has-error' : ''}`}>
+        <Icon name="paste" size={18} />
+        <TextInput
+          value={s.state.paste}
+          onInput={(x) => s.set({ paste: x, pasteNote: null })}
+          label="Webhook URL or signing secret"
+          type="password"
+          placeholder={placeholder}
+          onPaste={(t) => void s.pasteWebhook(t)}
+          onEnter={() => void s.pasteWebhook(s.state.paste)}
+          disabled={!relay.editable || !!s.state.busy}
+          mono
+        />
+        {s.state.busy === 'webhook' ? <Spinner /> : null}
       </div>
-    </Card>
+      {n?.tone === 'danger' ? (
+        <div class="field-error" role="alert">
+          <Icon name="alert" size={13} />
+          {n.text}
+        </div>
+      ) : (
+        <div class="field-hint">{n?.text ?? 'Checked and saved as soon as you paste; the relay then delivers what it kept.'}</div>
+      )}
+    </>
   )
 }
 
@@ -1633,8 +1639,17 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
   const fromEnv = relay.settings.envManaged.some((k) => k.startsWith('RELAY_WEBHOOK'))
   const urlSet = relay.webhook.configured
   const failed = relay.webhook.lastDelivered === false
-  const n = s.state.pasteNote
+  const held = relay.pending.buffered
+  const replacingUrl = urlSet && s.state.replaceUrl
   const hookName = shownWebhook(v, s.state.hooks.info?.hooks)?.automation ?? 'Messenger inbox'
+  const test = urlSet ? (
+    <div class="row">
+      <Button icon="send" busy="test" onClick={() => s.sendTest()}>
+        Send test message
+      </Button>
+      <span class="muted small">Starts a run of {v.bot.name}'s webhook automation in its Chat.</span>
+    </div>
+  ) : null
   return (
     <Card title="Webhook (required)" icon="webhook" extra={<Pill tone={urlSet ? (failed ? 'bad' : 'ok') : 'warn'}>{urlSet ? (failed ? 'Failing' : 'Connected') : 'Not set'}</Pill>}>
       <div class="stack">
@@ -1642,48 +1657,46 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
           How messages reach {v.bot.name}: each one becomes a run of its own automation, from this computer or another one. Nothing reaches{' '}
           {v.bot.name} until it is set.
         </p>
+        {!urlSet ? (
+          <Note tone="warn">
+            Messages do not reach {v.bot.name} until the webhook is set: the relay keeps them ({held} waiting now) and delivers them once it is.
+          </Note>
+        ) : null}
         {fromEnv ? (
-          <Note tone="info">Set by RELAY_WEBHOOK_* variables on the relay's machine: change it there.</Note>
+          <>
+            <Note tone="info">Set by RELAY_WEBHOOK_* variables on the relay's machine: change it there.</Note>
+            {test}
+          </>
         ) : (
           <div class="stack">
             <WebhookAutomation v={v} />
-            <Step n={2} done={urlSet} title="Paste the webhook URL" />
-            <p class="muted small">
-              Press <strong>Copy URL</strong> on the "{hookName}" card in {v.bot.name}'s chat (it shows there once {v.bot.name} makes the webhook), or
-              in Orca under <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, then paste it here.
-            </p>
-            <div class={`paste${s.state.busy === 'webhook' ? ' is-busy' : ''}${n?.tone === 'danger' ? ' has-error' : ''}`}>
-              <Icon name="paste" size={18} />
-              <TextInput
-                value={s.state.paste}
-                onInput={(x) => s.set({ paste: x, pasteNote: null })}
-                label="Webhook URL or signing secret"
-                type="password"
-                placeholder={
-                  s.state.replaceSecret
-                    ? 'Paste the new signing secret (whsec_...)'
-                    : urlSet
-                      ? relay.settings.webhookSigned
-                        ? 'Saved. Paste a URL or secret to replace it'
-                        : 'URL saved. Paste the signing secret (whsec_...)'
-                      : 'Paste the URL'
-                }
-                onPaste={(t) => void s.pasteWebhook(t)}
-                onEnter={() => void s.pasteWebhook(s.state.paste)}
-                disabled={!relay.editable || !!s.state.busy}
-                mono
-              />
-              {s.state.busy === 'webhook' ? <Spinner /> : null}
-            </div>
-            {n?.tone === 'danger' ? (
-              <div class="field-error" role="alert">
-                <Icon name="alert" size={13} />
-                {n.text}
+            <Step n={2} done={urlSet} title="Webhook URL" />
+            {urlSet && !replacingUrl ? (
+              <div class="stack">
+                <div class="saved-value">
+                  <Icon name="check" size={14} class="ok-text" />
+                  <span class="mono grow saved-text" title="Saved on the relay. Only the hook ID is shown.">{maskedWebhookUrl(relay.webhook.orcaHookId)}</span>
+                  <Button small disabled={!relay.editable || !!s.state.busy} onClick={() => s.set({ replaceUrl: true, replaceSecret: false, paste: '', pasteNote: null })}>
+                    Replace
+                  </Button>
+                </div>
+                {test}
               </div>
             ) : (
-              <div class="field-hint">{n?.text ?? 'Checked and saved as soon as you paste; the relay then delivers what it kept.'}</div>
+              <div class="stack">
+                <p class="muted small">
+                  Press <strong>Copy URL</strong> on the "{hookName}" card in {v.bot.name}'s chat (it shows there once {v.bot.name} makes the webhook), or
+                  in Orca under <strong>Settings › Bots › {v.bot.name} › Webhooks</strong>, then paste it here.
+                </p>
+                <PasteBox relay={relay} placeholder={replacingUrl ? 'Paste the new URL' : 'Paste the URL'} />
+                {replacingUrl ? (
+                  <div class="row">
+                    <Button small variant="ghost" onClick={() => s.set({ replaceUrl: false, paste: '', pasteNote: null })}>Cancel</Button>
+                  </div>
+                ) : null}
+              </div>
             )}
-            <Secret v={v} relay={relay} hookName={hookName} />
+            <Secret v={v} relay={relay} hookName={hookName} pasteHere={urlSet && !replacingUrl} />
           </div>
         )}
       </div>
@@ -1786,7 +1799,7 @@ function PromptSteps({ v }: { v: Linked }) {
 
 /** Step 3: the signing secret Orca makes for the webhook, pasted here (optional). The panel
  *  never shows it back: it only says whether the relay has one. */
-function Secret({ v, relay, hookName }: { v: Linked; relay: RelayInfo; hookName: string }) {
+function Secret({ v, relay, hookName, pasteHere }: { v: Linked; relay: RelayInfo; hookName: string; pasteHere: boolean }) {
   const s = useStore()
   const signed = relay.settings.webhookSigned
   const replacing = s.state.replaceSecret
@@ -1800,7 +1813,7 @@ function Secret({ v, relay, hookName }: { v: Linked; relay: RelayInfo; hookName:
             <Icon name="check" size={14} />
             Secret set
           </span>
-          <Button small disabled={!relay.editable || !!s.state.busy} onClick={() => s.set({ replaceSecret: true, paste: '', pasteNote: null })}>
+          <Button small disabled={!relay.editable || !!s.state.busy} onClick={() => s.set({ replaceSecret: true, replaceUrl: false, paste: '', pasteNote: null })}>
             Replace
           </Button>
           <Button small variant="ghost" busy="secret" disabled={!relay.editable} onClick={() => s.removeSecret()}>
@@ -1818,8 +1831,9 @@ function Secret({ v, relay, hookName }: { v: Linked; relay: RelayInfo; hookName:
             <li>
               Choose <strong>Orca makes one</strong>, press <strong>Generate secret</strong>, then <strong>Copy secret</strong>.
             </li>
-            <li>Paste it into the box above so the relay can sign its calls to Orca.</li>
+            <li>Paste it {pasteHere ? 'below' : 'into the box above'} so the relay can sign its calls to Orca.</li>
           </ol>
+          {pasteHere ? <PasteBox relay={relay} placeholder={replacing ? 'Paste the new signing secret (whsec_...)' : 'Paste the signing secret (whsec_...)'} /> : null}
           {replacing ? (
             <div class="row">
               <Button small variant="ghost" onClick={() => s.set({ replaceSecret: false, paste: '', pasteNote: null })}>

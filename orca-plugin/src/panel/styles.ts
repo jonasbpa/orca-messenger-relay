@@ -241,6 +241,9 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .has-error .input { border-color: var(--bad); }
 .input:disabled { opacity: .55; }
 .input-row { display: flex; gap: 6px; }
+.saved-value { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 4px 0 10px; border: 1px solid var(--input); border-radius: var(--radius); }
+.saved-value .ok-text { color: var(--ok); }
+.saved-text { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-fg); }
 .select { position: relative; }
 .select-button { display: flex; align-items: center; gap: 8px; text-align: left; cursor: pointer; background: var(--bg); }
 .select-button:disabled { cursor: default; }

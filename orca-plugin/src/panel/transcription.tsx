@@ -4,7 +4,7 @@ import type { TranscriptionEdit, TranscriptionHost, TranscriptionInfo } from '..
 import type { ModelDownload, PathCheck, PathKind } from '../transcription'
 import { recommendWhisper, WHISPER_MODELS, type ModelGoal, type ModelId, type WhisperHardware } from '../transcription-models'
 import { transcriptionAgentPrompt } from '../transcription-prompt'
-import { toolStatus, type Linked } from './logic'
+import { LANGUAGES, languageOptions, toolStatus, type Linked } from './logic'
 import { Button, Card, Disclosure, ExternalLink, Field, Icon, Note, Pill, Select, Steps, TextInput, useStore } from './ui'
 
 const guide = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md'
@@ -145,6 +145,16 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     if (next.status === 'ready') setModelPath(next.path)
   }
 
+  // The tradeoff and the model folder are the panel's own choices: kept per bot.
+  useEffect(() => {
+    let active = true
+    void s.pref('transcription-goal', botId).then((g) => {
+      if (active && (g === 'balanced' || g === 'speed' || g === 'quality')) setGoal(g)
+    })
+    void s.pref('model-folder', botId).then((d) => { if (active && d) setDirectory(d) })
+    return () => { active = false }
+  }, [botId])
+
   useEffect(() => {
     if (!local) return
     let active = true
@@ -201,6 +211,52 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     const edit: TranscriptionEdit = { [kind]: path }
     if (ready.ffmpeg && ready.whisper && ready.model && !env.includes('RELAY_TRANSCRIPTION_ENABLED')) edit.enabled = true
     return s.saveSettings('transcription', { transcription: edit }, edit.enabled ? 'Transcription is on.' : `${LABELS[kind]} path saved.`)
+  }
+  const saveLanguage = (code: string) => {
+    setLanguage(code)
+    if (code === t.language) return
+    const label = LANGUAGES.find(([c]) => c === code)?.[1] ?? code
+    // A refused change shows the language the relay keeps.
+    void s.saveSettings('transcription', { transcription: { language: code } }, `Spoken language: ${label}.`).then((ok) => { if (!ok) setLanguage(t.language) })
+  }
+  const saveGoal = (g: ModelGoal) => {
+    setGoal(g)
+    choose('')
+    void s.setPref('transcription-goal', botId, g)
+  }
+  /** A chosen model folder: kept, inspected, and its best model used at once (the model step is then done). */
+  const applyFolder = async (folder: string) => {
+    const dir = folder.trim()
+    if (!dir) return
+    setDirectory(dir)
+    setChecking(true)
+    setError('')
+    try {
+      const next = await s.transcriptionRequest('relay.transcriptionHost', botId, { directory: dir }) as TranscriptionHost
+      setHost(next)
+      void s.setPref('model-folder', botId, dir)
+      const inside = next.files.filter((f) => f.path.toLowerCase().startsWith(next.directory.toLowerCase()))
+      const best = recommendWhisper({ ...next.hardware, accelerator }, language, goal, inside, modelPath).path ?? inside[0]?.path
+      if (best) {
+        setModelPath(best)
+        await usePath('model', best)
+      } else {
+        s.toast('info', 'No Whisper model in this folder yet: Download saves into it.')
+      }
+    } catch (e) {
+      issue(e)
+    } finally {
+      setChecking(false)
+    }
+  }
+  const chooseFolder = async () => {
+    try {
+      const r = await s.transcriptionRequest('relay.pickTranscriptionPath', botId, { kind: 'folder' }) as { path: string | null; supported: boolean }
+      if (!r.supported) s.toast('info', 'This computer has no file dialog Orca can open. Paste the path instead.')
+      else if (r.path) await applyFolder(r.path)
+    } catch (e) {
+      issue(e)
+    }
   }
   const ffmpegState = toolStatus(t, 'ffmpeg')
   const whisperState = toolStatus(t, 'whisper')
@@ -326,7 +382,7 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
             ) : null}
             <Disclosure icon="settings" title="Advanced">
               <Field label="Model tradeoff">
-                <Select label="Model tradeoff" value={goal} options={GOALS} onChange={(g) => { setGoal(g); choose('') }} />
+                <Select label="Model tradeoff" value={goal} options={GOALS} onChange={saveGoal} />
               </Field>
               {hardware?.usableMemoryBytes != null && hardware.cpuThreads != null ? (
                 <p class="muted small">{amount(hardware.usableMemoryBytes)} available for models · {hardware.cpuThreads} CPU threads
@@ -337,9 +393,12 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
                   options={WHISPER_MODELS.map((m) => ({ value: m.id, label: m.id === advice?.id ? `${m.label} (recommended)` : m.label, detail: amount(m.bytes) }))}
                   onChange={choose} />
               </Field>
-              <Field label="Model folder" hint="The managed folder, or a folder on this machine to inspect or save into.">
-                <TextInput label="Model folder" placeholder={host?.directory ?? 'Absolute folder path'} value={directory}
-                  onInput={setDirectory} disabled={downloading} />
+              <Field label="Model folder" hint="The managed folder, or a folder on this machine with your models: its best model is used at once, and downloads go there.">
+                <div class="input-row">
+                  <TextInput label="Model folder" placeholder={host?.directory ?? 'Absolute folder path'} value={directory}
+                    onInput={setDirectory} onEnter={() => void applyFolder(directory)} disabled={downloading || checking} mono />
+                  <Button small disabled={downloading || checking || modelLocked} onClick={chooseFolder}>Choose…</Button>
+                </div>
               </Field>
               <div class="row">
                 <Button small icon="download" disabled={locked || modelLocked || downloading || !choice || !destination} onClick={() => download(choice?.id, false)}>
@@ -362,23 +421,20 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
                 onUse={(p) => usePath('ffmpeg', p)} disabled={locked || env.includes('RELAY_FFMPEG_BIN')} />
               <PathField kind="whisper" label="Whisper.cpp path" botId={botId} value={whisper} onChange={setWhisper} status={whisperState.text}
                 onUse={(p) => usePath('whisper', p)} disabled={locked || env.includes('RELAY_WHISPER_BIN')} />
-              <Field label="Spoken language" hint="auto, or a Whisper language code such as pt or en.">
-                <TextInput label="Spoken language" value={language} onInput={setLanguage} disabled={locked || env.includes('RELAY_WHISPER_LANG')} />
+              <Field label="Spoken language" hint="Saved as soon as you pick it.">
+                <Select label="Spoken language" value={language} options={languageOptions(language)} onChange={saveLanguage}
+                  disabled={locked || !!s.state.busy || env.includes('RELAY_WHISPER_LANG')} />
               </Field>
-              <div class="row">
-                <Button small busy="transcription" disabled={locked || downloading} onClick={() => void save({ enable: tools && t.modelFound })}>
-                  Save language
-                </Button>
-              </div>
             </Disclosure>
           </>
         ) : (
           <>
-            <Field label="Spoken language" hint="auto, or a Whisper language code such as pt or en.">
-              <TextInput label="Spoken language" value={language} onInput={setLanguage} disabled={locked || env.includes('RELAY_WHISPER_LANG')} />
+            <Field label="Spoken language" hint="Saved as soon as you pick it.">
+              <Select label="Spoken language" value={language} options={languageOptions(language)} onChange={saveLanguage}
+                disabled={locked || !!s.state.busy || env.includes('RELAY_WHISPER_LANG')} />
             </Field>
             <div class="row">
-              <Button variant="primary" small busy="transcription" disabled={locked || !t.modelFound} onClick={() => void save()}>Save transcription</Button>
+              {!t.ready ? <Button variant="primary" small busy="transcription" disabled={locked || !t.modelFound} onClick={() => void save()}>Turn on transcription</Button> : null}
               {t.enabled !== false ? (
                 <Button small variant="ghost" disabled={locked || env.includes('RELAY_TRANSCRIPTION_ENABLED')} busy="transcription"
                   onClick={() => s.saveSettings('transcription', { transcription: { enabled: false } }, t.ready ? 'Transcription is off.' : 'Transcription skipped.')}>

@@ -271,3 +271,21 @@ test('Choose opens the system dialog for a local build, then shows the same revi
   await s.chooseLocalBuild()
   assert.match(s.state.toast?.text ?? '', /no file dialog/)
 })
+
+test('panel preferences are kept per bot in the plugin storage', async () => {
+  const kept = new Map<string, unknown>()
+  const s = new Store({
+    request: async () => linked([]),
+    prefs: { get: async (k) => kept.get(k) ?? null, set: async (k, v) => { kept.set(k, v) } }
+  })
+  await s.refresh()
+  assert.equal(await s.pref('transcription-goal', 'bot-1'), null)
+  await s.setPref('transcription-goal', 'bot-1', 'quality')
+  assert.deepEqual([...kept], [['panel:transcription-goal:bot-1', 'quality']])
+  assert.equal(await s.pref('transcription-goal', 'bot-1'), 'quality')
+  assert.equal(await s.pref('transcription-goal', 'bot-2'), null)
+  // Without storage (or when it fails) nothing breaks.
+  const bare = new Store({ request: async () => linked([]) })
+  assert.equal(await bare.pref('model-folder', 'bot-1'), null)
+  await bare.setPref('model-folder', 'bot-1', '/x')
+})
