@@ -75,7 +75,7 @@ The **Messenger Relay** plugin runs and configures the relay from Orca. Its pane
 - **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256), and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
 - **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), the bot's webhook (pasted once from its automation's card), and relay-wide behavior. No secret is shown back after it is saved.
 - **Live:** the panel and a status bar item follow the relay's events.
-- **Tools for the bot:** Orca offers the bot `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`), so it answers without a token or command line setup.
+- **Tools for the bot:** the Orca plugin gives the bot `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
 
 ```sh
 orca plugin install jonasbpa/orca-messenger-relay

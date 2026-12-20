@@ -38,15 +38,6 @@
         "tone": "neutral",
         "tooltip": "orca-relay: the relays that serve your bots"
       }
-    ],
-    "mcpServers": [
-      {
-        "name": "orca-relay",
-        "command": "orca-relay",
-        "args": [
-          "mcp"
-        ]
-      }
     ]
   },
   "capabilities": [
