@@ -77,4 +77,8 @@ test('the file dialog is the system\'s own, with fixed text only', async () => {
   assert.equal(pickCommand('linux', 'ffmpeg', {}, (n) => n === 'zenity')?.program, 'zenity')
   assert.equal(pickCommand('linux', 'ffmpeg', { HOME: '/home/u' }, (n) => n === 'kdialog')?.args[1], '/home/u')
   assert.equal(pickCommand('linux', 'ffmpeg', {}, () => false), undefined)
+  const folder = Buffer.from(pickCommand('win32', 'folder', { SystemRoot: 'C:\\Windows' }, () => false)!.args[4], 'base64').toString('utf16le')
+  assert.match(folder, /FolderBrowserDialog/)
+  assert.deepEqual(pickCommand('linux', 'folder', {}, (n) => n === 'zenity')?.args.slice(0, 2), ['--file-selection', '--directory'])
+  assert.match(pickCommand('darwin', 'folder', {}, () => false)!.args[1], /choose folder/)
 })

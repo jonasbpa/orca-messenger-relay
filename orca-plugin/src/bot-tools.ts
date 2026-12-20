@@ -11,7 +11,9 @@ export function toolCommand(program: string, botId: string | null): string {
   return `"${program.replace(/"/g, '')}" mcp${botId ? ` --bot ${botId}` : ''}`
 }
 
+/** The command a listed tool runs: Orca's CLI gives it as `detail` (older shapes: command and args). */
 function commandOf(tool: Record<string, unknown>): string | null {
+  if (typeof tool.detail === 'string' && tool.detail.trim()) return tool.detail
   if (typeof tool.command === 'string') {
     const args = Array.isArray(tool.args) ? (tool.args as unknown[]).filter((a): a is string => typeof a === 'string') : []
     return [tool.command, ...args].join(' ')

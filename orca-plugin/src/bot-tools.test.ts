@@ -28,7 +28,10 @@ test('the relay tool is added when the bot has none, and left alone when it is t
 })
 
 test('a moved relay program replaces only the orca-relay tool', async () => {
-  const moved = withCli([{ name: 'orca-relay', command: '/old/orca-relay', args: ['mcp'] }, { name: 'notion', command: 'npx' }])
+  // Orca's CLI lists a tool's command line as `detail`.
+  const listed = withCli([{ name: 'orca-relay', detail: '/home/u/orca-relay mcp --bot bot-1', remote: false }])
+  assert.equal(await ensureRelayTool(listed.sys, 'bot-1', toolCommand('/home/u/orca-relay', 'bot-1')), 'present')
+  const moved = withCli([{ name: 'orca-relay', detail: '/old/orca-relay mcp', remote: false }, { name: 'notion', detail: 'npx notion' }])
   assert.equal(await ensureRelayTool(moved.sys, 'bot-1', toolCommand('/new/orca-relay', 'bot-1')), 'replaced')
   assert.deepEqual(moved.calls.map((c) => c.slice(0, 4)), [
     ['bot', 'tools', '--bot', 'bot-1'],
