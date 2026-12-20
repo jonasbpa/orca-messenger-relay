@@ -44,7 +44,18 @@ body {
 code { font-size: 12px; background: var(--muted); padding: 1px 5px; border-radius: 4px; }
 h2, h3, h4, p { margin: 0; }
 .app { position: fixed; inset: 0; display: flex; flex-direction: column; }
-.panel-scroll { flex: 1; min-height: 0; overflow: auto; }
+.panel-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+/* Thin scrollbars in the theme's own colours (Orca draws its lists the same way), on a gutter kept
+   free so nothing moves sideways when one appears. */
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted-fg) 40%, transparent) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-fg) 35%, transparent); border-radius: 999px;
+  border: 2px solid transparent; background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--muted-fg) 60%, transparent); }
+::-webkit-scrollbar-corner { background: transparent; }
 .icon { flex: none; display: block; }
 .mark { flex: none; display: block; }
 .muted { color: var(--muted-fg); }
