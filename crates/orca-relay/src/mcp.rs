@@ -140,11 +140,23 @@ fn request_for(name: &str, args: &Value) -> Result<(reqwest::Method, String, Val
     }
 }
 
+/// The bot named with `orca-relay mcp --bot` (set once when the server starts).
+static BOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
 async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     let (method, path, body) = request_for(name, args)?;
     let dir = setup::discovery_dir().ok_or("no user data folder")?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let relay = pick(&instances(&dir), bot_id(&cwd).as_deref())?;
+    let found = instances(&dir);
+    let relay = match BOT.get().cloned().flatten() {
+        // Named: only that bot's relay, by id or name, never another one.
+        Some(bot) => crate::client::relay_of_bot(&found, &bot)
+            .cloned()
+            .ok_or_else(|| format!("the relay of bot {bot} is not running on this computer"))?,
+        None => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            pick(&found, bot_id(&cwd).as_deref())?
+        }
+    };
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
@@ -215,7 +227,8 @@ pub async fn handle(msg: &Value) -> Option<Value> {
 }
 
 /// Serves MCP over stdio (one JSON message per line) until stdin closes.
-pub async fn serve() -> anyhow::Result<bool> {
+pub async fn serve(bot: Option<String>) -> anyhow::Result<bool> {
+    let _ = BOT.set(bot.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {

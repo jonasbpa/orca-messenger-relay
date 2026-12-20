@@ -89,12 +89,20 @@ enum Cmd {
     Schema(SchemaArgs),
     /// Serve MCP on stdio: tools an Orca bot uses to answer through its relay (the Orca plugin
     /// offers it to the agents Orca launches).
-    Mcp,
+    Mcp(McpArgs),
     /// Show or set up voice note transcription of a relay on this computer (for agents: no
     /// token needed, it uses the relay's discovery file).
     Transcription(transcription::TranscriptionArgs),
     /// Print where orca-relay keeps its configuration, data and discovery files (JSON).
     Paths,
+}
+
+#[derive(Args, Default)]
+struct McpArgs {
+    /// The Orca bot (id or name) whose relay to use; default: the bot.json of the current folder,
+    /// else the only relay running. The Orca plugin registers the server with it.
+    #[arg(long, env = "ORCA_RELAY_BOT")]
+    bot: Option<String>,
 }
 
 #[derive(Args, Default)]
@@ -345,7 +353,7 @@ fn main() -> ExitCode {
             Cmd::ExportOffset(a) => import::export_offset(&global, a),
             Cmd::Conformance(a) => conformance(a).await,
             Cmd::Schema(a) => schema(a),
-            Cmd::Mcp => mcp::serve().await,
+            Cmd::Mcp(a) => mcp::serve(a.bot).await,
             Cmd::Transcription(a) => transcription::transcription(a).await,
             Cmd::Paths => {
                 println!(
@@ -355,7 +363,7 @@ fn main() -> ExitCode {
                         "dataDir": setup::user_data_dir(),
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
-                        "features": { "transcriptionSetup": true, "transcriptionCli": true },
+                        "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true },
                         "build": relay_server::core::build_info(false),
                     })
                 );

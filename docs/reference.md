@@ -323,7 +323,7 @@ orca-relay status | doctor | config check | pair <connector> | health
 orca-relay init [--listen 127.0.0.1:7781] [--orca-bot-id <id>] | token | paths
 orca-relay service [--instance <name>] install|uninstall|start|stop|restart|status   # named: one service per relay
 orca-relay run --exit-with-stdin              # stops when standard input closes (a parent such as the Orca plugin)
-orca-relay mcp                                # MCP server on stdio: relay_send, relay_react, relay_history
+orca-relay mcp [--bot <id or name>]          # MCP server on stdio: relay_send, relay_react, relay_history (for that bot's relay)
 orca-relay transcription [--bot <orca bot id>] [status]        # the transcription object of GET /v1/connectors
 orca-relay transcription [--bot <id>] set --ffmpeg <path> --whisper <path> --model <path> --language auto --enable
 orca-relay import --from-dir <old data dir> --env <old .env> --to <new state dir>
