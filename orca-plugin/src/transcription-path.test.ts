@@ -78,7 +78,10 @@ test('the file dialog is the system\'s own, with fixed text only', async () => {
   assert.equal(pickCommand('linux', 'ffmpeg', { HOME: '/home/u' }, (n) => n === 'kdialog')?.args[1], '/home/u')
   assert.equal(pickCommand('linux', 'ffmpeg', {}, () => false), undefined)
   const folder = Buffer.from(pickCommand('win32', 'folder', { SystemRoot: 'C:\\Windows' }, () => false)!.args[4], 'base64').toString('utf16le')
-  assert.match(folder, /FolderBrowserDialog/)
+  // The modern Explorer dialog in folder mode, never the old folder tree.
+  assert.match(folder, /IFileOpenDialog/)
+  assert.match(folder, /options \| 0x20 \| 0x40/)
+  assert.equal(folder.includes('FolderBrowserDialog'), false)
   assert.deepEqual(pickCommand('linux', 'folder', {}, (n) => n === 'zenity')?.args.slice(0, 2), ['--file-selection', '--directory'])
   assert.match(pickCommand('darwin', 'folder', {}, () => false)!.args[1], /choose folder/)
 })

@@ -75,6 +75,67 @@ const WINDOWS_FILTERS: Record<PickKind, string> = {
   folder: ''
 }
 
+/** C# for Windows' common item dialog in folder mode (vtable order of IFileDialog / IFileOpenDialog). */
+export const FOLDER_PICKER = [
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'namespace OrcaRelay {',
+  '  [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialogCoClass {}',
+  '  [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+  '  interface IShellItem {',
+  '    void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);',
+  '    void GetParent(out IShellItem item);',
+  '    void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);',
+  '    void GetAttributes(uint mask, out uint attributes);',
+  '    void Compare(IShellItem other, uint hint, out int order);',
+  '  }',
+  '  [ComImport, Guid("d57c7288-d4ad-4768-be02-9d969532d960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]',
+  '  interface IFileOpenDialog {',
+  '    [PreserveSig] int Show(IntPtr parent);',
+  '    void SetFileTypes(uint count, IntPtr specs);',
+  '    void SetFileTypeIndex(uint index);',
+  '    void GetFileTypeIndex(out uint index);',
+  '    void Advise(IntPtr events, out uint cookie);',
+  '    void Unadvise(uint cookie);',
+  '    void SetOptions(uint options);',
+  '    void GetOptions(out uint options);',
+  '    void SetDefaultFolder(IShellItem item);',
+  '    void SetFolder(IShellItem item);',
+  '    void GetFolder(out IShellItem item);',
+  '    void GetCurrentSelection(out IShellItem item);',
+  '    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);',
+  '    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string name);',
+  '    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);',
+  '    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label);',
+  '    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);',
+  '    void GetResult(out IShellItem item);',
+  '    void AddPlace(IShellItem item, int where);',
+  '    void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string extension);',
+  '    void Close(int result);',
+  '    void SetClientGuid(ref Guid guid);',
+  '    void ClearClientData();',
+  '    void SetFilter(IntPtr filter);',
+  '    void GetResults(out IntPtr items);',
+  '    void GetSelectedItems(out IntPtr items);',
+  '  }',
+  '  public static class FolderPicker {',
+  '    public static string Pick(string title, IntPtr owner) {',
+  '      IFileOpenDialog dialog = (IFileOpenDialog)new FileOpenDialogCoClass();',
+  '      uint options;',
+  '      dialog.GetOptions(out options);',
+  '      dialog.SetOptions(options | 0x20 | 0x40);', // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+  '      dialog.SetTitle(title);',
+  '      if (dialog.Show(owner) != 0) return null;',
+  '      IShellItem item;',
+  '      dialog.GetResult(out item);',
+  '      string path;',
+  '      item.GetDisplayName(0x80058000, out path);', // SIGDN_FILESYSPATH
+  '      return path;',
+  '    }',
+  '  }',
+  '}'
+].join('\n')
+
 /** The dialog program and its arguments for this OS (fixed strings only: nothing typed by a person). */
 export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Record<string, string | undefined>,
   has: (name: string) => boolean): { program: string; args: string[] } | undefined {
@@ -89,10 +150,12 @@ export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Reco
       '$owner.ShowInTaskbar = $false',
       ...(kind === 'folder'
         ? [
-            '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
-            `$dialog.Description = '${title}'`,
-            '$dialog.ShowNewFolderButton = $true',
-            'if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($dialog.SelectedPath) }'
+            // The same modern Explorer dialog as the file pickers, in folder mode (IFileOpenDialog
+            // with FOS_PICKFOLDERS), not the old folder tree.
+            `Add-Type -TypeDefinition @'\n${FOLDER_PICKER}\n'@`,
+            '$owner.CreateControl()',
+            `$path = [OrcaRelay.FolderPicker]::Pick('${title}', $owner.Handle)`,
+            'if ($path) { [Console]::Out.Write($path) }'
           ]
         : [
             '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
