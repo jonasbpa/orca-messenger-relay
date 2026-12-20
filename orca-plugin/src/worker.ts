@@ -30,7 +30,7 @@ import {
   type Instance,
   type Managed
 } from './local'
-import type { Bot, ConnectorEdit, LinkInfo, LocalRelayBuild, SettingsEdit, Setup, View } from './protocol'
+import type { Bot, BotAvatar, ConnectorEdit, LinkInfo, LocalRelayBuild, SettingsEdit, Setup, View } from './protocol'
 import {
   checkTelegramToken,
   checkToken,
@@ -139,11 +139,45 @@ export async function focusedBot(orca: OrcaWorkerApi): Promise<Focus> {
     // No bot.json (a project folder) or not JSON: not a bot.
     return { kind: 'none' }
   }
-  const { id, name } = (parsed ?? {}) as { id?: unknown; name?: unknown }
+  const { id, name, avatar } = (parsed ?? {}) as { id?: unknown; name?: unknown; avatar?: unknown }
   if (typeof id === 'string' && id.trim() && typeof name === 'string' && name.trim()) {
-    return { kind: 'bot', bot: { id: id.trim(), name: name.trim() } }
+    const picture = await botAvatar(avatar).catch(() => null)
+    return { kind: 'bot', bot: { id: id.trim(), name: name.trim(), ...(picture ? { avatar: picture } : {}) } }
   }
   return { kind: 'none' }
+}
+
+const avatars = new Map<string, BotAvatar | null>()
+
+/**
+ * The picture Orca shows for a bot, from its bot.json `avatar`: `mascot:<id>` is one of the
+ * mascot images Orca ships (read from Orca's own files, so it matches its version), any other
+ * text is an emoji. An uploaded picture (`upload:...`) is not readable here: the panel then
+ * shows the initial.
+ */
+export async function botAvatar(value: unknown): Promise<BotAvatar | null> {
+  if (typeof value !== 'string' || !value.trim()) return null
+  if (avatars.has(value)) return avatars.get(value) ?? null
+  let found: BotAvatar | null = null
+  const mascot = /^mascot:([A-Z][0-9]{1,2})$/.exec(value)
+  if (mascot) {
+    const { join, dirname } = pathsOf(deps.sys)
+    const here = dirname(deps.sys.execPath)
+    for (const resources of [join(here, 'resources'), join(here, '..', 'Resources')]) {
+      const dir = join(resources, 'app.asar.unpacked', 'out', 'renderer', 'assets')
+      const file = (await deps.sys.list(dir).catch(() => [] as string[])).find((f) => f.startsWith(`${mascot[1]}-`) && f.endsWith('.svg'))
+      if (!file) continue
+      const svg = await deps.sys.readText(join(dir, file)).catch(() => '')
+      if (svg.startsWith('<svg') && svg.length < 256 * 1024) {
+        found = { kind: 'image', src: `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}` }
+        break
+      }
+    }
+  } else if (!value.includes(':') && value.length <= 16 && !/[A-Za-z0-9]/.test(value)) {
+    found = { kind: 'emoji', text: value }
+  }
+  avatars.set(value, found)
+  return found
 }
 
 function message(err: unknown): string {

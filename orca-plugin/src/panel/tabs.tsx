@@ -71,8 +71,8 @@ function Header() {
   const built = v.link ? localBuild(v.relay) : null
   return (
     <header class="top">
-      <div class="avatar" aria-hidden="true">
-        {initial(v.bot.name)}
+      <div class={`avatar${v.bot.avatar ? ' has-picture' : ''}`} aria-hidden="true">
+        {v.bot.avatar?.kind === 'image' ? <img src={v.bot.avatar.src} alt="" /> : v.bot.avatar?.kind === 'emoji' ? v.bot.avatar.text : initial(v.bot.name)}
       </div>
       <div class="top-text">
         <div class="top-name">{v.bot.name}</div>
@@ -1456,7 +1456,6 @@ function Service({ v }: { v: Linked | Unlinked }) {
         </div>
       </Card>
       <RelayUpgradeCard v={lv} />
-      {link.mode ? <RemoveRelayCard v={lv} /> : null}
       {link.mode ? (
         <Card title="How it runs" icon="power">
           <div class="stack">
@@ -1481,21 +1480,25 @@ function Service({ v }: { v: Linked | Unlinked }) {
         </Card>
       )}
       <Program v={v} />
+      {link.mode ? <RemoveRelayCard v={lv} /> : null}
     </div>
   )
 }
 
+/** The one place to remove the relay: a card like Unlink, with the same danger button. */
 function RemoveRelayCard({ v }: { v: Linked }) {
   const s = useStore()
   return (
-    <Disclosure icon="trash" title={`Remove relay from ${v.bot.name}`}>
-      <p class="muted small">Stops it and deletes its service, its settings and everything it keeps. You confirm first.</p>
-      <div class="row">
-        <Button icon="trash" variant="danger" onClick={() => s.askRemove()}>
-          Remove relay from {v.bot.name}…
-        </Button>
+    <Card title="Remove relay" icon="trash">
+      <div class="stack">
+        <p class="muted small">Stops it and deletes its service, its settings and everything it keeps. You confirm first.</p>
+        <div class="row">
+          <Button icon="trash" variant="danger" onClick={() => s.askRemove()}>
+            Remove relay from {v.bot.name}…
+          </Button>
+        </div>
       </div>
-    </Disclosure>
+    </Card>
   )
 }
 
@@ -1575,14 +1578,6 @@ function Settings({ v }: { v: Linked }) {
       <Behavior relay={relay} />
       <RelayUpgradeCard v={v} />
       {relay.transcription ? <Transcription key={v.bot.id} v={v} t={relay.transcription} /> : null}
-      {v.link.mode ? (
-        <div class="row">
-          <button type="button" class="link-like danger-link" onClick={() => { s.setTab('service'); s.askRemove() }}>
-            <Icon name="trash" size={14} />
-            Remove relay from {v.bot.name}…
-          </button>
-        </div>
-      ) : null}
     </div>
   )
 }

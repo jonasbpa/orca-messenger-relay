@@ -4,8 +4,8 @@ import type { TranscriptionEdit, TranscriptionHost, TranscriptionInfo } from '..
 import type { ModelDownload, PathCheck, PathKind } from '../transcription'
 import { recommendWhisper, WHISPER_MODELS, type ModelGoal, type ModelId, type WhisperHardware } from '../transcription-models'
 import { transcriptionAgentPrompt } from '../transcription-prompt'
-import { LANGUAGES, languageOptions, toolStatus, type Linked } from './logic'
-import { Button, Card, Disclosure, ExternalLink, Field, Icon, Note, Pill, Select, Steps, TextInput, useStore } from './ui'
+import { languageOptions, toolStatus, type Linked } from './logic'
+import { Button, Card, Disclosure, ExternalLink, Field, Icon, Note, Pill, Select, Steps, TextInput, useAutosave, useStore } from './ui'
 
 const guide = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md'
 const amount = (bytes: number) => bytes < 1024 ** 3
@@ -212,17 +212,26 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     if (ready.ffmpeg && ready.whisper && ready.model && !env.includes('RELAY_TRANSCRIPTION_ENABLED')) edit.enabled = true
     return s.saveSettings('transcription', { transcription: edit }, edit.enabled ? 'Transcription is on.' : `${LABELS[kind]} path saved.`)
   }
+  // Both save a moment after the last pick; the field shows a small mark when it is saved.
+  const languageSave = useAutosave(async (code: string) => {
+    if (code === t.language) return true
+    const ok = await s.saveSettings('transcription', { transcription: { language: code } }, '')
+    // A refused change shows the language the relay keeps.
+    if (!ok) setLanguage(t.language)
+    return ok
+  })
+  const goalSave = useAutosave(async (g: ModelGoal) => {
+    await s.setPref('transcription-goal', botId, g)
+    return true
+  }, 300)
   const saveLanguage = (code: string) => {
     setLanguage(code)
-    if (code === t.language) return
-    const label = LANGUAGES.find(([c]) => c === code)?.[1] ?? code
-    // A refused change shows the language the relay keeps.
-    void s.saveSettings('transcription', { transcription: { language: code } }, `Spoken language: ${label}.`).then((ok) => { if (!ok) setLanguage(t.language) })
+    languageSave.schedule(code)
   }
   const saveGoal = (g: ModelGoal) => {
     setGoal(g)
     choose('')
-    void s.setPref('transcription-goal', botId, g)
+    goalSave.schedule(g)
   }
   /** A chosen model folder: kept, inspected, and its best model used at once (the model step is then done). */
   const applyFolder = async (folder: string) => {
@@ -381,7 +390,7 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
               </div>
             ) : null}
             <Disclosure icon="settings" title="Advanced">
-              <Field label="Model tradeoff">
+              <Field label="Model tradeoff" saved={goalSave.state}>
                 <Select label="Model tradeoff" value={goal} options={GOALS} onChange={saveGoal} />
               </Field>
               {hardware?.usableMemoryBytes != null && hardware.cpuThreads != null ? (
@@ -421,7 +430,7 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
                 onUse={(p) => usePath('ffmpeg', p)} disabled={locked || env.includes('RELAY_FFMPEG_BIN')} />
               <PathField kind="whisper" label="Whisper.cpp path" botId={botId} value={whisper} onChange={setWhisper} status={whisperState.text}
                 onUse={(p) => usePath('whisper', p)} disabled={locked || env.includes('RELAY_WHISPER_BIN')} />
-              <Field label="Spoken language" hint="Saved as soon as you pick it.">
+              <Field label="Spoken language" saved={languageSave.state}>
                 <Select label="Spoken language" value={language} options={languageOptions(language)} onChange={saveLanguage}
                   disabled={locked || !!s.state.busy || env.includes('RELAY_WHISPER_LANG')} />
               </Field>
@@ -429,7 +438,7 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
           </>
         ) : (
           <>
-            <Field label="Spoken language" hint="Saved as soon as you pick it.">
+            <Field label="Spoken language" saved={languageSave.state}>
               <Select label="Spoken language" value={language} options={languageOptions(language)} onChange={saveLanguage}
                 disabled={locked || !!s.state.busy || env.includes('RELAY_WHISPER_LANG')} />
             </Field>

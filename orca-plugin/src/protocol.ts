@@ -3,7 +3,9 @@ import type { ModelFile, ModelId, WhisperHardware } from './transcription-models
 import type { ModelDownload, PathCheck, PathKind } from './transcription'
 
 /** The Orca bot selected in the left sidebar, from its home folder's bot.json. */
-export type Bot = { id: string; name: string }
+/** The bot's picture as Orca shows it: one of Orca's mascots (as an image) or an emoji. */
+export type BotAvatar = { kind: 'image'; src: string } | { kind: 'emoji'; text: string }
+export type Bot = { id: string; name: string; avatar?: BotAvatar }
 
 /** A channel preset the relay can add (see the relay's docs/reference.md). */
 export type Preset = 'telegram' | 'whatsmeow' | 'whatsapp-rust'

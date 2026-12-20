@@ -462,6 +462,22 @@ test('paths are checked and picked only for this bot\'s local relay; the dialog 
   await assert.rejects(worker.request('relay.checkTranscriptionPath', { botId: 'bot-2', kind: 'whisper', path: '/x' }), /./)
 })
 
+test('the bot\'s picture: an Orca mascot from Orca\'s own files, an emoji, or nothing for an upload', async () => {
+  const { sys } = setUp()
+  const assets = `${sys.execPath.replace(/[\\/][^\\/]*$/, '')}/resources/app.asar.unpacked/out/renderer/assets`
+  sys.files.set(`${assets}/N1-abc123.svg`, '<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+  const nemo = await main.botAvatar('mascot:N1')
+  assert.ok(nemo?.kind === 'image' && nemo.src.startsWith('data:image/svg+xml;base64,'))
+  assert.equal(await main.botAvatar('mascot:Z9'), null)
+  assert.deepEqual(await main.botAvatar('🦊'), { kind: 'emoji', text: '🦊' })
+  assert.equal(await main.botAvatar('upload:3'), null)
+  assert.equal(await main.botAvatar('not an emoji'), null)
+  sys.files.set(`${BOT_HOME}/bot.json`, JSON.stringify({ ...BOT, avatar: '🦊' }))
+  const worker = await mount(host('bot'))
+  const v = await worker.request('relay.view')
+  assert.ok(v.focus === 'bot' && v.bot.avatar?.kind === 'emoji')
+})
+
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
   const { relay } = setUp()
   const h = host('bot')

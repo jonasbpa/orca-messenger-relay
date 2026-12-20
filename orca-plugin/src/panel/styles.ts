@@ -76,6 +76,8 @@ h2, h3, h4, p { margin: 0; }
   background: var(--primary); color: var(--primary-fg); font-weight: 600; font-size: 14px;
 }
 .avatar-lg { width: 44px; height: 44px; font-size: 19px; }
+.avatar.has-picture { background: transparent; overflow: hidden; font-size: 20px; }
+.avatar img { width: 100%; height: 100%; display: block; border-radius: 50%; }
 .top-text { flex: 1; min-width: 0; }
 .top-name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top-sub { margin-top: 2px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -241,6 +243,11 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .has-error .input { border-color: var(--bad); }
 .input:disabled { opacity: .55; }
 .input-row { display: flex; gap: 6px; }
+.saved-mark { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 500; color: var(--muted-fg); min-height: 14px; }
+.saved-mark.is-saved { color: var(--ok); animation: saved-in .15s ease-out; }
+.saved-mark .spinner { width: 11px; height: 11px; }
+@keyframes saved-in { from { opacity: 0; } to { opacity: 1; } }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .saved-value { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 4px 0 10px; border: 1px solid var(--input); border-radius: var(--radius); }
 .saved-value .ok-text { color: var(--ok); }
 .saved-text { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted-fg); }

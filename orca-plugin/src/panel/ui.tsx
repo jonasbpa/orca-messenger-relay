@@ -260,10 +260,12 @@ export function Choices<T extends string>({
   )
 }
 
-export function Field({ label, hint, error, children }: { label: string; hint?: ComponentChildren; error?: string | null; children: ComponentChildren }) {
+export function Field({ label, hint, error, saved, children }: {
+  label: string; hint?: ComponentChildren; error?: string | null; saved?: SaveState; children: ComponentChildren
+}) {
   return (
     <div class={`field${error ? ' has-error' : ''}`}>
-      <div class="field-label">{label}</div>
+      <div class="field-label">{label}{saved ? <SavedMark state={saved} /> : null}</div>
       {children}
       {error ? (
         <div class="field-error" role="alert">
@@ -588,4 +590,49 @@ export function Select<T extends string>({ label, value, options, onChange, disa
       ) : null}
     </div>
   )
+}
+
+export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
+
+/** A small mark next to a field that saves by itself: saving, then "Saved" for a moment. */
+export function SavedMark({ state }: { state: SaveState }) {
+  if (state === 'saving' || state === 'pending') {
+    return <span class="saved-mark" aria-live="polite"><Spinner small /><span class="sr-only">Saving</span></span>
+  }
+  if (state === 'saved') {
+    return <span class="saved-mark is-saved" aria-live="polite"><Icon name="check" size={12} />Saved</span>
+  }
+  return <span class="saved-mark" aria-live="polite" />
+}
+
+/**
+ * Saves a value a moment after the last change (a quick run of picks saves once), and reports
+ * the state for SavedMark. `save` resolves false when the change was refused.
+ */
+export function useAutosave<T>(save: (value: T) => Promise<boolean>, delay = 600) {
+  const [state, setState] = useState<SaveState>('idle')
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pending = useRef<{ value: T } | null>(null)
+  const latest = useRef(save)
+  latest.current = save
+  // Leaving the card (another tab) before the delay still saves the last pick.
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current)
+    if (pending.current) void latest.current(pending.current.value).catch(() => undefined)
+  }, [])
+  const schedule = (value: T) => {
+    if (timer.current) clearTimeout(timer.current)
+    pending.current = { value }
+    setState('pending')
+    timer.current = setTimeout(() => {
+      timer.current = null
+      pending.current = null
+      setState('saving')
+      void latest.current(value).then((ok) => {
+        setState(ok ? 'saved' : 'error')
+        if (ok) setTimeout(() => setState((now) => (now === 'saved' ? 'idle' : now)), 2500)
+      }, () => setState('error'))
+    }, delay)
+  }
+  return { state, schedule }
 }
