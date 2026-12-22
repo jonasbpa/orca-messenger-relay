@@ -353,7 +353,7 @@ async fn try_launch(
         Err(e) => {
             // One that ended by itself says how; one still running is ended here.
             let status = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            let _ = child.start_kill();
+            end_with_children(&mut child).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
             // A refusal of the protocol is permanent; anything else (a crash) is retried.
             let kind = if e.kind == relay_connector::ErrorKind::Invalid {
@@ -383,7 +383,7 @@ async fn try_launch(
         }
     };
     if relay_connector::negotiate(&result.protocol).is_none() {
-        let _ = child.start_kill();
+        end_with_children(&mut child).await;
         return Err(plain(
             "protocol",
             ConnectorError::invalid(format!(
@@ -396,6 +396,15 @@ async fn try_launch(
     let _ = open_gate.send(());
     let _ = peer.notify("initialized", Value::Object(Default::default())).await;
     Ok((Running { peer, child, overloaded }, result))
+}
+
+/// Ends a connector that could not be used, with what it started. Nothing happens to one that
+/// already ended.
+async fn end_with_children(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        kill_tree(pid).await;
+        let _ = child.start_kill();
+    }
 }
 
 /// Which stderr line says most about a crash: an error message rather than the stack trace or
