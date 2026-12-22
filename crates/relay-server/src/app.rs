@@ -104,10 +104,10 @@ pub async fn run(
         "relay listening on {}://{listen} (webhook: {}, connectors: {})",
         if tls.is_some() { "https" } else { "http" },
         if core.config.webhook.url.is_some() { "set" } else { "NOT SET" },
-        if core.handles.is_empty() {
+        if core.handles().is_empty() {
             "none".to_string()
         } else {
-            core.handles.iter().map(|h| h.config.id.clone()).collect::<Vec<_>>().join(", ")
+            core.handles().iter().map(|h| h.config.id.clone()).collect::<Vec<_>>().join(", ")
         }
     );
     info!("{summary}");

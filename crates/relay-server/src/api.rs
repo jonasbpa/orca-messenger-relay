@@ -125,6 +125,9 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/shutdown", post(shutdown))
         .route("/v1/connectors", get(connectors))
         .route("/v1/connectors/{id}", axum::routing::put(edit_connector).delete(remove_connector))
+        .route("/v1/custom/review", post(review_custom))
+        .route("/v1/custom/jobs", post(start_job))
+        .route("/v1/custom/jobs/{id}", get(show_job).delete(cancel_job))
         .route("/v1/settings", axum::routing::put(edit_settings))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
@@ -374,7 +377,7 @@ async fn shutdown(State(core): State<AppState>, headers: HeaderMap) -> Result<Js
 async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Admin)?;
     let connectors: Vec<Value> = core
-        .handles
+        .handles()
         .iter()
         .map(|h| {
             let s = h.snapshot();
@@ -414,12 +417,24 @@ async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json
 /// goes out: `secrets` only says which are set.
 async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    let list: Vec<Value> = core
-        .config
-        .connectors
+    let here = session(&core, &headers);
+    let configured = core.connectors();
+    // What the manifests of the owner's own connectors say, while their approval holds.
+    let mut own = HashMap::new();
+    for c in configured.iter().filter(|c| c.kind == "external" && crate::manage::preset_of(c).is_none()) {
+        let found = match c.approved {
+            Some(_) => core.reviews.manifest(&c.id, crate::connectors::launch_of(c)).await,
+            None => Ok(None),
+        };
+        let mut v = crate::manage::describe_custom(c, found.as_ref().ok().and_then(|m| m.as_ref()), here);
+        v["problem"] = json!(found.err());
+        own.insert(c.id.clone(), v);
+    }
+    let list: Vec<Value> = configured
         .iter()
         .map(|c| {
             let mut v = crate::manage::describe(&core.config, c);
+            v["custom"] = json!(own.get(&c.id));
             if let Some(h) = core.by_id(&c.id) {
                 let s = h.snapshot();
                 v["started"] = json!(s.started);
@@ -431,6 +446,8 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
                 let seen = h.seen_groups.lock().map(|g| g.clone()).unwrap_or_default();
                 v["seenGroups"] = json!(seen);
                 v["account"] = json!(s.account());
+                v["problem"] = json!(s.problem);
+                v["platform"] = json!(s.info.as_ref().map(|i| &i.platform));
                 v["strangersSupported"] = json!(s.caps.strangers == Some(true));
                 v["leaveGroupsSupported"] = json!(s.caps.leave_groups == Some(true));
                 let requests = h.requests.lock().map(|r| r.clone()).unwrap_or_default();
@@ -495,7 +512,7 @@ async fn edit_connector(
     guard(&core, &headers, Scope::Config)?;
     // serde's message can quote a value (a token sent with the wrong type): only an unknown
     // field is named.
-    let edit: crate::manage::Edit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
+    let mut edit: crate::manage::Edit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
@@ -504,22 +521,48 @@ async fn edit_connector(
     })?;
     // A command line runs a program: only a program on the relay's own machine, with the
     // session token, may add one; the admin token can reach the relay from elsewhere.
-    if edit.custom() && !session(&core, &headers) {
+    if edit.review.is_none() && edit.custom() && !session(&core, &headers) {
         return Err(bad(
             "command: a connector of your own is added on the relay's machine (orca-relay or the Orca plugin there)",
         ));
     }
+    if edit.review.is_some() || edit.settings.is_some() {
+        local(&core, &headers)?;
+    }
+    if let Some(digest) = &edit.review {
+        let shown = core.reviews.get(digest).ok_or_else(|| {
+            ApiError(StatusCode::CONFLICT, "Look at the connector again before you connect it.".into())
+        })?;
+        let now = crate::custom::review_again(&shown).await.map_err(refused)?;
+        edit.reviewed = Some(now);
+    }
     let _one = core.edit_lock.lock().await;
+    if edit.reviewed.is_none()
+        && let Some(c) = core.connectors().into_iter().find(|c| c.id == id && c.approved.is_some())
+    {
+        let found = core.reviews.manifest(&id, crate::connectors::launch_of(&c)).await;
+        if edit.settings.is_some() {
+            edit.manifest = found.map_err(refused)?;
+        } else if let Ok(m) = found {
+            edit.manifest = m;
+        }
+    }
+    if let Some(p) = edit.preset.as_deref().and_then(|n| crate::manage::PRESETS.iter().find(|p| p.name == n))
+    {
+        let c = crate::config::ConnectorConfig { id: id.clone(), kind: p.kind.into(), ..Default::default() };
+        if let Err(e) = crate::connectors::create(&core.factory, &core.config.base_dir, &c) {
+            return Err(ApiError(StatusCode::CONFLICT, e.to_string()));
+        }
+    }
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
     }
-    crate::manage::write(&core.config, &id, &edit).map_err(|e| match e {
+    crate::manage::write(&core.config, &core.connectors(), &id, &edit).map_err(|e| match e {
         crate::manage::EditError::Invalid(m) => bad(m),
         crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
     })?;
     core.audit.write("connector-edited", json!({"connector": id}));
-    core.request_restart();
-    Ok(Json(json!({"ok": true, "restarting": true})))
+    applied(&core)
 }
 
 /// Removes a connector from `relay.toml`, then restarts the connectors like an edit.
@@ -533,13 +576,156 @@ async fn remove_connector(
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
     }
-    crate::manage::remove(&core.config, &id).map_err(|e| match e {
+    crate::manage::remove(&core.config, &core.connectors(), &id).map_err(|e| match e {
         crate::manage::EditError::Invalid(m) => bad(m),
         crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
     })?;
     core.audit.write("connector-removed", json!({"connector": id}));
-    core.request_restart();
-    Ok(Json(json!({"ok": true, "restarting": true})))
+    applied(&core)
+}
+
+/// Puts the edited file to work: only the connectors it changes restart. Older clients wait for
+/// the relay to come back when `restarting` is true.
+fn applied(core: &Arc<Core>) -> Result<Json<Value>, ApiError> {
+    core.reviews.forget();
+    let restarting = core.reload_connectors().is_err();
+    if restarting {
+        core.request_restart();
+    }
+    Ok(Json(json!({"ok": true, "restarting": restarting})))
+}
+
+/// Why a connector of the owner's own was refused.
+fn refused(p: relay_connector::Problem) -> ApiError {
+    ApiError(StatusCode::CONFLICT, p.message)
+}
+
+/// Only for a program of the relay's own user on its own machine: what follows reads folders
+/// and starts programs there.
+fn local(core: &Core, headers: &HeaderMap) -> Result<(), ApiError> {
+    guard(core, headers, Scope::Config)?;
+    if session(core, headers) {
+        return Ok(());
+    }
+    Err(ApiError(
+        StatusCode::FORBIDDEN,
+        "Your own connectors are added and set up on the relay's computer.".into(),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewBody {
+    path: std::path::PathBuf,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+/// Looks at a connector folder or program, starting nothing: what it is, what it would run and
+/// what it needs. A connector that cannot be added answers `{ok: false, problem}`.
+async fn review_custom(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    local(&core, &headers)?;
+    let body: ReviewBody =
+        serde_json::from_slice(&body).map_err(|_| bad("expected {path, args?: [string]}"))?;
+    let found = tokio::task::spawn_blocking(move || crate::custom::review(&body.path, &body.args))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let review = match found {
+        Ok(r) => r,
+        Err(p) => return Ok(Json(json!({"ok": false, "error": p.message, "problem": p}))),
+    };
+    core.reviews.keep(&review);
+    let connectors = core.connectors();
+    let stem = review.command.first().and_then(|p| std::path::Path::new(p).file_stem());
+    let stem = stem.map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let plain: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(36).collect();
+    let plain = if plain.is_empty() { "custom".to_string() } else { plain };
+    let (id, channel) = match &review.manifest {
+        Some(m) => (m.id.clone(), m.channel.clone()),
+        None => (plain.clone(), plain),
+    };
+    let free = |name: &str, taken: &dyn Fn(&str) -> bool| {
+        let base: String = name.chars().take(36).collect();
+        std::iter::once(name.to_string())
+            .chain((2..).map(|n| format!("{base}-{n}")))
+            .find(|n| !taken(n))
+            .unwrap_or_default()
+    };
+    // Every id there ever was may still have a login in the state folder.
+    let states = core.config.state_dir.join("connectors");
+    let suggest = json!({
+        "id": free(&id, &|n| connectors.iter().any(|c| c.id.eq_ignore_ascii_case(n))),
+        "channel": free(&channel, &|n| connectors.iter().any(|c| c.channel == n)),
+    });
+    let known = states.join(suggest["id"].as_str().unwrap_or_default()).is_dir();
+    Ok(Json(json!({
+        "ok": true,
+        "review": review,
+        "suggest": suggest,
+        // A login from before is still there, and is used again.
+        "returning": known,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobBody {
+    kind: String,
+    review: String,
+}
+
+/// Starts the install or the quick check of a reviewed connector.
+async fn start_job(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    local(&core, &headers)?;
+    let body: JobBody = serde_json::from_slice(&body).map_err(|_| bad("expected {kind, review}"))?;
+    let kind = match body.kind.as_str() {
+        "install" => crate::jobs::Kind::Install,
+        "check" => crate::jobs::Kind::Check,
+        _ => return Err(bad("kind: install or check")),
+    };
+    let shown = core
+        .reviews
+        .get(&body.review)
+        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Look at the connector again first.".into()))?;
+    // What runs is what the owner sees: the folder is read again first.
+    let review = crate::custom::review_again(&shown).await.map_err(refused)?;
+    if core.stopping() || *core.stream_stop.borrow() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    let job = core
+        .jobs
+        .start(kind, review)
+        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Another install or check is running.".into()))?;
+    core.audit.write("connector-job", json!({"kind": body.kind}));
+    Ok(Json(json!({"ok": true, "job": job})))
+}
+
+async fn show_job(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    local(&core, &headers)?;
+    let job = core.jobs.get(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
+    Ok(Json(json!({"ok": true, "job": job})))
+}
+
+async fn cancel_job(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    local(&core, &headers)?;
+    let job = core.jobs.cancel(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such job".into()))?;
+    Ok(Json(json!({"ok": true, "job": job})))
 }
 
 /// What changes, as server-sent events (`data:` lines of JSON), until the client goes or the
@@ -706,7 +892,9 @@ async fn new_invite(
     core.save_invites(&handle);
     core.audit.write("relay-invite-made", json!({"connector": id}));
     let state = handle.snapshot();
-    let link = match (handle.config.channel.as_str(), state.account()) {
+    // By platform: a connector of the owner's own may serve WhatsApp under another channel.
+    let platform = state.info.as_ref().map_or(handle.config.channel.as_str(), |i| i.platform.as_str());
+    let link = match (platform, state.account()) {
         ("telegram", Some(a)) => Some(format!("https://t.me/{}?start={code}", a.trim_start_matches('@'))),
         ("whatsapp", Some(a)) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) => {
             reqwest::Url::parse(&format!("https://wa.me/{a}")).ok().map(|mut url| {

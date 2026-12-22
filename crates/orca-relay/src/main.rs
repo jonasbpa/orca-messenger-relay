@@ -130,6 +130,9 @@ struct ConformanceArgs {
     /// A built-in connector to test (telegram, whatsapp-rust).
     #[arg(long, conflicts_with = "command")]
     builtin: Option<String>,
+    /// A connector folder with an `orca-connector.json`, run the way the Orca panel runs it.
+    #[arg(long, conflicts_with_all = ["command", "builtin"])]
+    folder: Option<PathBuf>,
     /// Sender id the fixtures use as the owner (the connector's allowlist in the run).
     #[arg(long)]
     allowed: Vec<String>,
@@ -264,7 +267,24 @@ async fn run(global: &Global, args: RunArgs) -> anyhow::Result<()> {
     }
 }
 
-async fn conformance(args: ConformanceArgs) -> anyhow::Result<bool> {
+async fn conformance(mut args: ConformanceArgs) -> anyhow::Result<bool> {
+    if let Some(folder) = &args.folder {
+        let folder = std::path::absolute(folder)?;
+        let review = relay_server::custom::review(&folder, &[]).map_err(|p| anyhow::anyhow!(p.message))?;
+        if args.allowed.is_empty() {
+            args.allowed.extend(review.check_sender());
+        }
+        let external = review.external();
+        let log = external.log.clone();
+        let report =
+            relay_conformance::run(relay_conformance::Target::External(external), args.allowed).await;
+        if !report.passed() {
+            for line in log.lock().map(|l| l.clone()).unwrap_or_default() {
+                eprintln!("{line}");
+            }
+        }
+        return print_report(&report, args.json);
+    }
     let target = match (&args.builtin, args.command.is_empty()) {
         (Some(kind), _) => {
             let kind = kind.clone();
@@ -275,6 +295,7 @@ async fn conformance(args: ConformanceArgs) -> anyhow::Result<bool> {
                 command: vec![],
                 settings: serde_json::json!({}),
                 enabled: true,
+                ..Default::default()
             };
             let f = factory();
             if f(&config).is_none() {
@@ -283,11 +304,15 @@ async fn conformance(args: ConformanceArgs) -> anyhow::Result<bool> {
             relay_conformance::Target::Builtin(Arc::new(move || f(&config).expect("checked above")))
         }
         (None, false) => relay_conformance::Target::Command(args.command.clone()),
-        (None, true) => anyhow::bail!("give --builtin <kind> or `-- <command> [args...]`"),
+        (None, true) => anyhow::bail!("give --folder <folder>, --builtin <kind> or `-- <command> [args...]`"),
     };
     let report = relay_conformance::run(target, args.allowed).await;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+    print_report(&report, args.json)
+}
+
+fn print_report(report: &relay_conformance::Report, json: bool) -> anyhow::Result<bool> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
     } else {
         print!("{}", report.text());
     }

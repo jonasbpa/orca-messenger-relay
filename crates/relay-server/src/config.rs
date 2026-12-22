@@ -118,7 +118,7 @@ impl TranscriptionConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConnectorConfig {
     /// Instance id (`telegram`, `whatsapp`, ...).
     pub id: String,
@@ -128,6 +128,15 @@ pub struct ConnectorConfig {
     pub channel: String,
     /// External connectors: the program and its arguments.
     pub command: Vec<String>,
+    /// The name the owner sees, from the manifest they approved.
+    pub name: Option<String>,
+    /// The folder of a connector added from one (its manifest is in it).
+    pub folder: Option<PathBuf>,
+    /// The digest of what the owner approved to run (`custom.rs`). Without one the command was
+    /// written here by hand, and runs as it is.
+    pub approved: Option<String>,
+    /// Settings that hold a secret, besides those the relay knows of.
+    pub secrets: Vec<String>,
     pub settings: Value,
     pub enabled: bool,
 }
@@ -303,6 +312,10 @@ struct FileConnector {
     kind: String,
     channel: Option<String>,
     command: Vec<String>,
+    name: Option<String>,
+    folder: Option<String>,
+    approved: Option<String>,
+    secrets: Vec<String>,
     enabled: Option<bool>,
     settings: Option<toml::Table>,
 }
@@ -620,6 +633,10 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
             id: c.id,
             kind: c.kind,
             command: c.command,
+            name: c.name,
+            folder: c.folder.map(PathBuf::from),
+            approved: c.approved,
+            secrets: c.secrets,
             settings,
             enabled: c.enabled.unwrap_or(true),
         });
@@ -774,6 +791,7 @@ fn apply_telegram_env(env: &Env, cwd: &Path, connectors: &mut Vec<ConnectorConfi
             command: Vec::new(),
             settings: json!({}),
             enabled: true,
+            ..Default::default()
         });
         connectors.len() - 1
     });
@@ -837,6 +855,7 @@ fn apply_whatsapp_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: 
             command,
             settings: json!({}),
             enabled: true,
+            ..Default::default()
         });
         connectors.len() - 1
     });

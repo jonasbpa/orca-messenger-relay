@@ -26,7 +26,14 @@ pub fn find_on_path(command: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(windows) {
         let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into());
-        std::iter::once(String::new()).chain(pathext.split(';').map(|e| e.to_ascii_lowercase())).collect()
+        let exts = pathext.split(';').filter(|e| !e.is_empty()).map(str::to_ascii_lowercase);
+        if Path::new(command).extension().is_some() {
+            std::iter::once(String::new()).chain(exts).collect()
+        } else {
+            // A file without an extension is a shell script here (Node.js ships one as `npx`
+            // next to `npx.cmd`): Windows cannot start it.
+            exts.collect()
+        }
     } else {
         vec![String::new()]
     };
@@ -82,6 +89,36 @@ pub fn pick_bin(
             PickedBin { bin: None, note: Some(format!("{name} not found at {c} nor on PATH")) }
         }
     }
+}
+
+/// Puts a child in a process group of its own, so [`kill_tree`] reaches what it starts.
+pub fn own_group(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+/// Ends a process started with [`own_group`] and everything it started. Call it while the
+/// process itself is still there (not waited for), so its id cannot belong to another.
+pub async fn kill_tree(pid: u32) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let mut c = tokio::process::Command::new(Path::new(&root).join("System32").join("taskkill.exe"));
+        c.args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        // The script is fixed; the group id is a number passed as its argument.
+        c.args(["-c", "kill -s KILL -- \"-$1\"", "kill-tree", &pid.to_string()]);
+        c
+    };
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await;
 }
 
 #[cfg(test)]

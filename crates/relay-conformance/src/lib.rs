@@ -29,8 +29,41 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Target {
     /// An external connector: the program and its arguments.
     Command(Vec<String>),
+    /// An external connector as a relay runs it: in its folder, with its log captured.
+    External(External),
     /// A built-in connector, created fresh for each run.
     Builtin(Arc<dyn Fn() -> Arc<dyn Connector> + Send + Sync>),
+}
+
+/// How to run an external connector, and what the caller sees of it meanwhile.
+#[derive(Debug, Clone, Default)]
+pub struct External {
+    pub command: Vec<String>,
+    pub dir: PathBuf,
+    /// Settings passed to it besides the suite's own (invented values).
+    pub settings: serde_json::Map<String, Value>,
+    /// The process running now, first of its own group, so the caller can end it and what it
+    /// started.
+    pub process: Arc<Mutex<Option<u32>>>,
+    /// The last lines it wrote to its log.
+    pub log: Arc<Mutex<Vec<String>>>,
+}
+
+impl External {
+    fn note(&self, line: String) {
+        if let Ok(mut l) = self.log.lock() {
+            if l.len() >= 200 {
+                l.remove(0);
+            }
+            l.push(line.chars().take(2000).collect());
+        }
+    }
+}
+
+impl Target {
+    fn external(&self) -> bool {
+        !matches!(self, Target::Builtin(_))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -133,22 +166,43 @@ struct StdioDriver {
 }
 
 impl StdioDriver {
-    async fn spawn(command: &[String], relay: Relay) -> Result<Self, String> {
+    async fn spawn(command: &[String], external: Option<&External>, relay: Relay) -> Result<Self, String> {
         let (program, args) = command.split_first().ok_or("empty command")?;
         let mut cmd = Process::new(program);
         // The connector under test gets no secret of the shell that runs the suite.
         for key in relay_connector::SECRET_ENV {
             cmd.env_remove(key);
         }
+        if let Some(e) = external {
+            cmd.current_dir(&e.dir);
+            #[cfg(unix)]
+            cmd.process_group(0);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         let mut child = cmd
             .args(args)
             .env("RELAY_CONFORMANCE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(if external.is_some() { Stdio::piped() } else { Stdio::inherit() })
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot start {program}: {e}"))?;
+        if let Some(e) = external {
+            if let Ok(mut p) = e.process.lock() {
+                *p = child.id();
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let e = e.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stderr).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        e.note(line);
+                    }
+                });
+            }
+        }
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let peer = RpcPeer::new(stdin);
@@ -354,7 +408,8 @@ fn error_kind(e: &ConnectorError) -> &'static str {
 
 async fn new_driver(target: &Target, relay: Relay) -> Result<Box<dyn Driver>, String> {
     Ok(match target {
-        Target::Command(cmd) => Box::new(StdioDriver::spawn(cmd, relay).await?),
+        Target::Command(cmd) => Box::new(StdioDriver::spawn(cmd, None, relay).await?),
+        Target::External(e) => Box::new(StdioDriver::spawn(&e.command, Some(e), relay).await?),
         Target::Builtin(make) => Box::new(BuiltinDriver { connector: make(), relay }),
     })
 }
@@ -362,15 +417,45 @@ async fn new_driver(target: &Target, relay: Relay) -> Result<Box<dyn Driver>, St
 /// Runs the suite. `allowed` is the sender id the fixtures use for the owner (each connector
 /// picks a platform-shaped default when it is not in `settings.allowed`).
 pub async fn run(target: Target, allowed: Vec<String>) -> Report {
+    let scratch = Scratch(scratch_dir());
+    let report = suite(&target, &scratch.0, allowed).await;
+    if let Target::External(e) = &target
+        && let Ok(mut p) = e.process.lock()
+    {
+        *p = None;
+    }
+    report
+}
+
+/// The suite's folder, removed also when the run is cancelled.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn suite(target: &Target, dir: &Path, allowed: Vec<String>) -> Report {
     let mut report = Report::default();
-    let dir = scratch_dir();
+    let extra = match target {
+        Target::External(e) => e.settings.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let init_params = |dir: &Path, protocol: &str, allowed: Value| {
+        let mut p = init_params(dir, protocol, allowed);
+        for (k, v) in &extra {
+            p.settings[k] = v.clone();
+        }
+        p
+    };
     let allowed = json!(allowed);
 
     // 1. Version negotiation (external connectors only; the trait has no versions).
-    if let Target::Command(_) = &target {
-        match new_driver(&target, Relay::default()).await {
+    if target.external() {
+        match new_driver(target, Relay::default()).await {
             Ok(mut d) => {
-                let r = d.initialize(init_params(&dir, "9.0", allowed.clone())).await;
+                let r = d.initialize(init_params(dir, "9.0", allowed.clone())).await;
                 report.check(
                     "rejects an unknown protocol major",
                     r.is_err(),
@@ -388,14 +473,14 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
 
     // 2. Handshake.
     let relay = Relay::default();
-    let mut driver = match new_driver(&target, relay.clone()).await {
+    let mut driver = match new_driver(target, relay.clone()).await {
         Ok(d) => d,
         Err(e) => {
             report.check("connector starts", false, e);
             return report;
         }
     };
-    let init = driver.initialize(init_params(&dir, PROTOCOL_VERSION, allowed.clone())).await;
+    let init = driver.initialize(init_params(dir, PROTOCOL_VERSION, allowed.clone())).await;
     let init = match init {
         Ok(v) => v,
         Err(e) => {
@@ -462,6 +547,9 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                 events.is_empty(),
                 "emitted while not advertised",
             ),
+            (Expect::Optional(_), Err(e)) if error_kind(&e) == "unsupported" => {
+                report.check(format!("fixture {name}: not on this platform"), true, "");
+            }
             (_, Err(e)) => report.check(format!("fixture {name}"), false, e.to_string()),
             (Expect::Dropped, Ok(_)) => report.check(
                 format!("fixture {name} is dropped"),
@@ -497,7 +585,7 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                     );
                 }
             }
-            (Expect::Inbound(check), Ok(_)) => {
+            (Expect::Inbound(check) | Expect::Optional(check), Ok(_)) => {
                 let ok = events.len() == 1 && events[0].method == "inbound";
                 report.check(
                     format!("fixture {name} sends one inbound message"),
@@ -651,19 +739,6 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     if caps.typing.is_some() {
         let _ = driver.request("typing", json!({"chat": chat, "on": false})).await;
     }
-    if caps.leave_groups == Some(true) {
-        let group = if parsed.connector.platform == "whatsapp" {
-            "120363000000000000@g.us"
-        } else {
-            "-1001234567890"
-        };
-        let leave = driver.request("group.leave", json!({"chat": group})).await;
-        report.check(
-            "group.leave (leaveGroups) succeeds",
-            leave.is_ok(),
-            leave.err().map(|e| e.to_string()).unwrap_or_default(),
-        );
-    }
     let unknown = driver.request("does.not.exist", json!({})).await;
     report.check(
         "unknown methods answer method-not-found",
@@ -716,10 +791,11 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     // 10. Groups (1.1): a connector that advertises them forwards a group message once
     // `settings.groups` is on, marked with `group`.
     if caps.groups == Some(true) {
+        let mut group: Option<String> = None;
         let relay = Relay::default();
-        match new_driver(&target, relay.clone()).await {
+        match new_driver(target, relay.clone()).await {
             Ok(mut d) => {
-                let mut params = init_params(&dir, PROTOCOL_VERSION, allowed.clone());
+                let mut params = init_params(dir, PROTOCOL_VERSION, allowed.clone());
                 params.settings["groups"] = json!("all");
                 let started = d.initialize(params).await;
                 let result = d.request("test.simulateInbound", json!({"fixture": "group"})).await;
@@ -739,15 +815,33 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                 {
                     report.check("group inbound matches the schema", false, e);
                 }
+                group = inbound.first().and_then(|m| m.params["chat"].as_str()).map(String::from);
+                if caps.leave_groups == Some(true) {
+                    let chat = group.clone().unwrap_or_else(|| "conformance-group".into());
+                    let leave = d.request("group.leave", json!({"chat": chat})).await;
+                    report.check(
+                        "group.leave (leaveGroups) succeeds",
+                        leave.is_ok(),
+                        leave.err().map(|e| e.to_string()).unwrap_or_default(),
+                    );
+                }
                 let _ = d.shutdown().await;
             }
             Err(e) => report.check("connector starts with groups on", false, e),
         }
+        // A connector may also have the `groupMention` fixture: the same group, with a message
+        // that mentions the bot.
+        if let Some(group) = group {
+            mentions(target, init_params(dir, PROTOCOL_VERSION, allowed.clone()), &group, &mut report).await;
+        }
     }
-    if let Target::Command(cmd) = &target
-        && let Ok(mut d) = StdioDriver::spawn(cmd, Relay::default()).await
-    {
-        let _ = d.initialize(init_params(&dir, PROTOCOL_VERSION, allowed.clone())).await;
+    let last = match target {
+        Target::Command(cmd) => StdioDriver::spawn(cmd, None, Relay::default()).await.ok(),
+        Target::External(e) => StdioDriver::spawn(&e.command, Some(e), Relay::default()).await.ok(),
+        Target::Builtin(_) => None,
+    };
+    if let Some(mut d) = last {
+        let _ = d.initialize(init_params(dir, PROTOCOL_VERSION, allowed.clone())).await;
         d.peer.close().await;
         let status = tokio::time::timeout(LIFECYCLE_TIMEOUT, d.child.wait()).await;
         let clean = matches!(&status, Ok(Ok(st)) if st.success());
@@ -756,8 +850,37 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
         }
         report.check("exits cleanly on EOF on stdin", clean, format!("{status:?}"));
     }
-    let _ = std::fs::remove_dir_all(&dir);
     report
+}
+
+/// With `groups = "mentions"`, a mention reaches the relay marked as one, and a message that
+/// does not mention the bot is not.
+async fn mentions(target: &Target, mut params: InitializeParams, group: &str, report: &mut Report) {
+    let relay = Relay::default();
+    let Ok(mut d) = new_driver(target, relay.clone()).await else { return };
+    params.settings["groups"] = json!("mentions");
+    params.settings["allowedGroups"] = json!([group]);
+    if d.initialize(params).await.is_ok() {
+        let marked = |got: &[Received]| {
+            got.iter().filter(|r| r.method == "inbound" && r.params["mentioned"] == json!(true)).count()
+        };
+        match d.request("test.simulateInbound", json!({"fixture": "groupMention"})).await {
+            // An optional fixture: older connectors do not know it.
+            Err(e) if matches!(error_kind(&e), "unsupported" | "invalid" | "notFound") => {}
+            r => {
+                let n = marked(&relay.take());
+                report.check(
+                    "with groups = mentions, a mention is forwarded with `mentioned`",
+                    r.is_ok() && n == 1,
+                    format!("{n} mention(s)"),
+                );
+                let _ = d.request("test.simulateInbound", json!({"fixture": "group"})).await;
+                let n = marked(&relay.take());
+                report.check("a group message without a mention is not marked as one", n == 0, "");
+            }
+        }
+    }
+    let _ = d.shutdown().await;
 }
 
 /// Whether a driver's `shutdown` was a clean stop: answered and exited by itself in time. A
@@ -774,6 +897,8 @@ type InboundCheck = fn(&Value, &Path) -> Result<(), String>;
 
 enum Expect {
     Inbound(InboundCheck),
+    /// The same, but the connector may answer `unsupported`: its capabilities do not promise it.
+    Optional(InboundCheck),
     Dropped,
     /// (1.2) Not forwarded, but told to the relay as a `stranger`.
     Stranger,
@@ -808,6 +933,10 @@ fn fixtures_for(caps: &Capabilities) -> Vec<(&'static str, Expect)> {
     let q = caps.questions.clone().unwrap_or_default();
     let dir = |d: Option<relay_connector::Direction>| d.is_some_and(|d| d.inbound);
     let pick = |on: bool, e: Expect| if on { e } else { Expect::Unsupported };
+    // What a text-only platform does not have.
+    let promised =
+        |on: bool, check: InboundCheck| if on { Expect::Inbound(check) } else { Expect::Optional(check) };
+    let files = caps.files.is_some();
     vec![
         (
             "text",
@@ -821,13 +950,13 @@ fn fixtures_for(caps: &Capabilities) -> Vec<(&'static str, Expect)> {
         ),
         (
             "quote",
-            Expect::Inbound(|v, _| {
+            promised(caps.reply == Some(true), |v, _| {
                 if v.pointer("/quoted/id").is_some() { Ok(()) } else { Err("no quoted.id".into()) }
             }),
         ),
         (
             "voice",
-            Expect::Inbound(|v, inbox| {
+            promised(caps.voice_in == Some(true), |v, inbox| {
                 if kind(v) != "audio" || v.pointer("/media/voice") != Some(&json!(true)) {
                     return Err("expected kind audio with media.voice".into());
                 }
@@ -836,19 +965,19 @@ fn fixtures_for(caps: &Capabilities) -> Vec<(&'static str, Expect)> {
         ),
         (
             "photo",
-            Expect::Inbound(|v, inbox| {
+            promised(files, |v, inbox| {
                 if kind(v) == "image" { media_ok(v, inbox) } else { Err("expected kind image".into()) }
             }),
         ),
         (
             "document",
-            Expect::Inbound(|v, inbox| {
+            promised(files, |v, inbox| {
                 if kind(v) == "document" { media_ok(v, inbox) } else { Err("expected kind document".into()) }
             }),
         ),
         (
             "unsupported",
-            Expect::Inbound(|v, _| {
+            promised(files, |v, _| {
                 if v.pointer("/media/error").is_some() { Ok(()) } else { Err("expected media.error".into()) }
             }),
         ),
