@@ -4,6 +4,7 @@ name: Binaries
 #   orca-relay-<version>-<target>.(tar.gz|zip): orca-relay (Telegram, whatsapp-rust, TLS built
 #     in), the whatsmeow connector, README, LICENSE and the example settings;
 #   orca-relay-connector-baileys-<version>.tar.gz: the example Node connector (source).
+#   orca-relay-connector-template-<version>.tar.gz: the connector to copy (source).
 #
 # A release published with the Release Please app token, or by hand, runs this through the release
 # event. Without the app, release.yml calls it directly. A manual run rebuilds an existing tag; start
@@ -103,8 +104,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "$ARCHIVE" --clobber --repo "$GITHUB_REPOSITORY"
 
-  baileys:
-    name: Baileys connector (source)
+  connectors:
+    name: Baileys and template connectors (source)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -119,7 +120,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          name="orca-relay-connector-baileys-${TAG#v}"
-          tar -czf "$name.tar.gz" --transform "s,^connectors/baileys,$name," \
-            --exclude node_modules connectors/baileys
-          gh release upload "$TAG" "$name.tar.gz" --clobber --repo "$GITHUB_REPOSITORY"
+          for connector in baileys template; do
+            name="orca-relay-connector-$connector-${TAG#v}"
+            tar -czf "$name.tar.gz" --transform "s,^connectors/$connector,$name," \
+              --exclude node_modules "connectors/$connector"
+            gh release upload "$TAG" "$name.tar.gz" --clobber --repo "$GITHUB_REPOSITORY"
+          done

@@ -109,16 +109,21 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm test
 
+      - name: Template connector (test)
+        working-directory: connectors/template
+        run: node --test test/*.test.js
+
       - name: Build orca-relay
         run: cargo build -p orca-relay --features whatsapp-rust
 
-      - name: Conformance (built-in telegram, built-in whatsapp-rust, whatsmeow, baileys)
+      - name: Conformance (built-in telegram, built-in whatsapp-rust, whatsmeow, baileys, template)
         run: |
           relay=target/debug/orca-relay
           "$relay" conformance --builtin telegram --allowed 100001
           "$relay" conformance --builtin whatsapp-rust --allowed 15551234567
           "$relay" conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
-          "$relay" conformance --allowed 15551234567 -- node connectors/baileys/src/main.js
+          "$relay" conformance --folder connectors/baileys
+          "$relay" conformance --folder connectors/template
 
       - name: Relay with external connectors over stdio
         env:
