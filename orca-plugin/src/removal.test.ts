@@ -1,0 +1,353 @@
+// Removing a bot's relay: every step, each way it can fail, and trying again. Orca, the machine
+// and the relay are stand-ins; the settings file is TOML, as the relay writes it.
+import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { ADMIN, fakeRelay, relayInfo, telegram } from './fake-relay'
+import { discover, fakeSys } from './fake-sys'
+import { instanceName } from './local'
+import * as main from './worker'
+
+const BOT = { id: 'bot-1', name: 'Nova' }
+const HOME = '/home/u/.orca/bots/nova'
+const HOOK = 'wh_A1b2C3d4E5f6G7h8'
+const OTHER_HOOK = 'wh_Z9y8X7w6V5u4T3s2'
+const INSTANCE = instanceName(BOT)
+const CONFIG_DIR = `/home/u/.config/orca-relay/bots/${INSTANCE}`
+const CONFIG = `${CONFIG_DIR}/relay.toml`
+const DATA = `/home/u/.local/share/orca-relay/bots/${INSTANCE}`
+const SHARED = '/home/u/.local/share/orca-relay/bin/orca-relay'
+const CLI = '/opt/orca/bin/orca'
+
+type Hook = { hookId: string; botId: string; automationId: string; deletesAutomation: boolean }
+type Options = { mode?: 'orca' | 'service'; running?: boolean; hookUrl?: string | null; record?: Record<string, unknown>; botId?: string }
+
+const toml = (botId: string, url: string | null) => [
+  `orca_bot_id = "${botId}"`, `state_dir = "${DATA}"`, '[api]', 'listen = "127.0.0.1:7790"', '[webhook]',
+  url ? `url = "${url}"` : '# url = "<the webhook URL>"',
+  // Another URL in the file is not the relay's webhook.
+  '[[connectors]]', 'kind = "external"', `url = "https://connector.orca.dev/hooks/${OTHER_HOOK}/key"`
+].join('\n')
+
+let stop: (() => Promise<void>) | undefined
+afterEach(async () => {
+  await stop?.()
+  stop = undefined
+})
+
+async function scene({ mode = 'service', running = true, hookUrl = `https://connector.orca.dev/hooks/${HOOK}/key`, record, botId = BOT.id }: Options = {}) {
+  const relay = fakeRelay(relayInfo([telegram()]))
+  relay.info.webhook = { ...relay.info.webhook, configured: !!hookUrl, orcaHookId: hookUrl?.includes(HOOK) ? HOOK : null }
+  const sys = fakeSys(relay.fetch)
+  sys.files.set(`${HOME}/bot.json`, JSON.stringify(BOT))
+  sys.files.set(SHARED, 'program')
+  sys.files.set(CLI, 'cli')
+  sys.env.ORCA_CLI_COMMAND = CLI
+  sys.files.set(CONFIG, toml(botId, hookUrl))
+  sys.files.set(`${DATA}/relay.db`, 'db')
+  sys.files.set(`${DATA}/connectors/baileys/creds.json`, 'session')
+  sys.files.set('/c/baileys/orca-connector.json', 'the connector of the owner')
+  sys.files.set('/home/u/.local/share/orca-relay/bots/other/relay.db', 'another relay')
+  if (running) discover(sys, 7790, ADMIN, botId, CONFIG)
+  /** What Orca holds, and what goes wrong. */
+  const orca = {
+    hooks: [
+      { hookId: HOOK, botId: BOT.id, automationId: 'auto-1', deletesAutomation: true },
+      { hookId: OTHER_HOOK, botId: BOT.id, automationId: 'auto-2', deletesAutomation: true }
+    ] as Hook[],
+    tools: [{ name: 'orca-relay', detail: `"${SHARED}" mcp --bot ${BOT.id}` }, { name: 'notion', detail: 'npx notion' }],
+    listFails: false,
+    removeFails: false,
+    /** Orca deletes the automation, but its answer is lost. */
+    answerLost: false,
+    toolFails: false
+  }
+  const state = { service: mode === 'service', steps: [] as string[], locked: null as { path: string; times: number } | null }
+  const fake = sys.run
+  const answer = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' })
+  const refuse = { code: 1, stdout: '{"ok":false,"error":{"message":"not now"}}', stderr: '' }
+  sys.run = async (program, args, timeout, env) => {
+    if (program === CLI) {
+      if (args[0] === 'webhooks') return orca.listFails ? refuse : answer({ hooks: orca.hooks.filter((h) => h.botId === args[3]) })
+      if (args[0] === 'automations') {
+        if (orca.removeFails) return refuse
+        orca.hooks = orca.hooks.filter((h) => h.automationId !== args[3])
+        state.steps.push('webhook')
+        return orca.answerLost ? { code: null, stdout: '', stderr: '' } : answer({ removed: true })
+      }
+      if (args[2] === 'rm') {
+        if (orca.toolFails) return refuse
+        orca.tools = orca.tools.filter((t) => t.name !== args[3])
+        state.steps.push('tool')
+        return answer({})
+      }
+      return answer({ own: orca.tools })
+    }
+    const fails = !sys.files.has(CONFIG)
+    if (args.includes('check')) {
+      return fails ? { code: 1, stdout: '', stderr: 'no such file' }
+        : { code: 0, stdout: JSON.stringify({ orcaBotId: botId, stateDir: DATA, api: { listen: '127.0.0.1:7790' } }), stderr: '' }
+    }
+    if (args.at(-1) === 'stop') {
+      if (fails) return { code: 1, stdout: '', stderr: 'no such file' }
+      sys.files.delete('/disc/relay-7790.json')
+      state.steps.push('stop')
+    }
+    if (args.at(-1) === 'uninstall') {
+      if (sys.answers.has('service uninstall')) return sys.answers.get('service uninstall')!
+      state.service = false
+      state.steps.push('service')
+    }
+    return fake(program, args, timeout, env)
+  }
+  const remove = sys.remove
+  sys.remove = async (path) => {
+    if (state.locked?.path === path && state.locked.times-- > 0) {
+      throw Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${path}/orca-relay.exe'`), { code: 'EBUSY', path: `${path}/orca-relay.exe` })
+    }
+    if (path === DATA) state.steps.push('data')
+    if (path === CONFIG_DIR) state.steps.push('settings')
+    await remove(path)
+  }
+  sys.http.set('http://127.0.0.1:7790/v1/shutdown', async () => {
+    sys.files.delete('/disc/relay-7790.json')
+    return new Response('{"ok":true}')
+  })
+  main.deps.sys = sys
+  main.deps.version = '0.3.0'
+  main.deps.localWaitMs = 1000
+  main.deps.statusEveryMs = 0
+  const managed = { [BOT.id]: { instance: INSTANCE, configFile: CONFIG, port: 7790, mode, stopped: !running || mode === 'orca', ...record } }
+  const host = mockHost({
+    storage: { managed },
+    results: {
+      'workspace.readContext': { workspaceId: 'folder:bot', branch: '', displayName: 'x', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'folder:bot', kind: 'folder', name: 'nova', path: HOME, branch: null, hostId: 'local' }], truncated: false },
+      'statusBar.update': { ok: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  stop = () => worker.deactivate()
+  const left = () => (host.data().storage.managed as Record<string, Record<string, unknown>>)[BOT.id]
+  const run = (over: { keepWebhook?: boolean; expectedHookId?: string | null } = {}) => worker.request('relay.removeRelay', { botId: BOT.id, ...over })
+  /** Everything of this relay is gone, and nothing else. */
+  const gone = () => {
+    assert.equal(left(), undefined)
+    assert.deepEqual([...sys.files.keys()].filter((f) => f.startsWith(DATA) || f.startsWith(CONFIG_DIR)), [])
+    assert.deepEqual(orca.tools.map((t) => t.name), ['notion'])
+    assert.ok(!state.service, 'the service is gone')
+    assert.ok(orca.hooks.some((h) => h.hookId === OTHER_HOOK), 'another webhook stays')
+    assert.ok(sys.files.has('/home/u/.local/share/orca-relay/bots/other/relay.db'))
+    assert.ok(sys.files.has('/c/baileys/orca-connector.json'), 'a connector folder of the owner stays')
+  }
+  const bound = () => orca.hooks.some((h) => h.hookId === HOOK)
+  return { relay, sys, orca, state, worker, left, run, gone, bound }
+}
+
+for (const mode of ['service', 'orca'] as const) {
+  for (const running of [true, false]) {
+    for (const keepWebhook of [true, false]) {
+      test(`removes a ${running ? 'running' : 'stopped'} relay (${mode}) with the webhook ${keepWebhook ? 'kept' : 'deleted'}`, async () => {
+        const s = await scene({ mode, running })
+        const view = await s.run({ keepWebhook, ...(running ? { expectedHookId: HOOK } : {}) })
+        assert.ok(view.focus === 'bot' && view.link === null)
+        assert.equal(view.notice, undefined)
+        assert.equal(s.bound(), keepWebhook)
+        s.gone()
+      })
+    }
+  }
+}
+
+test('a webhook already deleted in Orca counts as deleted', async () => {
+  const s = await scene()
+  s.orca.hooks = s.orca.hooks.filter((h) => h.hookId !== HOOK)
+  await s.run({ expectedHookId: HOOK })
+  s.gone()
+})
+
+test('a relay without a webhook is removed without asking to keep one', async () => {
+  const s = await scene({ hookUrl: null })
+  await s.run({ expectedHookId: null })
+  s.gone()
+})
+
+test('a webhook that is not only this relay’s stays in Orca, and the answer says so', async () => {
+  const shared = await scene()
+  shared.orca.hooks[0].deletesAutomation = false
+  const view = await shared.run({ expectedHookId: HOOK })
+  assert.match(view.notice ?? '', /left in Orca/)
+  assert.ok(shared.bound())
+  shared.gone()
+  await stop?.()
+  // A URL of another service, or of an Orca the panel cannot see.
+  const custom = await scene({ hookUrl: 'https://example.invalid/hook' })
+  assert.match((await custom.run()).notice ?? '', /not one of this Orca/)
+  custom.gone()
+  await stop?.()
+  // Without Orca's command line nothing can be deleted there: that does not hold the relay back.
+  const alone = await scene()
+  alone.sys.files.delete(CLI)
+  assert.match((await alone.run({ expectedHookId: HOOK })).notice ?? '', /left in Orca/)
+  assert.equal(alone.left(), undefined)
+})
+
+test('Orca refusing to delete the webhook is named; trying again finishes, kept or deleted', async () => {
+  for (const keepWebhook of [false, true]) {
+    const s = await scene()
+    s.orca.removeFails = true
+    await assert.rejects(s.run({ expectedHookId: HOOK }), /webhook automation.*Still there: webhook automation, logon service, relay tool, data and settings/)
+    assert.ok(s.sys.files.has(CONFIG) && s.sys.files.has(`${DATA}/relay.db`) && s.state.service)
+    s.orca.removeFails = false
+    // The relay is stopped now: the panel cannot say which webhook it has.
+    await s.run({ keepWebhook })
+    assert.equal(s.bound(), keepWebhook)
+    s.gone()
+    await stop?.()
+  }
+})
+
+test('when Orca cannot list webhooks nothing changes yet, not even the running relay', async () => {
+  const s = await scene()
+  s.orca.listFails = true
+  await assert.rejects(s.run({ expectedHookId: HOOK }), /webhook automation/)
+  assert.ok(s.sys.files.has('/disc/relay-7790.json') && s.sys.files.has(CONFIG) && s.state.service)
+  assert.deepEqual(s.state.steps, [])
+})
+
+test('a deletion whose answer was lost is checked in Orca, not reported as failed', async () => {
+  const s = await scene()
+  s.orca.answerLost = true
+  await s.run({ expectedHookId: HOOK })
+  s.gone()
+})
+
+test('another webhook than the one confirmed is not deleted', async () => {
+  const s = await scene()
+  await assert.rejects(s.run({ expectedHookId: OTHER_HOOK }), /webhook changed/)
+  await assert.rejects(s.run({ expectedHookId: null }), /webhook changed/)
+  assert.ok(s.bound() && s.sys.files.has(CONFIG))
+})
+
+test('files in use are tried again for a moment, then named, and a second attempt finishes', async () => {
+  for (const path of [DATA, CONFIG_DIR]) {
+    const brief = await scene()
+    brief.state.locked = { path, times: 3 }
+    await brief.run({ expectedHookId: HOOK })
+    brief.gone()
+    await stop?.()
+
+    const s = await scene()
+    s.state.locked = { path, times: 1000 }
+    await assert.rejects(s.run({ expectedHookId: HOOK }),
+      path === DATA ? /orca-relay\.exe is in use.*Still there: data and settings\./ : /orca-relay\.exe is in use.*Still there: settings\./)
+    assert.ok(s.left()?.stopped, 'Orca does not start it again meanwhile')
+    // Windows empties the folder and keeps the folder itself.
+    if (path === CONFIG_DIR) s.sys.files.delete(CONFIG)
+    s.state.locked = null
+    await s.run()
+    s.gone()
+    await stop?.()
+  }
+})
+
+test('the relay’s own program, deleted with half of its data, is not needed again', async () => {
+  const own = `${DATA}/programs/0.3.0-x/orca-relay`
+  const s = await scene({ mode: 'orca', record: { binary: own, binaryVersion: '0.3.0' } })
+  s.sys.files.set(own, 'program')
+  const run = s.sys.run
+  s.sys.run = async (program, ...rest) => program === own && !s.sys.files.has(own) ? { code: null, stdout: '', stderr: 'ENOENT' } : run(program, ...rest)
+  s.sys.files.delete(own)
+  s.sys.files.delete(SHARED)
+  await s.run({ expectedHookId: HOOK })
+  s.gone()
+})
+
+test('a failing relay tool is reported, the rest still goes, and a second attempt takes it', async () => {
+  const s = await scene()
+  s.orca.toolFails = true
+  await assert.rejects(s.run({ expectedHookId: HOOK }), /relay tool.*not now.*Still there: relay tool\./)
+  assert.ok(!s.sys.files.has(CONFIG) && !s.sys.files.has(`${DATA}/relay.db`))
+  s.orca.toolFails = false
+  await s.run()
+  s.gone()
+})
+
+test('a service that cannot be removed keeps the settings it needs, and a second attempt finishes', async () => {
+  const s = await scene()
+  s.sys.answers.set('service uninstall', { code: 1, stdout: '', stderr: 'access denied' })
+  await assert.rejects(s.run({ expectedHookId: HOOK }), /logon service.*access denied.*Still there: logon service, relay tool, data and settings/)
+  assert.ok(s.sys.files.has(CONFIG) && !s.bound())
+  s.sys.answers.delete('service uninstall')
+  await s.run()
+  s.gone()
+})
+
+test('a relay that runs without answering is never deleted under itself', async () => {
+  for (const mode of ['service', 'orca'] as const) {
+    const s = await scene({ mode })
+    s.sys.http.set('http://127.0.0.1:7790', async () => { throw new TypeError('timeout') })
+    const run = s.sys.run
+    s.sys.run = async (program, args, ...rest) => args.at(-1) === 'stop' ? { code: 1, stdout: '', stderr: 'could not ask the relay to stop' } : run(program, args, ...rest)
+    await assert.rejects(s.run(), /stop the relay.*process 1/)
+    assert.ok(s.sys.files.has(CONFIG) && s.sys.files.has(`${DATA}/relay.db`) && s.bound())
+    // Ended since: its discovery file is stale and nothing listens for it.
+    s.sys.ownsListener = async () => false
+    await s.run()
+    s.gone()
+    await stop?.()
+  }
+})
+
+test('on macOS settings and data share one folder: a second attempt finishes there too', async () => {
+  const s = await scene({ mode: 'orca', running: false })
+  const root = '/home/u/Library/Application Support/orca-relay'
+  const folder = `${root}/bots/${INSTANCE}`
+  s.sys.platform = 'darwin'
+  s.sys.files.set(`${root}/bin/orca-relay`, 'program')
+  const text = s.sys.files.get(CONFIG)!
+  const run = s.sys.run
+  s.sys.run = async (program, args, ...rest) => args.includes('check')
+    ? { code: 0, stdout: JSON.stringify({ orcaBotId: BOT.id, stateDir: folder, api: { listen: '127.0.0.1:7790' } }), stderr: '' }
+    : run(program, args, ...rest)
+  const record = s.left()
+  record.configFile = `${folder}/relay.toml`
+  s.sys.files.set(`${folder}/relay.toml`, text)
+  s.sys.files.set(`${folder}/relay.db`, 'db')
+  s.state.locked = { path: folder, times: 1000 }
+  await assert.rejects(s.run(), /in use.*Still there: data and settings\./)
+  s.state.locked = null
+  await s.run()
+  assert.ok(![...s.sys.files.keys()].some((f) => f.startsWith(folder)))
+  assert.ok(s.sys.files.has(`${root}/bin/orca-relay`) && !s.bound() && s.left() === undefined)
+})
+
+test('an Orca without webhook or bot tool commands does not hold the removal back', async () => {
+  const s = await scene()
+  const run = s.sys.run
+  s.sys.run = async (program, args, ...rest) => program === CLI
+    ? { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: `Unknown command: ${args.slice(0, 2).join(' ')}` } }), stderr: '' }
+    : run(program, args, ...rest)
+  assert.match((await s.run({ expectedHookId: HOOK })).notice ?? '', /left in Orca/)
+  assert.equal(s.left(), undefined)
+  assert.ok(!s.sys.files.has(CONFIG))
+})
+
+test('settings of another bot, a shared folder and a redirected one are never deleted', async () => {
+  const theirs = await scene({ botId: 'bot-2', running: false })
+  await assert.rejects(theirs.run(), /belongs to the selected bot/)
+  assert.ok(theirs.sys.files.has(CONFIG) && theirs.bound())
+  await stop?.()
+  const shared = await scene({ running: false })
+  shared.sys.files.delete(CONFIG)
+  const linked = shared.sys.realPath
+  shared.sys.realPath = async (path) => path === DATA ? '/somewhere/else' : linked(path)
+  await assert.rejects(shared.run(), /redirected/)
+  assert.ok(shared.sys.files.has(`${DATA}/relay.db`))
+})
+
+test('a settings file the relay cannot load is still known to be this bot’s', async () => {
+  const s = await scene({ mode: 'orca', running: false })
+  const run = s.sys.run
+  s.sys.run = async (program, args, ...rest) => args.includes('check') ? { code: 1, stdout: '', stderr: 'connector folder is missing' } : run(program, args, ...rest)
+  await s.run()
+  s.gone()
+})

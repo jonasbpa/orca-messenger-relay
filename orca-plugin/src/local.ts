@@ -86,6 +86,23 @@ export async function instances(sys: Sys): Promise<Instance[]> {
   return found
 }
 
+/** The process of a relay with this relay.toml that holds its port without answering, or null. */
+export async function unansweringRelay(sys: Sys, configFile: string): Promise<number | null> {
+  const dir = relayPaths(sys).discoveryDir
+  for (const name of await sys.list(dir)) {
+    if (!/^relay-\d+\.json$/.test(name)) continue
+    try {
+      const v = JSON.parse(await sys.readDiscovery(pathsOf(sys).join(dir, name))) as Record<string, unknown>
+      if (typeof v.configFile !== 'string' || comparablePath(sys, v.configFile) !== comparablePath(sys, configFile)) continue
+      // A file left by a crash names a process that no longer listens.
+      if (typeof v.pid === 'number' && v.pid > 0 && (await sys.ownsListener(new URL(String(v.url)), v.pid))) return v.pid
+    } catch {
+      // Not a discovery file.
+    }
+  }
+  return null
+}
+
 /**
  * The orca-relay version a program reports (`orca-relay paths`), or null for one too old to
  * have it: the plugin needs the discovery file, named services and `init --orca-bot-id`.
@@ -445,13 +462,13 @@ async function configOwner(sys: Sys, bin: string, configFile: string) {
   }
 }
 
-const comparablePath = (sys: Sys, path: string) => {
+export const comparablePath = (sys: Sys, path: string) => {
   const plain = pathsOf(sys).normalize(path).replace(/^\\\\\?\\/, '')
   return sys.platform === 'win32' ? plain.toLowerCase() : plain
 }
 
-/** Legacy records keep their original config, state, port, and service registration. */
-export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m: Managed): Promise<void> {
+/** The two folders of a relay the panel made, where they belong and not redirected elsewhere. */
+async function managedFolders(sys: Sys, m: Managed, hasConfig = true): Promise<{ state: string }> {
   const { join } = pathsOf(sys)
   const { configDir, dataDir } = relayPaths(sys)
   const expectedConfig = join(configDir, 'bots', m.instance, 'relay.toml')
@@ -463,10 +480,36 @@ export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m
   const resolvedState = await sys.realPath(expectedState).catch(() => null)
   const configRoot = await sys.realPath(configDir).catch(() => configDir)
   const stateRoot = await sys.realPath(dataDir).catch(() => dataDir)
-  if (comparablePath(sys, resolvedConfig) !== comparablePath(sys, join(configRoot, 'bots', m.instance, 'relay.toml')) ||
+  // Without its relay.toml (a removal that stopped halfway) the folder itself is checked.
+  const found = hasConfig ? resolvedConfig
+    : join(await sys.realPath(join(configDir, 'bots', m.instance)).catch(() => join(configRoot, 'bots', m.instance)), 'relay.toml')
+  if (comparablePath(sys, found) !== comparablePath(sys, join(configRoot, 'bots', m.instance, 'relay.toml')) ||
       (resolvedState && comparablePath(sys, resolvedState) !== comparablePath(sys, join(stateRoot, 'bots', m.instance)))) {
     throw new RelayError('The managed relay folders have been redirected.', 'conflict')
   }
+  return { state: expectedState }
+}
+
+/**
+ * That a relay about to be removed is this bot's. Its relay.toml says so (`text`; null: it is
+ * gone, and then no relay can be using the folder), also when the program is gone or cannot load
+ * the file.
+ */
+export async function managedRelayOwner(sys: Sys, bin: string | null, botId: string, m: Managed, text: string | null): Promise<void> {
+  const { state } = await managedFolders(sys, m, text !== null)
+  if (text === null) return
+  const config = (bin ? await configOwner(sys, bin, m.configFile) : null) ?? {
+    orcaBotId: /^\s*orca_bot_id\s*=\s*["']([^"'\\]+)["']/m.exec(text.split(/^\s*\[/m)[0])?.[1], stateDir: state
+  }
+  if (config.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
+      comparablePath(sys, config.stateDir) !== comparablePath(sys, state)) {
+    throw new RelayError('Could not verify that this managed relay belongs to the selected bot.', 'conflict')
+  }
+}
+
+/** Legacy records keep their original config, state, port, and service registration. */
+export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m: Managed): Promise<void> {
+  const { state: expectedState } = await managedFolders(sys, m)
   const config = await configOwner(sys, bin, m.configFile)
   if (config?.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
       comparablePath(sys, config.stateDir) !== comparablePath(sys, expectedState) ||

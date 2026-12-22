@@ -3,6 +3,7 @@
 // touched: no service is installed, Orca's CLI is a stand-in, and the ports are not the ones the
 // plugin gives real relays. Opt-in: without RELAY_PLUGIN_E2E_BIN=<path to orca-relay> the test is
 // reported as skipped, not as passed (CI's plugin job sets it).
+import { spawn } from 'node:child_process'
 import { mkdtemp, mkdir, copyFile, readdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -113,10 +114,17 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false :
     assert.deepEqual(now?.allowed, ['amelia'])
     assert.ok(!JSON.stringify(now).includes('invented'))
     assert.equal(planes(await worker.request('relay.removeConnector', { ...bot, id })), undefined)
-    // Removing the relay from the bot: it stops, its folders go, the bot is back to no relay.
-    const gone = await worker.request('relay.removeRelay', { botId: 'e2e-bot', keepWebhook: true }, { timeoutMs: 60000 } as never)
-    assert.ok(gone.focus === 'bot' && gone.link === null, JSON.stringify(gone))
+    // Removing the relay from the bot, stopped and with a webhook Orca no longer has (invented;
+    // nothing is sent to it): the relay's own settings file names it. A program still working in
+    // the settings folder holds it for a moment, as a connector that is just ending does.
+    await worker.request('relay.saveSettings', { ...bot, webhookUrl: 'https://connector.orca.dev/hooks/wh_A1b2C3d4E5f6G7h8/invented' })
+    await worker.request('relay.stop', bot)
     const instance = join(relayPaths(sys).configDir, 'bots')
+    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2500)'], { cwd: join(instance, (await readdir(instance))[0]), stdio: 'ignore' })
+    await new Promise((r) => holder.once('spawn', r))
+    const gone = await worker.request('relay.removeRelay', bot, { timeoutMs: 60000 } as never)
+    assert.ok(gone.focus === 'bot' && gone.link === null && gone.notice === undefined, JSON.stringify(gone))
+    assert.ok(cli.some((args) => args[0] === 'webhooks') && !cli.some((args) => args[0] === 'automations'), JSON.stringify(cli))
     assert.deepEqual(await readdir(instance), [])
   } finally {
     await worker.deactivate()

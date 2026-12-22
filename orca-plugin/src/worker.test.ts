@@ -192,9 +192,9 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
     stderr: ''
   })
   const remove = (expectedHookId: string) => worker.request('relay.removeRelay', { botId: BOT.id, expectedHookId })
-  await assert.rejects(remove('wh_stale'), /verify the relay/)
+  await assert.rejects(remove('wh_stale'), /webhook changed/)
   sys.answers.set('automations', { code: 1, stdout: '{"ok":false}', stderr: '' })
-  await assert.rejects(remove(hookId), /did not confirm deletion/)
+  await assert.rejects(remove(hookId), /delete the webhook automation/)
   assert.ok(sys.files.has(config))
   sys.answers.set('automations', { code: 0, stdout: '{"ok":true,"result":{"removed":true}}', stderr: '' })
   sys.answers.set('bot', { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [

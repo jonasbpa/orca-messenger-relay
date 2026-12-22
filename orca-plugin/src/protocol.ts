@@ -365,8 +365,10 @@ declare module 'orca' {
     /** The selected bot's webhooks in Orca (`orca webhooks list`). */
     'relay.webhooks': { input: BotInput; output: WebhookInfo }
     'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View }
-    /** Removes the relay the panel set up for the selected bot: service, config and data. */
-    'relay.removeRelay': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View }
+    /** Removes the relay the panel set up for the selected bot: webhook automation (unless kept),
+     *  service, tool, data and settings. `expectedHookId` is the webhook the confirmation named
+     *  (null: none, absent: not known). `notice` says why a webhook was left. */
+    'relay.removeRelay': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View & { notice?: string } }
     /** Sends a test message through the path messages take now. */
     'relay.test': { input: BotInput; output: { via: string } }
     /** A one-time invite for a channel. */

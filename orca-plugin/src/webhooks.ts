@@ -48,7 +48,7 @@ function failure(r: { code: number | null; stdout: string; stderr: string }): st
   return lines.slice(-2).join(' ').slice(0, 300) || `Orca's CLI ended with code ${r.code}.`
 }
 
-export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
+export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string; unsupported?: boolean }> {
   const env = cliEnv(sys)
   let last: string | null = null
   for (const program of await cliPrograms(sys)) {
@@ -60,14 +60,15 @@ export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutat
     try {
       const out = JSON.parse(r.stdout) as { ok?: boolean; result?: unknown; error?: { message?: string } }
       if (out.ok) return { ok: true, result: out.result }
-      return { ok: false, error: out.error?.message ?? 'Orca refused.' }
+      const error = out.error?.message ?? 'Orca refused.'
+      return { ok: false, error, ...(error.startsWith('Unknown command') ? { unsupported: true } : {}) }
     } catch {
       // Not Orca's answer: try the next program, and say what this one printed if none works.
       last = failure(r)
       if (mutation) return { ok: false, error: 'Orca did not confirm the change.' }
     }
   }
-  return { ok: false, error: last ?? "Orca's command line (orca) was not found." }
+  return last ? { ok: false, error: last } : { ok: false, error: "Orca's command line (orca) was not found.", unsupported: true }
 }
 
 function str(v: unknown): string | undefined {
@@ -117,4 +118,42 @@ export async function deleteWebhook(sys: Sys, botId: string, hookId: string, che
   await checkBinding()
   const removed = await orcaCli(sys, ['automations', 'remove', '--id', automationId], 20000, true)
   if (!removed.ok) throw new Error('Orca did not confirm deletion. Refresh the webhook status before retrying.')
+}
+
+/** The webhook a relay.toml names, for a relay that is not running to say. */
+export function webhookOfConfig(toml: string): { configured: boolean; orcaHookId: string | null } {
+  let section = ''
+  for (const line of toml.split(/\r?\n/)) {
+    const header = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line)
+    if (header) section = header[1]
+    const url = section === 'webhook' ? /^\s*url\s*=\s*["']([^"']+)["']/.exec(line)?.[1] : undefined
+    // Orca's copied URL ends in /hooks/<public hook ID>/<private key>.
+    if (url) return { configured: true, orcaHookId: /^https:\/\/connector\.orca\.dev\/hooks\/(wh_[A-Za-z0-9]{16})\/[^/]+$/.exec(url)?.[1] ?? null }
+  }
+  return { configured: false, orcaHookId: null }
+}
+
+/**
+ * The automation Orca deletes along with this bot's webhook. `gone`: Orca has no such webhook of
+ * this bot; `shared`: it is not only for this webhook; `unsupported`: this Orca has no CLI for it.
+ */
+export async function boundAutomation(sys: Sys, botId: string, hookId: string): Promise<
+  { state: 'found'; automationId: string } | { state: 'gone' | 'shared' | 'unsupported' }
+> {
+  const r = await orcaCli(sys, ['webhooks', 'list', '--bot', botId], 20000)
+  if (!r.ok) {
+    if (r.unsupported) return { state: 'unsupported' }
+    throw new Error(r.error)
+  }
+  const hooks = (r.result as { hooks?: unknown } | null)?.hooks
+  if (!Array.isArray(hooks)) throw new Error('Orca did not list this bot’s webhooks.')
+  const hook = (hooks as Record<string, unknown>[]).find((h) => h.hookId === hookId)
+  if (!hook) return { state: 'gone' }
+  const automationId = deletableAutomation(hook, botId)
+  return automationId ? { state: 'found', automationId } : { state: 'shared' }
+}
+
+export async function removeAutomation(sys: Sys, automationId: string): Promise<void> {
+  const removed = await orcaCli(sys, ['automations', 'remove', '--id', automationId], 20000, true)
+  if (!removed.ok) throw new Error(removed.error)
 }

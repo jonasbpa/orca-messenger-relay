@@ -26,9 +26,11 @@ const unquoted = (s: string) => s.replace(/"/g, '').replace(/\\/g, '/').trim()
 
 type Tool = Record<string, unknown>
 
-/** The bot's own tool named `orca-relay`, or undefined. */
-async function relayTool(sys: Sys, botId: string): Promise<Tool | undefined> {
+/** The bot's own tool named `orca-relay`, or undefined (`removing`: also when this Orca has no bot
+ *  tools, since the panel cannot have added one there). */
+async function relayTool(sys: Sys, botId: string, removing = false): Promise<Tool | undefined> {
   const listed = await orcaCli(sys, ['bot', 'tools', '--bot', botId], 20000)
+  if (!listed.ok && listed.unsupported && removing) return undefined
   if (!listed.ok) throw new Error(`orca bot tools: ${listed.error}`)
   const own = (listed.result as { own?: unknown } | null)?.own
   return (Array.isArray(own) ? own as Tool[] : []).find((t) => t.name === TOOL_NAME)
@@ -41,7 +43,7 @@ async function dropRelayTool(sys: Sys, botId: string): Promise<void> {
 
 /** Takes the tool back when the bot's relay goes. One that runs something else is not ours: it stays. */
 export async function removeRelayTool(sys: Sys, botId: string): Promise<boolean> {
-  const mine = await relayTool(sys, botId)
+  const mine = await relayTool(sys, botId, true)
   const command = unquoted(mine ? commandOf(mine) ?? '' : '')
   if (!/(^|\/)orca-relay(\.exe)? mcp( |$)/i.test(command)) return false
   await dropRelayTool(sys, botId)
