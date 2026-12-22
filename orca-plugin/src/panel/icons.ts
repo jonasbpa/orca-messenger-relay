@@ -68,13 +68,13 @@ export type IconName = keyof typeof ICONS
  * look like theirs. The channel's name is always in text next to them.
  */
 export const MARKS: Record<string, { color: string; glyph: string; filled: boolean }> = {
-  // A send arrow.
-  telegram: { color: '#2F7FD1', glyph: 'M18.2 5.8 5.6 10.7l5.5 2.2 2.2 5.5z', filled: true },
+  // A send arrow, centred by its filled area (its corners are then equally far from the edge).
+  telegram: { color: '#2F7FD1', glyph: 'M17.28 6.72 4.68 11.62l5.5 2.2 2.2 5.5z', filled: true },
   // A speech bubble with two message lines (cut out of it).
   whatsapp: {
     color: '#1F9D57',
     glyph:
-      'M8.2 5.8h7.6a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3h-3.3l-3.6 3v-3h-.7a3 3 0 0 1-3-3V8.8a3 3 0 0 1 3-3zM8.3 8.7v1.5h7.4V8.7zM8.3 11.8v1.5h4.6v-1.5z',
+      'M8.2 6.3h7.6a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3h-3.3l-3.6 3v-3h-.7a3 3 0 0 1-3-3V9.3a3 3 0 0 1 3-3zM8.3 9.2v1.5h7.4V9.2zM8.3 12.3v1.5h4.6v-1.5z',
     filled: true
   },
   custom: { color: '#7C5CDB', glyph: 'M7 7h4v4H7zM13 13h4v4h-4zM7 13h4v4H7zM15 6.5v5M12.5 9h5', filled: false }
