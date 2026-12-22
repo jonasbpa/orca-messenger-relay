@@ -427,10 +427,16 @@ impl WhatsAppConnector {
                 origin.chat = "15559999999@s.whatsapp.net".into();
                 m.conversation = Some("let me in".into());
             }
-            "group" => {
+            "group" | "groupMention" => {
                 origin.group = true;
                 origin.chat = "120363000000000000@g.us".into();
-                m.conversation = Some("group chatter".into());
+                if fixture == "groupMention" {
+                    let mut ci = wa::ContextInfo::default();
+                    ci.mentioned_jid = vec![format!("{FIXTURE_BOT}@s.whatsapp.net")];
+                    m = text_message("@bot, a question", MessageField::some(ci));
+                } else {
+                    m.conversation = Some("group chatter".into());
+                }
             }
             "sticker" => {
                 let mut s = wa::message::StickerMessage::default();
