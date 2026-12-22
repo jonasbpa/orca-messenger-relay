@@ -403,6 +403,10 @@ async fn what_cannot_run_says_why_and_a_job_stops_with_what_it_started() {
     let job = p.job("check", &digest).await;
     assert_eq!(job["problem"]["code"], "conformance", "{job}");
     assert!(!job["failed"].as_array().unwrap().is_empty());
+    std::fs::write(&connector, good.replace("protocol: '1.3'", "protocol: '9.0'")).unwrap();
+    let digest = p.review().await["review"]["digest"].clone();
+    let job = p.job("check", &digest).await;
+    assert_eq!(job["problem"]["code"], "protocol", "{job}");
     std::fs::write(&connector, &good).unwrap();
 
     // An install that starts a program of its own and never ends.

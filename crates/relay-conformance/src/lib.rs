@@ -501,7 +501,7 @@ async fn suite(target: &Target, dir: &Path, allowed: Vec<String>) -> Report {
     };
     report.connector = Some(serde_json::to_value(&parsed.connector).unwrap_or_default());
     report.check(
-        "negotiates protocol 1.x",
+        NEGOTIATES,
         relay_connector::negotiate(&parsed.protocol).is_some(),
         format!("answered {}", parsed.protocol),
     );
@@ -892,6 +892,9 @@ fn stop_verdict(stop: &Result<bool, String>) -> (bool, String) {
         Err(e) => (false, e.clone()),
     }
 }
+
+/// The check that fails when the connector answers with a protocol this relay does not speak.
+pub const NEGOTIATES: &str = "negotiates protocol 1.x";
 
 type InboundCheck = fn(&Value, &Path) -> Result<(), String>;
 

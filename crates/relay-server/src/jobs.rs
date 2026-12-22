@@ -327,6 +327,16 @@ fn verdict(job: &Job, external: &External, report: Report) -> Result<(), Problem
         p.detail = log.into_iter().fold(None, |kept, l| Some(crate::stdio::telling_line(kept, l)));
         return Err(p);
     }
+    // Nothing else counts when the two speak different versions, and it could not connect.
+    if failed.iter().any(|c| c.name == relay_conformance::NEGOTIATES) {
+        return Err(Problem::new(
+            "protocol",
+            format!(
+                "The connector speaks another version of the protocol. This relay speaks {}.",
+                relay_connector::PROTOCOL_VERSION
+            ),
+        ));
+    }
     let n = failed.len();
     Err(Problem::new(
         "conformance",
