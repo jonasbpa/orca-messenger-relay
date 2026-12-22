@@ -18,6 +18,7 @@ pub struct Origin {
     pub phone: String,
     /// The sender's own user part (a LID when the number is unknown), for group members.
     pub sender_user: String,
+    pub sender_jid: String,
     pub push_name: String,
     pub ts: i64,
     pub from_me: bool,
