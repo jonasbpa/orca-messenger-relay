@@ -16,7 +16,7 @@ export const INBOX_PROMPT =
  */
 export function webhookPrompt(botName: string): string {
   const command =
-    `orca automations create --bot "${botName}" --name "${INBOX_NAME}" --on "webhook.call subject-from=body.messageId" ` +
+    `orca automations create --bot "${botName}" --name "${INBOX_NAME}" --on "webhook.call subject-from=body.eventId" ` +
     `--runs-in chat --prompt "${INBOX_PROMPT}"`
   return [
     `${botName}, this is me, your owner. Please set up the webhook the Messenger Relay needs to bring you my WhatsApp (and other messenger) messages. I am asking for it, so do it now without asking me again.`,
