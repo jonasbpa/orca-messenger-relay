@@ -33,6 +33,7 @@ pub fn describe(core: &Core, url: &str) -> Value {
         "pid": std::process::id(),
         "url": url,
         "token": core.session_token,
+        "bootId": core.boot_id,
         "botName": c.bot_name,
         "orcaBotId": c.orca_bot_id,
         "configFile": c.file.as_ref().map(|f| plain(&std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()))),
@@ -45,22 +46,7 @@ pub fn describe(core: &Core, url: &str) -> Value {
 pub fn write(dir: &Path, port: u16, value: &Value) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = file_for(dir, port);
-    let tmp = dir.join(format!(".relay-{port}.{}.tmp", std::process::id()));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        std::io::Write::write_all(&mut f, serde_json::to_string_pretty(value)?.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
+    crate::private_file::replace(&path, &serde_json::to_vec_pretty(value)?)?;
     Ok(path)
 }
 

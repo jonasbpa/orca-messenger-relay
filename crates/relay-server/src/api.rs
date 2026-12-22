@@ -143,6 +143,7 @@ pub fn router(core: Arc<Core>) -> Router {
 /// where the health check connects over loopback). A reverse proxy on the same machine connects
 /// over loopback too, but names the client it forwards: such requests are not local.
 async fn healthz(
+    State(core): State<AppState>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
@@ -152,7 +153,7 @@ async fn healthz(
     if !peer.ip().to_canonical().is_loopback() || forwarded {
         return Err(ApiError(StatusCode::NOT_FOUND, "not found".into()));
     }
-    Ok(Json(json!({"ok": true})))
+    Ok(Json(json!({"ok": true, "bootId": core.boot_id})))
 }
 
 fn parse_json(bytes: &Bytes) -> Result<Value, ApiError> {

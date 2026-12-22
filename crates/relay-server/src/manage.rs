@@ -796,24 +796,7 @@ pub fn describe_settings(config: &Config) -> Value {
 /// Replaces a file through a private temporary file next to it, so a crash never leaves half a
 /// configuration.
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let name =
-        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "relay.toml".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        std::io::Write::write_all(&mut f, text.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::private_file::replace(path, text.as_bytes())
 }
 
 /// One connector as `GET /v1/connectors` shows it (without its runtime state).

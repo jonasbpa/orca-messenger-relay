@@ -4,7 +4,7 @@
 //! server finds the relay of the bot it runs for (the `bot.json` of its working folder) in the
 //! relays' discovery files and uses the session token written there.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,6 +21,24 @@ pub struct Found {
     pub token: String,
     pub orca_bot_id: Option<String>,
     pub bot_name: Option<String>,
+    pub boot_id: Option<String>,
+    pub pid: u32,
+}
+
+fn discovery_address(url: &str) -> Option<(reqwest::Url, std::net::SocketAddr)> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return None;
+    }
+    let ip = url.host_str()?.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok()?;
+    let socket = std::net::SocketAddr::new(ip, url.port_or_known_default()?);
+    socket.ip().is_loopback().then_some((url, socket))
 }
 
 /// The discovery files of `dir`, newest first.
@@ -29,23 +47,164 @@ pub fn instances(dir: &Path) -> Vec<Found> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("relay-"))
         .filter_map(|e| {
-            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let name = e.file_name();
+            let port = name.to_str()?.strip_prefix("relay-")?.strip_suffix(".json")?.parse::<u16>().ok()?;
+            let meta = std::fs::symlink_metadata(e.path()).ok()?;
+            if !meta.is_file() || meta.len() > 16384 {
+                return None;
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+                return None;
+            }
+            let modified = meta.modified().ok()?;
+            let mut raw = Vec::new();
+            std::fs::File::open(e.path()).ok()?.take(16385).read_to_end(&mut raw).ok()?;
+            if raw.len() > 16384 {
+                return None;
+            }
+            let v: Value = serde_json::from_slice(&raw).ok()?;
+            let (url, addr) = discovery_address(v.get("url")?.as_str()?)?;
+            if port == 0 || port != addr.port() {
+                return None;
+            }
+            let token = v.get("token")?.as_str()?;
+            if !random_id(token) {
+                return None;
+            }
+            let boot_id = match v.get("bootId") {
+                Some(v) => Some(v.as_str().filter(|id| random_id(id))?.to_string()),
+                None => None,
+            };
+            let pid = u32::try_from(v.get("pid")?.as_u64()?).ok().filter(|pid| *pid > 0)?;
             Some((
                 modified,
                 Found {
-                    url: v.get("url")?.as_str()?.to_string(),
-                    token: v.get("token")?.as_str()?.to_string(),
+                    url: url.origin().ascii_serialization(),
+                    token: token.to_string(),
                     orca_bot_id: v.get("orcaBotId").and_then(Value::as_str).map(String::from),
                     bot_name: v.get("botName").and_then(Value::as_str).map(String::from),
+                    boot_id,
+                    pid,
                 },
             ))
         })
         .collect();
     list.sort_by_key(|f| std::cmp::Reverse(f.0));
     list.into_iter().map(|(_, f)| f).collect()
+}
+
+fn random_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) async fn verify_instance(http: &reqwest::Client, relay: &Found) -> bool {
+    let Some((_, addr)) = discovery_address(&relay.url) else { return false };
+    let Ok(mut response) =
+        http.get(format!("{}/healthz", relay.url)).timeout(Duration::from_secs(2)).send().await
+    else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 1024 {
+            return false;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(body) = serde_json::from_slice::<Value>(&bytes) else { return false };
+    body["ok"] == true
+        && match &relay.boot_id {
+            Some(boot) => body["bootId"].as_str() == Some(boot),
+            None => body["bootId"].is_null() && legacy_listener(addr, relay.pid).await,
+        }
+}
+
+async fn legacy_listener(addr: std::net::SocketAddr, pid: u32) -> bool {
+    use std::net::IpAddr;
+    if cfg!(target_os = "linux") {
+        let prefix = format!("/proc/{pid}");
+        let sockets: std::collections::HashSet<_> = std::fs::read_dir(format!("{prefix}/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter_map(|dest| dest.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(String::from))
+            .collect();
+        let (table, ip, wildcard) = match addr.ip() {
+            IpAddr::V4(ip) => ("tcp", format!("{:08X}", u32::from_ne_bytes(ip.octets())), "00000000"),
+            IpAddr::V6(ip) => {
+                let encoded: String = ip
+                    .octets()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| format!("{:08X}", u32::from_ne_bytes(*word)))
+                    .collect();
+                ("tcp6", encoded, "00000000000000000000000000000000")
+            }
+        };
+        let port = format!("{:04X}", addr.port());
+        let table = std::fs::read_to_string(format!("{prefix}/net/{table}")).unwrap_or_default();
+        return table.lines().skip(1).any(|line| {
+            let columns: Vec<_> = line.split_ascii_whitespace().collect();
+            columns.get(3) == Some(&"0A")
+                && columns.get(9).is_some_and(|inode| sockets.contains(*inode))
+                && columns
+                    .get(1)
+                    .and_then(|local| local.split_once(':'))
+                    .is_some_and(|(host, p)| p == port && (host == ip || host == wildcard))
+        });
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut cmd = tokio::process::Command::new("netstat.exe");
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.args(["-ano", "-p", if addr.is_ipv4() { "tcp" } else { "tcpv6" }]);
+        cmd
+    } else if cfg!(target_os = "macos") {
+        let mut cmd = tokio::process::Command::new("/usr/sbin/lsof");
+        cmd.args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            &format!("-iTCP:{}", addr.port()),
+            "-sTCP:LISTEN",
+            "-Fn",
+        ]);
+        cmd
+    } else {
+        return false;
+    };
+    relay_server::process::without_secrets(&mut cmd);
+    cmd.kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let endpoint = addr.to_string();
+    let wildcard =
+        if addr.is_ipv4() { format!("0.0.0.0:{}", addr.port()) } else { format!("[::]:{}", addr.port()) };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if cfg!(windows) {
+        let pid = pid.to_string();
+        text.lines().any(|line| {
+            let columns: Vec<_> = line.split_ascii_whitespace().collect();
+            columns.len() == 5
+                && columns[4] == pid
+                && (columns[1] == endpoint || columns[1] == wildcard)
+                && matches!(columns[2], "0.0.0.0:0" | "[::]:0")
+        })
+    } else {
+        text.lines().any(|line| line.strip_prefix('n').is_some_and(|name| name == endpoint))
+    }
 }
 
 /// The Orca bot whose folder holds `start` (its `bot.json` id), looking a few folders up.
@@ -148,8 +307,9 @@ async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     let dir = setup::discovery_dir().ok_or("no user data folder")?;
     let found = instances(&dir);
     let relay = match BOT.get().cloned().flatten() {
-        // Named: only that bot's relay, by id or name, never another one.
-        Some(bot) => crate::client::relay_of_bot(&found, &bot)
+        Some(bot) => found
+            .iter()
+            .find(|f| f.orca_bot_id.as_deref() == Some(bot.as_str()))
             .cloned()
             .ok_or_else(|| format!("the relay of bot {bot} is not running on this computer"))?,
         None => {
@@ -158,10 +318,14 @@ async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
     };
     let http = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| e.to_string())?;
+    if !verify_instance(&http, &relay).await {
+        return Err("the relay's discovery file does not match the running process".into());
+    }
     let url = format!("{}{path}", relay.url);
     let req = if method == reqwest::Method::GET {
         let query: Vec<(String, String)> = body
@@ -259,6 +423,8 @@ mod tests {
             token: "t".into(),
             orca_bot_id: bot.map(String::from),
             bot_name: None,
+            boot_id: None,
+            pid: 42,
         }
     }
 
@@ -279,14 +445,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("relay-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bot/sub")).unwrap();
-        std::fs::write(
-            dir.join("relay-7.json"),
-            r#"{"url":"http://127.0.0.1:7","token":"k","orcaBotId":"b1"}"#,
+        let token = "a".repeat(64);
+        relay_server::private_file::create(
+            &dir.join("relay-7.json"),
+            &serde_json::to_vec(
+                &json!({"url":"http://127.0.0.1:7","token": token,"pid":42,"orcaBotId":"b1"}),
+            )
+            .unwrap(),
         )
         .unwrap();
         std::fs::write(dir.join("other.json"), "{}").unwrap();
         std::fs::write(dir.join("bot/bot.json"), r#"{"id":"b1","name":"Nova"}"#).unwrap();
-        assert_eq!(instances(&dir), vec![found(Some("b1")).clone_with("http://127.0.0.1:7", "k")]);
+        assert_eq!(instances(&dir), vec![found(Some("b1")).clone_with("http://127.0.0.1:7", &token)]);
         assert_eq!(bot_id(&dir.join("bot/sub")).as_deref(), Some("b1"));
         let _ = std::fs::remove_dir_all(&dir);
     }

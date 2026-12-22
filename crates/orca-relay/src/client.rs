@@ -182,19 +182,13 @@ pub struct Api {
     http: reqwest::Client,
 }
 
-/// The same relay address, written either way (`localhost` or `127.0.0.1`, a trailing slash).
+/// Whether two URLs identify the same HTTP origin.
 pub fn same_address(a: &str, b: &str) -> bool {
-    let norm = |u: &str| {
-        Url::parse(u.trim_end_matches('/')).ok().map(|u| {
-            let host = match u.host_str() {
-                Some("localhost") | Some("[::1]") | Some("::1") => "127.0.0.1".to_string(),
-                Some(h) => h.to_ascii_lowercase(),
-                None => String::new(),
-            };
-            (u.scheme().to_string(), host, u.port_or_known_default())
-        })
+    let origin = |url: &str| {
+        let url = Url::parse(url).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin())
     };
-    norm(a).is_some_and(|x| Some(x) == norm(b))
+    origin(a).is_some_and(|a| Some(a) == origin(b))
 }
 
 /// The running relay of a bot, by its Orca bot id or its name (case-insensitive).
@@ -211,9 +205,11 @@ impl Api {
     /// discovery file of the relay at `--api-url`; an explicit `--config`; the relay of the bot
     /// whose `bot.json` is in the current folder; then `./relay.toml` or the user's relay.toml.
     /// A relay.toml's token only goes to the address that relay.toml listens on.
-    pub fn resolve(global: &Global, args: &ApiArgs) -> anyhow::Result<Self> {
+    pub async fn resolve(global: &Global, args: &ApiArgs) -> anyhow::Result<Self> {
         // No redirects: a redirect could carry the bearer token to another origin.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        let local_http =
+            || reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build();
         let found = setup::discovery_dir().map(|d| crate::mcp::instances(&d)).unwrap_or_default();
         let given_url = args.api_url.as_deref().map(|u| u.trim_end_matches('/').to_string());
         let flag = |what: &str| format!("the token given with --token or RELAY_API_TOKEN{what}");
@@ -233,6 +229,10 @@ impl Api {
                 Some(t) => (Some(t.clone()), flag("")),
                 None => (Some(f.token.clone()), format!("the discovery file of bot \"{bot}\"")),
             };
+            let http = local_http()?;
+            if args.token.is_none() && !crate::mcp::verify_instance(&http, f).await {
+                anyhow::bail!("the relay's discovery file does not match the running process");
+            }
             return Ok(Self { base: f.url.clone(), token, source, from_config: false, http });
         }
 
@@ -240,8 +240,12 @@ impl Api {
             && let Some(f) = found.iter().find(|f| same_address(&f.url, url))
         {
             let source = format!("the discovery file of the relay at {}", f.url);
+            let http = local_http()?;
+            if !crate::mcp::verify_instance(&http, f).await {
+                anyhow::bail!("the relay's discovery file does not match the running process");
+            }
             return Ok(Self {
-                base: url.clone(),
+                base: f.url.clone(),
                 token: Some(f.token.clone()),
                 source,
                 from_config: false,
@@ -251,8 +255,14 @@ impl Api {
 
         if global.config.is_none() && given_url.is_none() && args.token.is_none() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            if let Some(f) = crate::mcp::bot_id(&cwd).and_then(|id| relay_of_bot(&found, &id)) {
+            if let Some(f) = crate::mcp::bot_id(&cwd)
+                .and_then(|id| found.iter().find(|f| f.orca_bot_id.as_deref() == Some(&id)))
+            {
                 let source = "the discovery file of the bot whose bot.json is in this folder".to_string();
+                let http = local_http()?;
+                if !crate::mcp::verify_instance(&http, f).await {
+                    anyhow::bail!("the relay's discovery file does not match the running process");
+                }
                 return Ok(Self {
                     base: f.url.clone(),
                     token: Some(f.token.clone()),
@@ -284,6 +294,7 @@ impl Api {
             }
             _ => (None, "no token: no relay.toml found".to_string(), false),
         };
+        let http = if from_config { local_http()? } else { http };
         Ok(Self { base, token, source, from_config, http })
     }
 
@@ -445,7 +456,7 @@ pub fn send_body(a: &SendArgs) -> anyhow::Result<Value> {
 }
 
 pub async fn send(global: &Global, a: SendArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     let mut body = send_body(&a)?;
     let files: Vec<PathBuf> = a.files.iter().map(|f| absolute(f)).collect::<anyhow::Result<_>>()?;
     let sticker_file = body.pointer("/sticker/path").and_then(Value::as_str).map(PathBuf::from);
@@ -464,31 +475,31 @@ pub async fn send(global: &Global, a: SendArgs) -> anyhow::Result<bool> {
 }
 
 pub async fn react(global: &Global, a: ReactArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     let body = json!({"channel": a.target.channel, "chatId": a.target.chat, "messageId": a.message_id, "emoji": a.emoji});
     Ok(report(api.post("/v1/react", &body).await?))
 }
 
 pub async fn typing(global: &Global, a: TypingArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     let body = json!({"channel": a.target.channel, "chatId": a.target.chat, "on": a.state == "on"});
     Ok(report(api.post("/v1/typing", &body).await?))
 }
 
 pub async fn edit(global: &Global, a: EditArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     let body = json!({"channel": a.target.channel, "chatId": a.target.chat, "messageId": a.message_id, "text": a.text});
     Ok(report(api.post("/v1/edit", &body).await?))
 }
 
 pub async fn delete(global: &Global, a: DeleteArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     let body = json!({"channel": a.target.channel, "chatId": a.target.chat, "messageId": a.message_id});
     Ok(report(api.post("/v1/delete", &body).await?))
 }
 
 pub async fn history(global: &Global, a: HistoryArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     let mut query = vec![
         ("channel", a.target.channel.clone()),
         ("chatId", a.target.chat.clone()),
@@ -532,7 +543,7 @@ pub fn is_relay_file(url: &str, base: &str) -> bool {
 }
 
 pub async fn fetch(global: &Global, a: FetchArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a.api)?;
+    let api = Api::resolve(global, &a.api).await?;
     if !is_relay_file(&a.url, &api.base) {
         anyhow::bail!(
             "{} is not a file of the relay at {} (set --api-url or RELAY_API_URL to the relay the URL came from)",
@@ -566,7 +577,7 @@ pub async fn fetch(global: &Global, a: FetchArgs) -> anyhow::Result<bool> {
 }
 
 pub async fn health(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a)?;
+    let api = Api::resolve(global, &a).await?;
     let ok = api
         .client()
         .get(format!("{}/healthz", api.base))
@@ -579,7 +590,7 @@ pub async fn health(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
 }
 
 pub async fn status(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
-    let mut api = Api::resolve(global, &a)?;
+    let mut api = Api::resolve(global, &a).await?;
     if api.from_config
         && let Ok(l) = setup::load(global)
     {
@@ -607,18 +618,22 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_bots_relay_by_id_or_name_and_compares_addresses_loosely() {
+    fn finds_a_bots_relay_by_id_or_name_and_compares_exact_origins() {
         let relay = |id: &str, name: &str, port: u16| crate::mcp::Found {
             url: format!("http://127.0.0.1:{port}"),
             token: format!("t{port}"),
             orca_bot_id: Some(id.into()),
             bot_name: Some(name.into()),
+            boot_id: None,
+            pid: 42,
         };
         let found = [relay("c951", "Nemo", 7781), relay("a1b2", "Orion", 7780)];
         assert_eq!(relay_of_bot(&found, "nemo").map(|f| f.token.as_str()), Some("t7781"));
         assert_eq!(relay_of_bot(&found, "a1b2").map(|f| f.token.as_str()), Some("t7780"));
         assert!(relay_of_bot(&found, "Nova").is_none());
-        assert!(same_address("http://localhost:7781/", "http://127.0.0.1:7781"));
+        assert!(same_address("http://127.0.0.1:7781/", "http://127.0.0.1:7781"));
+        assert!(!same_address("http://localhost:7781/", "http://127.0.0.1:7781"));
+        assert!(!same_address("http://[::1]:7781", "http://127.0.0.1:7781"));
         assert!(!same_address("http://127.0.0.1:7781", "http://127.0.0.1:7780"));
         assert!(!same_address("https://127.0.0.1:7781", "http://127.0.0.1:7781"));
     }

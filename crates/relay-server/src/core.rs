@@ -218,6 +218,7 @@ pub struct Core {
     /// private discovery file (see `discovery.rs`) so the Orca plugin on this machine and its
     /// tools pair with the relay without anyone typing a token.
     pub session_token: String,
+    pub(crate) boot_id: String,
     /// What `GET /v1/events` streams: connector states, webhook results, new groups, stops.
     pub events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
@@ -320,6 +321,7 @@ impl Core {
         let uploads_dir = config.state_dir.join("uploads");
         let installation = installation_id(&store)?;
         let session_token = random_hex()?;
+        let boot_id = random_hex()?;
         let options = DebounceOptions {
             quiet: Duration::from_millis(config.debounce.quiet_ms),
             max_wait: Duration::from_millis(config.debounce.max_wait_ms),
@@ -362,6 +364,7 @@ impl Core {
                 edit_lock: tokio::sync::Mutex::new(()),
                 closed: tokio::sync::Notify::new(),
                 session_token,
+                boot_id,
                 events_out: tokio::sync::broadcast::channel(64).0,
             }
         }))

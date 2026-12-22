@@ -82,6 +82,7 @@ pub fn edit_body(a: &SetArgs) -> anyhow::Result<Value> {
 
 fn http() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?)
@@ -105,7 +106,8 @@ fn choose(found: &[Found], explicit: Option<&str>, folder: Option<&str>) -> anyh
 }
 
 async fn current(relay: &Found) -> anyhow::Result<Value> {
-    let res = http()?
+    let http = verified_http(relay).await?;
+    let res = http
         .get(format!("{}/v1/connectors", relay.url))
         .bearer_auth(&relay.token)
         .send()
@@ -119,6 +121,14 @@ async fn current(relay: &Found) -> anyhow::Result<Value> {
     body.get("transcription")
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("this relay is too old for transcription setup: update it first"))
+}
+
+async fn verified_http(relay: &Found) -> anyhow::Result<reqwest::Client> {
+    let http = http()?;
+    if !crate::mcp::verify_instance(&http, relay).await {
+        anyhow::bail!("the relay's discovery file does not match the running process");
+    }
+    Ok(http)
 }
 
 fn error_of(body: &Value, status: reqwest::StatusCode) -> String {
@@ -151,7 +161,8 @@ pub async fn transcription(args: TranscriptionArgs) -> anyhow::Result<bool> {
         }
         Action::Set(set) => {
             let body = edit_body(&set)?;
-            let res = http()?
+            let res = verified_http(&relay)
+                .await?
                 .put(format!("{}/v1/settings", relay.url))
                 .bearer_auth(&relay.token)
                 .json(&body)
@@ -211,6 +222,8 @@ mod tests {
             token: "t".into(),
             orca_bot_id: bot.map(String::from),
             bot_name: None,
+            boot_id: None,
+            pid: 42,
         };
         let unlinked = [relay(None, 7780)];
         assert!(choose(&unlinked, Some("bot-1"), None).is_err());

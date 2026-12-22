@@ -73,8 +73,20 @@ pub async fn run(
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
     let bound = listener.local_addr()?;
     let discovery = options.discovery.as_ref().and_then(|dir| {
+        let mut address = bound;
+        if address.ip().is_unspecified() {
+            let loopback = if address.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            };
+            address.set_ip(loopback);
+        }
+        if !address.ip().is_loopback() {
+            return None;
+        }
         let scheme = if tls.is_some() { "https" } else { "http" };
-        let url = format!("{scheme}://{bound}");
+        let url = format!("{scheme}://{address}");
         match crate::discovery::write(dir, bound.port(), &crate::discovery::describe(&core, &url)) {
             Ok(path) => Some(path),
             Err(e) => {

@@ -1157,6 +1157,10 @@ async fn the_discovery_file_pairs_local_tools_and_goes_away_on_stop() {
     assert_eq!(info["pid"], std::process::id());
     let token = info["token"].as_str().unwrap();
     assert_ne!(token, TOKEN);
+    let health: Value =
+        reqwest::get(format!("http://127.0.0.1:{port}/healthz")).await.unwrap().json().await.unwrap();
+    assert_eq!(health["bootId"], info["bootId"]);
+    assert_ne!(health["bootId"], info["token"]);
     // The session token opens the admin endpoints even without an admin token configured.
     let res = reqwest::Client::new()
         .get(format!("http://127.0.0.1:{port}/v1/connectors"))

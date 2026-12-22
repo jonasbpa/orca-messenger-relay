@@ -12,6 +12,7 @@ pub mod files;
 mod forward;
 pub mod manage;
 pub mod outbox;
+pub mod private_file;
 pub mod process;
 pub mod requests;
 mod send;

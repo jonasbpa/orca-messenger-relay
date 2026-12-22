@@ -113,12 +113,7 @@ pub fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    relay_server::private_file::create(path, text.as_bytes())?;
     Ok(())
 }
 
@@ -137,7 +132,11 @@ pub fn init(a: InitArgs) -> anyhow::Result<bool> {
         None => user_data_dir().ok_or_else(|| anyhow::anyhow!("no user data folder; pass --state-dir"))?,
     };
     let text = render(&a, &state_dir.to_string_lossy(), &token()?);
-    write_private(&path, &text)?;
+    if a.force && path.exists() {
+        relay_server::private_file::replace(&path, text.as_bytes())?;
+    } else {
+        write_private(&path, &text)?;
+    }
     println!("wrote {} (the API token is in it)", path.display());
     println!("next: fill in what is missing, then `orca-relay doctor` and `orca-relay run`");
     Ok(true)
