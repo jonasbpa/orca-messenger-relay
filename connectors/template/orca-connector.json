@@ -4,7 +4,7 @@
   "id": "paper-planes",
   "name": "Paper Planes",
   "description": "A made-up channel: messages are text files in a folder. Copy it to start your own connector.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "channel": "paper-planes",
   "icon": { "path": "M12 2.5 21 20.5 12 16.5 3 20.5zM12 2.5v14", "color": "#c2571a" },
   "command": ["node", "src/main.js"],

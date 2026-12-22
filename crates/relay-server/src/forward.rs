@@ -110,9 +110,10 @@ impl Core {
     }
 
     /// The owner's answer to a question (button tap, poll vote). It joins the chat's batch with
-    /// the short answer timing: Orca folds webhook calls that arrive while a run is starting into
-    /// one run that only sees the first body, so taps close together must reach it as one POST,
-    /// together with any typed messages still waiting. Answers are not replayed after a crash.
+    /// the short answer timing, so taps close together reach the bot as one POST, together with any
+    /// typed messages still waiting. Later taps on the same message are another call with its own
+    /// `eventId`: Orca folds calls of one subject into its unfinished run, which may never look at
+    /// the later body. Answers are not replayed after a crash.
     pub(crate) fn forward_answer(self: &Arc<Self>, channel: &str, mut payload: WebhookMessage) {
         // The same labels as ordinary messages (`quoted.from` is the bot).
         self.decorate(&mut payload);
@@ -271,7 +272,7 @@ impl Core {
     pub(crate) async fn deliver(self: &Arc<Self>, items: Vec<Item>) -> Result<(), String> {
         let Some(first) = items.first() else { return Ok(()) };
         let (channel, chat) = (first.channel.clone(), first.chat.clone());
-        let payload = merge_messages(items.iter().map(|i| i.payload.clone()).collect());
+        let mut payload = merge_messages(items.iter().map(|i| i.payload.clone()).collect());
         let answers = items.iter().filter(|i| i.message.is_none()).count();
         let count = format!(
             "{} {channel} message(s){}",
@@ -294,6 +295,7 @@ impl Core {
             }))
             .collect();
         let batch_id = signing::batch_id(&members);
+        payload.event_id = Some(batch_id.clone());
         let mut delivered = false;
         match &url {
             None if self.config.orca_bot_id.is_some() => {
@@ -404,7 +406,9 @@ impl Core {
     fn test_payload(&self, message: &Inbound) -> WebhookPayload {
         let mut msg = to_payload(TEST_CHANNEL, message, &self.config.inbox_dir, None);
         msg.from_name = Some("Messenger Relay".into());
-        merge_messages(vec![msg])
+        let mut payload = merge_messages(vec![msg]);
+        payload.event_id = Some(message.id.clone());
+        payload
     }
 
     pub(crate) fn replay_test(self: &Arc<Self>, message: Inbound) {

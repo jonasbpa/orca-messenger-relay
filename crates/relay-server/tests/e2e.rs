@@ -687,6 +687,108 @@ async fn answers_use_the_configured_bot_label() {
     relay.stop().await;
 }
 
+/// Sends one message with three questions and returns its id.
+async fn send_three_questions(relay: &Relay) -> String {
+    let buttons = "One?:A|B;Two?:C|D;Three?:E|F";
+    let body = json!({"channel": "telegram", "chatId": "42", "text": "Three questions", "buttons": buttons});
+    let (status, sent) = relay.api("POST", "/v1/send", Some(body)).await;
+    assert_eq!(status, 200, "{sent}");
+    sent["messageIds"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string()
+}
+
+async fn tap(relay: &Relay, message_id: &str, data: &str) {
+    let mut tap = Answer::default();
+    tap.chat = Some("42".into());
+    tap.sender = "42".into();
+    tap.message_id = Some(message_id.into());
+    tap.data = Some(data.into());
+    assert!(relay.mock.sink().answer(tap).await.unwrap().toast.unwrap().starts_with('✅'));
+}
+
+/// The options chosen in a list of `answers`.
+fn chosen(answers: &Value) -> Vec<&str> {
+    answers.as_array().unwrap().iter().map(|a| a["options"][0].as_str().unwrap()).collect()
+}
+
+fn event_id(body: &Value) -> &str {
+    let id = body["eventId"].as_str().expect("eventId");
+    assert!(id.starts_with("msg_"), "{id}");
+    id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taps_on_one_message_in_separate_calls_have_their_own_event_ids() {
+    let relay = start_relay("taps-apart").await;
+    let question = send_three_questions(&relay).await;
+    for (n, data) in ["a:0:0", "a:1:1", "a:2:0"].into_iter().enumerate() {
+        tap(&relay, &question, data).await;
+        assert_eq!(relay.wait_hook(n + 1).await.len(), n + 1);
+    }
+    let calls = relay.wait_hook(3).await;
+    let mut ids: Vec<&str> = calls.iter().map(|(_, body)| event_id(body)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "calls shared an eventId");
+    for ((_, body), option) in calls.iter().zip(["A", "D", "E"]) {
+        // The question message stays what replies and reactions point at.
+        assert_eq!(body["messageId"], question.as_str());
+        assert_eq!(body["replyTo"], question.as_str());
+        assert_eq!(chosen(&body["answers"]), [option]);
+    }
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taps_within_one_batch_are_all_listed_in_one_call() {
+    // A wide window, so a loaded machine still sees the three taps as one batch.
+    let relay = start_relay_with("taps-batch", &[("RELAY_ANSWER_DEBOUNCE_MS", "800")]).await;
+    let question = send_three_questions(&relay).await;
+    for data in ["a:0:0", "a:1:1", "a:2:0"] {
+        tap(&relay, &question, data).await;
+    }
+    let calls = relay.wait_hook(1).await;
+    let body = &calls[0].1;
+    event_id(body);
+    assert_eq!(chosen(&body["answers"]), ["A", "D", "E"]);
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    for (message, option) in messages.iter().zip(["A", "D", "E"]) {
+        assert_eq!(chosen(&message["answers"]), [option]);
+        assert!(message.get("eventId").is_none(), "the id belongs to the call");
+    }
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_delivery_keeps_its_event_id() {
+    let relay = start_relay("event-retry").await;
+    let question = send_three_questions(&relay).await;
+    *relay.hook.fail_first.lock().unwrap() = 1;
+    tap(&relay, &question, "a:0:0").await;
+    let calls = relay.wait_hook(1).await;
+    let raw = relay.hook.raw.lock().unwrap().clone();
+    assert_eq!(raw.len(), 2, "one refused attempt and its retry");
+    assert_eq!(raw[0].1, raw[1].1, "a retry sends the same body");
+    // The same id without a signing key, when no `webhook-id` header goes along.
+    assert!(raw[0].0.get("webhook-id").is_none());
+    let first = event_id(&calls[0].1).to_string();
+    tap(&relay, &question, "a:1:0").await;
+    assert_ne!(event_id(&relay.wait_hook(2).await[1].1), first);
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ordinary_messages_have_an_event_id_too() {
+    let relay = start_relay("event-message").await;
+    relay.mock.sink().inbound(inbound("1", "hello")).await.unwrap();
+    relay.wait_hook(1).await;
+    relay.mock.sink().inbound(inbound("2", "again")).await.unwrap();
+    let calls = relay.wait_hook(2).await;
+    assert_ne!(event_id(&calls[0].1), event_id(&calls[1].1));
+    assert_eq!((&calls[0].1["messageId"], &calls[1].1["messageId"]), (&json!("1"), &json!("2")));
+    relay.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn quoted_attachments_get_download_urls_for_remote_bots() {
     let relay = start_relay_with("urls", &[("RELAY_PUBLIC_URL", "http://relay.test:7780")]).await;
@@ -815,6 +917,7 @@ async fn signs_every_attempt_with_one_id_per_call() {
         assert!(id.starts_with("msg_"), "{id}");
         assert!((relay_core::time::now_ms() / 1000 - ts).abs() < 60);
         assert_eq!(header(headers, "webhook-signature"), key.sign(&id, ts, body));
+        assert_eq!(event_id(&serde_json::from_slice(body).unwrap()), id);
         // The bearer token still goes along.
         assert_eq!(header(headers, "authorization"), "Bearer hook-secret");
     }
@@ -847,6 +950,7 @@ async fn a_batch_replayed_after_a_crash_keeps_its_webhook_id() {
     let again = relay.wait_hook(1).await;
     assert_eq!(again.len(), 1, "the row was not replayed");
     assert_eq!(again[0].0["webhook-id"].to_str().unwrap(), id, "the replay got a new webhook-id");
+    assert_eq!(event_id(&again[0].1), id);
     // A different message is a different call.
     relay.mock.sink().inbound(inbound("2", "other")).await.unwrap();
     let calls = relay.wait_hook(2).await;
@@ -1312,6 +1416,7 @@ async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
     assert_eq!(item["channel"], "telegram");
     assert_eq!(item["chatId"], "42");
     assert_eq!(item["payload"]["text"], "hello through the outbox");
+    assert_eq!(item["payload"]["eventId"], item["id"]);
     assert!(relay.hook.calls.lock().unwrap().is_empty());
     // The bot's own token sees nothing of it.
     let res = client.get(format!("{}/v1/outbox", relay.base)).bearer_auth(TOKEN).send().await.unwrap();
@@ -1335,6 +1440,7 @@ async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
     assert_eq!(res.json::<Value>().await.unwrap()["via"], "outbox");
     let items = get("/v1/outbox").await.unwrap().json::<Value>().await.unwrap()["items"].clone();
     assert_eq!(items[0]["channel"], "relay-test");
+    assert_eq!(items[0]["payload"]["eventId"], items[0]["id"]);
     relay.stop().await;
 }
 

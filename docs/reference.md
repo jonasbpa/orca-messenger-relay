@@ -42,6 +42,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
   "contacts": [{ "name": "Sam", "phones": ["+15550001111"], "vcard": "BEGIN:VCARD…" }], // optional (new)
   "group": { "name": "Team" }, // optional (new): a group message; chatId is the group, from the member
   "mentioned": true, // optional (new): a group message that mentions the bot or replies to it
+  "eventId": "msg_…", // optional (new): the id of this webhook call, only at the top level (see below)
   "messages": [
     // every message of the POST, oldest first, each with the fields above (no "messages")
     { "messageId": "3EB0C0FFEE", "text": "look at this", "…": "…" }
@@ -59,7 +60,11 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 
 A group message reaches the bot as usual, with `chatId` the group, `from` the member, `group` and, when it applies, `mentioned`; answers sent to that `chatId` go to the group. With `mentions` the batch carries `mentioned: true` when any of its messages does. The relay remembers the groups it got messages from (allowed or not; never their text), which the [connector endpoints](#connector-settings-the-orca-plugin) list so the owner can allow one. Telegram bots see every group message only with privacy mode off (`/setprivacy` in @BotFather); otherwise only mentions, replies and commands. Buttons and polls are answered in private chats only.
 
+**Replies and reactions in WhatsApp groups** have to name who wrote the message, and the connector remembers that only for the latest 2,000 group messages since it started. After the relay or the WhatsApp connector restarts, a reply to an older group message goes out without the quote, and a reaction to one fails. Direct chats are not affected.
+
 `from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
+
+**`eventId`** identifies the webhook call; `messageId` identifies a message. Every call has its own `eventId`, and a retry of the same call keeps it, whatever the channel or connector (the relay makes it; connectors send nothing for it). Use `subject-from=body.eventId` in the Orca automation, so each call starts its own run: Orca folds calls with the same subject into that subject's unfinished run, and every tap on one question message has the same `messageId`. `messageId` stays the one to reply and react to. `eventId` has the same value as the `webhook-id` of [signed calls](#signed-calls), and is sent with or without a signing key. Relays up to 0.2.1 do not send it.
 
 Bots must tolerate channels they do not know (a new connector) and fields they do not know.
 
@@ -90,7 +95,7 @@ The top level reads like one message and `messages` lists each one. With several
 
 ### Answers to questions
 
-When the owner taps an inline button or votes in a poll the bot sent, the relay acknowledges and edits the message at once and POSTs the answer after a short batch window. Orca folds webhook calls that arrive while a run is starting into one run that only sees the first body, so answers close together are sent as **one** POST: `messages` holds one entry per tap or vote, the top-level `answers` concatenates them in order, and typed messages still waiting go along in the same POST. A single answer looks like an owner message quoting the question, plus `answers`:
+When the owner taps an inline button or votes in a poll the bot sent, the relay acknowledges and edits the message at once and POSTs the answer after a short batch window. Answers close together are sent as **one** POST: `messages` holds one entry per tap or vote, the top-level `answers` concatenates them in order, and typed messages still waiting go along in the same POST. A later tap on the same message is another POST with the same `messageId` and its own `eventId`. A single answer looks like an owner message quoting the question, plus `answers`:
 
 ```jsonc
 {
@@ -115,6 +120,7 @@ When the owner taps an inline button or votes in a poll the bot sent, the relay 
     }
   ],
   "ts": "2026-11-30T21:00:00.000Z",
+  "eventId": "msg_…", // this call's own id: another tap on message 120 has another one
   "messages": [{ "…": "…" }]
 }
 ```
@@ -205,7 +211,7 @@ The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channe
 ```jsonc
 {
   "ok": true,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "botName": "Nova",
   "editable": true, // false when the relay runs without a relay.toml
   "readOnly": null, // why it is not editable

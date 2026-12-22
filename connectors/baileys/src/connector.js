@@ -8,7 +8,7 @@ import { Authors, GroupSettings, listOf } from './groups.js';
 import { Inbound } from './inbound.js';
 import { invalid, invalidRequest, log, methodNotFound, notConnected, unsupported } from './protocol.js';
 
-export const VERSION = '0.2.1'; // x-release-please-version
+export const VERSION = '0.3.0'; // x-release-please-version
 
 /** What this connector can do. The relay refuses everything else before it gets here. */
 const capabilities = {

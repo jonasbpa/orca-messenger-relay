@@ -114,6 +114,10 @@ pub struct WebhookMessage {
 /// level reads like one message; `messages` keeps each one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebhookPayload {
+    /// Id of the webhook call (optional field, after schema 1): the same on every retry, another
+    /// one for every other call. `messageId` cannot tell calls apart: every answer to one
+    /// question carries the question's.
+    pub event_id: Option<String>,
     pub top: WebhookMessage,
     pub messages: Vec<WebhookMessage>,
 }
@@ -236,6 +240,9 @@ impl Serialize for WebhookPayload {
             map.serialize_entry("ts", &t.ts)?;
             t.write_group(&mut map)?;
         }
+        if let Some(id) = &self.event_id {
+            map.serialize_entry("eventId", id)?;
+        }
         map.serialize_entry("messages", &self.messages)?;
         map.end()
     }
@@ -247,11 +254,11 @@ impl Serialize for WebhookPayload {
 /// with a newline; attachments, answers and contacts are concatenated in order; distinct media
 /// errors join with "; "; `replyTo`/`quoted` are the first quoting message's; `sticker` and
 /// `location` are the last message's that has one; `group` is the last message's and
-/// `mentioned` is set when any message mentions the bot.
+/// `mentioned` is set when any message mentions the bot. The sender sets `event_id`.
 pub fn merge_messages(batch: Vec<WebhookMessage>) -> WebhookPayload {
     assert!(!batch.is_empty(), "merge_messages: empty batch");
     if batch.len() == 1 {
-        return WebhookPayload { top: batch[0].clone(), messages: batch };
+        return WebhookPayload { event_id: None, top: batch[0].clone(), messages: batch };
     }
     let last = batch.last().cloned().unwrap_or_default();
     let join = |parts: Vec<Option<&String>>| {
@@ -292,7 +299,7 @@ pub fn merge_messages(batch: Vec<WebhookMessage>) -> WebhookPayload {
         group: last.group.clone(),
         mentioned: batch.iter().any(|m| m.mentioned),
     };
-    WebhookPayload { top, messages: batch }
+    WebhookPayload { event_id: None, top, messages: batch }
 }
 
 /// Webhook message for an inbound message (before transcription). Media outside the inbox is
@@ -556,6 +563,18 @@ mod tests {
         // Private chats keep exactly the old body.
         let private = serde_json::to_value(merge_messages(vec![msg("3", "hi")])).unwrap();
         assert!(private.get("group").is_none() && private.get("mentioned").is_none());
+    }
+
+    #[test]
+    fn the_event_id_belongs_to_the_call_and_comes_right_before_messages() {
+        for batch in [vec![msg("1", "a")], vec![msg("1", "a"), msg("2", "b")]] {
+            let mut payload = merge_messages(batch);
+            assert!(!serde_json::to_string(&payload).unwrap().contains("eventId"));
+            payload.event_id = Some("msg_x".into());
+            let body = serde_json::to_string(&payload).unwrap();
+            assert!(body.contains(r#","eventId":"msg_x","messages":["#), "{body}");
+            assert_eq!(body.matches("eventId").count(), 1, "{body}");
+        }
     }
 
     #[test]
