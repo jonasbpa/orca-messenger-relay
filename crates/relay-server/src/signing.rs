@@ -58,7 +58,7 @@ impl SigningKey {
     }
 }
 
-/// The `webhook-id` of a call: `msg_` and a hash of the identities of the messages it carries,
+/// The `webhook-id` of a call, also `eventId` in its body: `msg_` and a hash of the identities of the messages it carries,
 /// so a batch sent again after a restart (the relay stopped before it could note the delivery)
 /// keeps its id and the receiver can tell it was delivered before. Its retries keep it too.
 pub fn batch_id<S: AsRef<str>>(members: &[S]) -> String {
