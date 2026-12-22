@@ -40,12 +40,24 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
   "sticker": { "emoji": "👍", "animated": false, "fileId": "…" }, // optional (new): a sticker (the image is in attachments when stored)
   "location": { "latitude": 52.52, "longitude": 13.405, "name": "Cafe", "address": "Main St 1" }, // optional (new)
   "contacts": [{ "name": "Sam", "phones": ["+15550001111"], "vcard": "BEGIN:VCARD…" }], // optional (new)
+  "group": { "name": "Team" }, // optional (new): a group message; chatId is the group, from the member
+  "mentioned": true, // optional (new): a group message that mentions the bot or replies to it
   "messages": [
     // every message of the POST, oldest first, each with the fields above (no "messages")
     { "messageId": "3EB0C0FFEE", "text": "look at this", "…": "…" }
   ]
 }
 ```
+
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram, the whatsmeow connector and the built-in whatsapp-rust connector; Baileys drops group messages):
+
+| Setting | Values | Meaning |
+| --- | --- | --- |
+| `groups` | `off` (default), `mentions`, `all` | Group messages never reach the bot; only those that mention the bot (an @mention, a `/command@bot` on Telegram) or reply to it; or all of them. |
+| `allowedGroups` | group chat IDs | The groups the bot takes part in (Telegram: negative numbers; WhatsApp: `…@g.us`). Every other group is ignored. |
+| `groupSenders` | `allowed` (default), `anyone` | Who may talk to the bot in those groups: the senders in `allowed`, or every member. |
+
+A group message reaches the bot as usual, with `chatId` the group, `from` the member, `group` and, when it applies, `mentioned`; answers sent to that `chatId` go to the group. With `mentions` the batch carries `mentioned: true` when any of its messages does. The relay remembers the groups it got messages from (allowed or not; never their text), which the [connector endpoints](#connector-settings-the-orca-plugin) list so the owner can allow one. Telegram bots see every group message only with privacy mode off (`/setprivacy` in @BotFather); otherwise only mentions, replies and commands. Buttons and polls are answered in private chats only.
 
 `from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
 
@@ -55,7 +67,7 @@ Bots must tolerate channels they do not know (a new connector) and fields they d
 
 With `webhook.signing_key` (`RELAY_WEBHOOK_SIGNING_KEY`) set, every call is signed as [Standard Webhooks](https://www.standardwebhooks.com/) specifies, which is what Orca checks when a webhook's card has a Standard Webhooks signing secret (Orca then refuses calls without a valid signature, so a leaked URL alone cannot start the bot):
 
-- `webhook-id`: `msg_` and a hash of this relay's installation id (random, kept in its database) and the messages the call carries. It is the same on every retry, and when the relay sends the same batch again after a restart (it stopped after the POST and before noting it), so a receiver can drop the repeat; two relays with their own databases never share an id (a copied state folder is the same installation until its database is created anew). It is best effort, not an exactly-once guarantee: a replayed batch whose messages differ (part of it was already noted as done, or newer messages joined it) gets another id, and the receiver sees those messages again. To drop repeats message by message, use `channel`, `chatId` and `messageId` of each entry of `messages` for an original message; an edit needs its `ts` and `text` too (one message can be edited several times), and a delete its `deleted` flag.
+- `webhook-id`: `msg_` and a hash of this relay's installation ID (random, kept in its database) and the messages the call carries. It is the same on every retry, and when the relay sends the same batch again after a restart (it stopped after the POST and before noting it), so a receiver can drop the repeat; two relays with their own databases never share an ID (a copied state folder is the same installation until its database is created anew). It is best effort, not an exactly-once guarantee: a replayed batch whose messages differ (part of it was already noted as done, or newer messages joined it) gets another ID, and the receiver sees those messages again. To drop repeats message by message, use `channel`, `chatId` and `messageId` of each entry of `messages` for an original message; an edit needs its `ts` and `text` too (one message can be edited several times), and a delete its `deleted` flag.
 - `webhook-timestamp`: the attempt's time in Unix seconds (retries are signed again).
 - `webhook-signature`: `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>` over the exact bytes sent, keyed with the base64-decoded secret (the `whsec_` prefix removed).
 
@@ -117,7 +129,9 @@ Taps and votes are not replayed after a crash: the answer is stored before it is
 
 Voice notes are transcribed with ffmpeg + whisper.cpp. A configured path that no longer exists falls back to `ffmpeg` / `whisper-cli` on PATH with a WARN. When transcription is unavailable or fails, the message is still forwarded with the audio attachment and `mediaError: "not transcribed: <why>"`. Unless `RELAY_TRANSCRIPT_ECHO=false`, the relay replies to the voice note with `🎙️ <transcript>` (or `⚠️ Voice note not transcribed: <why>`), kept in the history with `from: "relay"`. A voice note replayed after a restart is not echoed again.
 
-Delivery is retried with backoff (1 s up to 1 min, about 2 min in total) on network errors, 5xx, 408, 425 and 429. If it still fails, the sender gets a short "<bot name> did not receive this message" notice. A message id seen twice is forwarded once.
+With `[transcription] enabled = false` (or `RELAY_TRANSCRIPTION_ENABLED=false`), the relay forwards voice attachments without attempting transcription or sending a transcription warning. An omitted setting preserves legacy behavior. The plugin's **Skip** action persists the off setting for that bot's relay.
+
+Delivery is retried with backoff (1 s up to 1 min, about 2 min in total) on network errors, 5xx, 408, 425 and 429. If it still fails, the sender gets a short "<bot name> did not receive this message" notice. A message ID seen twice is forwarded once.
 
 ## Outbound: the API
 
@@ -133,13 +147,24 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `GET /v1/history` | `channel, chatId, limit?, before?` | `{ ok, messages }` |
 | `GET /v1/files/{id}` | an attachment's `url` (relay on another machine) | the file |
 | `GET /v1/status` | admin token (or the API token when no admin token is set) | connectors, webhook, queue, transcription |
-| `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value } }` |
+| `GET /v1/connectors` | admin token only (`api.admin_token` must be set) | every configured connector with its state, no secrets; see [Connector settings](#connector-settings-the-orca-plugin) |
+| `PUT /v1/connectors/{id}` | admin token only; `{ preset?, enabled?, allowed?, token?, groups?, allowedGroups?, groupSenders?, autoLeave?, autoLeaveMinutes?, channel?, command? }` (`channel` and `command`: session token only) | `{ ok, restarting }`, then the relay restarts with the edited `relay.toml` |
+| `DELETE /v1/connectors/{id}` | admin token only | `{ ok, restarting }`: the connector leaves `relay.toml` (its saved state, such as a WhatsApp session, stays in the state folder), then the relay restarts |
+| `PUT /v1/settings` | admin token only; `{ echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookToken?, webhookSigningKey?, clearOrcaHook?, transcription? }` | `{ ok, restarting }`, likewise |
+| `POST /v1/connectors/{id}/invites` | admin token only; `{ hours? }` (1 to 720, default 24) | `{ ok, code, invite, link?, qr? }`: a one-time code, a Telegram or WhatsApp link when the account is known, and the link's QR code (see [Requests and invites](#requests-and-invites)) |
+| `DELETE /v1/connectors/{id}/invites/{invite}` | admin token only | `{ ok }`: revokes an open invite by the `id` `GET /v1/connectors` lists |
+| `PUT /v1/connectors/{id}/requests` | admin token only; `{ kind, id, ignored?, forget? }` | `{ ok }`: ignores a request (`ignored: false` takes it back) or forgets it |
+| `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for the Orca plugin (see [The outbox](#the-outbox)) |
+| `POST /v1/outbox/{id}/done` | admin token only | `{ ok }`; `404` when no batch has that ID |
+| `POST /v1/test` | admin token only | `{ ok, via }`: a test message through the path messages take now (`webhook` or `outbox`); `502` when the webhook refuses it |
+| `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `contact`, `stopping` |
+| `GET /v1/connectors/{id}/pairing` | admin token | `{ ok, state, pairing: { kind, value }, qr? }`; for a QR code `qr` is `{ size, path }`: SVG path data of its dark modules on a `size` × `size` grid (no quiet zone) |
 | `POST /v1/shutdown` | admin token (or the API token when no admin token is set) | `{ ok }`, then the relay stops as on Ctrl+C (open batches sent first); `orca-relay service stop` uses it on Windows |
-| `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true }` (liveness only) |
+| `GET /healthz` | no token; answers loopback clients, but not requests carrying `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` (a reverse proxy must send one or not route `/healthz`; an SSH forward sends none and is answered like a local client) | `{ ok: true, bootId }`; compare `bootId` with the local discovery record before using its session token |
 
 **Send.** Long text is split into several messages (at the connector's limit); the first one quotes `replyTo`. `files` are absolute paths on the relay's machine (up to 10), sent after the text, images as photos and everything else as documents. `POST /v1/send` also takes `multipart/form-data`: the JSON body in a `request` field, the files as file fields, and a sticker as a field named `sticker` (`orca-relay send` does this by itself when the relay is not local). Each upload gets its own folder under `<state dir>/uploads`. When the send is done, whatever its answer, the files that went out stay like received files in the inbox (the history points at them; nothing is pruned, so clean up `uploads` yourself if needed) and the others are removed. A `400` or `502` can come after part of the request went out: the history lists what did. When bots may be on another machine (the API listens off loopback, or `api.public_url` is set for a reverse proxy or tunnel, or `api.restrict_files = true`), `files` and sticker paths must be uploads, received files (the inbox) or lie in `api.send_dirs` (`RELAY_SEND_DIRS`); a path is resolved (links included) before the check, the connector gets the resolved path, and one that does not resolve is refused. Otherwise (a local relay for a local bot) any path on the relay's machine works, as before; `restrict_files = false` keeps that explicitly. `messageId` is the first message sent. Polls, stickers, locations and contacts are sent alone:
 
-- `sticker`: an absolute `.webp` path, a platform sticker id (Telegram `file_id`, for example one the owner sent), or `{ path }` / `{ fileId }`.
+- `sticker`: an absolute `.webp` path, a platform sticker ID (Telegram `file_id`, for example one the owner sent), or `{ path }` / `{ fileId }`.
 - `location`: `{ latitude, longitude, name?, address? }` (with both name and address Telegram sends a venue).
 - `contact`: `{ name, phone, vcard? }`.
 
@@ -167,11 +192,90 @@ Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until som
 - **`poll`**: `{ question, options: [2-10 labels], multi? }`, sent alone.
 - **`forceReply`**: `true` or `{ placeholder }` with `text`.
 
+## Connector settings (the Orca plugin)
+
+The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channels through two endpoints. They take only the admin token, and only when `api.admin_token` (`RELAY_ADMIN_TOKEN`) is set: the bot's API token can never change who may talk to it.
+
+`GET /v1/connectors` lists every connector in the configuration, disabled ones included:
+
+```jsonc
+{
+  "ok": true,
+  "version": "0.2.1",
+  "botName": "Nova",
+  "editable": true, // false when the relay runs without a relay.toml
+  "readOnly": null, // why it is not editable
+  "connectors": [
+    {
+      "id": "telegram",
+      "kind": "telegram",
+      "channel": "telegram",
+      "preset": "telegram", // "telegram", "whatsmeow", "whatsapp-rust", or null for a custom connector
+      "enabled": true,
+      "allowed": ["100001"],
+      "secrets": { "token": true }, // whether each secret is set; never its value
+      "envManaged": false, // set by RELAY_* variables: shown, not editable
+      "groups": { "mode": "off", "allowed": [], "senders": "allowed" },
+      "started": true, // the rest only for enabled connectors
+      "state": "connected", // starting, pairing, connected, disconnected, loggedOut, error
+      "detail": null,
+      "pairing": false,
+      "lastInbound": null,
+      "groupsSupported": true, // the connector can take part in groups
+      "seenGroups": [{ "id": "-1001234567890", "name": "Team", "lastSeen": 1765190400000 }],
+      "contacts": { "100001": { "name": "Ana", "username": "ana" } } // names the relay saw, by sender ID
+    }
+  ],
+  "settings": { "echo": true, "quietMs": 8000, "envManaged": [] }, // relay-wide; envManaged: RELAY_* variables that decide
+  "webhook": { "configured": true, "lastAttempt": null, "lastDelivered": null },
+  "pending": { "buffered": 0 }
+}
+```
+
+`contacts` maps an allowed sender ID to the `name` and `username` (Telegram handle, without `@`) the relay learned from a message, an approved request, or an invite. The relay stores these details in its database and updates them as it receives messages. An older allowlist entry can lack a name until the sender writes again. The relay also retains titles for allowed groups in `seenGroups`.
+
+The built-in Telegram connector also tries to look up an existing allowed private chat when its name is missing. An unavailable profile leaves the numeric ID authorized. `webhook.orcaHookId` shows the ID of a bound Orca Cloud hook when the URL has Orca's recognized format. `clearOrcaHook` clears the URL and signing configuration only when that ID still matches the current configuration. The relay never returns the URL or signing secret.
+
+`PUT /v1/connectors/{id}` changes a connector, or adds one when no connector has that ID. Every field is optional and what is left out stays:
+
+- `preset` (needed to add one, unless `channel` and `command` are given): `telegram` (built in), `whatsmeow` (the external connector, command `whatsmeow-connector`) or `whatsapp-rust` (built in, experimental). A connector's kind and command cannot change.
+- `channel` and `command` (instead of `preset`): add a connector of your own, an external connector with that channel (lowercase letters, digits, `-`, `_`) run by that command line (program, then arguments). Only with the session token of the [discovery file](#the-discovery-file), which only programs of the relay's own user on its machine can read: the admin token gets `400` for them, so a relay reached over a network never runs a program it was sent.
+- `enabled`: `true` or `false`.
+- `allowed`: the whole list, Telegram user IDs (digits) or WhatsApp numbers (digits with the country code; spaces, `+`, `-` and brackets are dropped).
+- `token`: the Telegram bot token, which replaces the saved one.
+- `groups`, `allowedGroups` (the whole list) and `groupSenders`: see [Groups](#inbound-the-webhook).
+
+`PUT /v1/settings` changes relay-wide settings the same way: `echo` (`[transcription] echo`, reply to each voice note with its transcript), `quietMs` (`[debounce] quiet_ms`, up to 120000), `orcaBotId` (`orca_bot_id`, the Orca bot the relay serves; `""` removes it), `botName` (`bot_name`), and `webhookUrl` / `webhookSigningKey` (`[webhook] url` / `signing_key`, write-only: `settings` only says whether they are set; `webhookSigningKey: ""` removes the secret, and a new one replaces a `signing_key_file`). A setting decided by a `RELAY_*` variable is refused with `409`. Supply the new URL and the signing secret (or an empty signing secret for unsigned delivery) in the same edit when replacing a signed webhook. To change the origin of a webhook with a bearer token, explicitly set `webhookToken` in the same request. An empty value removes the token and any `token_file` reference. For an environment-managed bearer, change the origin and credentials in the environment. A webhook response of `401` or `403` keeps the messages pending and sets `webhook.credentialsRejected` in relay status. The relay tries them again after a minute, then at growing intervals of up to 10 minutes, and as soon as the webhook accepts another call or the settings change.
+
+`GET /v1/connectors` also reports `build`: `official` (true only for the programs and images the release workflows build, which set `ORCA_RELAY_RELEASE`), `release` (that tag, or `null` for a local or development build) and, for the relay's own session, `executable` (the running program's path). `orca-relay paths` reports the same `build` without the path.
+
+`GET /v1/connectors` can report transcription readiness, effective enablement (`null` for legacy configs), language, and which components are available. The local session also receives resolved FFmpeg, Whisper and model paths (`ffmpeg`, `whisper`, `model`), the configured ones (`ffmpegConfigured`, `whisperConfigured`), why transcription cannot run (`problem`, such as `whisper.cpp not found at <path> nor on PATH`) and fallback notes (`notes`). `PUT /v1/settings` accepts `transcription: { enabled?, language?, ffmpeg?, whisper?, model? }`. Remote admins can change enablement or language for components configured on their relay host. File paths require that relay's local session token and must be absolute; one pair of surrounding quotes (Windows' Copy as path) is dropped.
+
+`GET /v1/events` streams changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line. Events include connector state (`{"type":"connector","id","state","detail","pairing","started"}`), webhook delivery (`{"type":"webhook","delivered","at"}`), group details (`{"type":"group","connector","id"}`), allowlisted contact details (`{"type":"contact","connector"}`), missed events (`{"type":"lagged","missed"}`), and shutdown (`{"type":"stopping","restart"}`). After a restart, a local relay has a new session token. A comment line every 15 s keeps the connection open.
+
+### Requests and invites
+
+A connector that advertises `strangers` (protocol 1.2) tells the relay about people it does not forward (senders not in `allowed`) and groups it drops; the relay also notes the groups of group messages it does not allow. None of it reaches the bot: each becomes a request in `GET /v1/connectors` (`requests`: `kind` `person` or `group`, `id`, `name`, `username`, `preview` (the start of the latest message, at most 120 characters, untrusted), `firstSeen`, `lastSeen`, `count`, `ignored`, `left`). The owner allows one by adding it to `allowed` or `allowedGroups`, or ignores it. Requests are capped (100 per connector, 30 new an hour), so nobody can fill the disk.
+
+An invite (`POST /v1/connectors/{id}/invites`) is a one-time code that lets its holder in. On Telegram, open `t.me/<bot>?start=<code>` and press Start. On WhatsApp, open the `wa.me/<number>` link and send its prefilled `Invite code: <code>` message. If the paired number is unavailable, send the bare code to the bot's WhatsApp number. The relay adds the sender to `allowed` in `relay.toml`, answers with a welcome and restarts. Codes expire after 24 hours by default, and at most 20 can be open. The relay stores only the SHA-256 hash of each code.
+
+**Auto-leave.** With `autoLeave = true`, connectors that advertise `leaveGroups` leave unallowed groups 10 minutes after the relay first sees the group. Configurations without `autoLeave` leave group membership alone. The panel enables it for new Telegram and WhatsApp connectors it creates. Use the connector settings or `PUT /v1/connectors/{id}` to change `autoLeave` or the grace period (`autoLeaveMinutes`). If the grace period expires while the connector is offline, the relay waits for it to reconnect.
+
+### The outbox
+
+A relay that serves an Orca bot (`orca_bot_id`) but has no webhook URL yet does not drop what it receives: it keeps each closed batch (its schema-1 body, as it would be POSTed) in the outbox, and its messages stay in the buffer. Once the webhook URL is set the relay restarts and delivers them through the webhook, nothing lost and nothing twice. A client on the same machine may also take a batch (`GET /v1/outbox`) and say it is done (`POST /v1/outbox/{id}/done`); a stop keeps the messages buffered, and the next start puts them back under the same `id`. `GET /v1/connectors` says which way messages go in `delivery: { mode, outbox }` (`mode`: `webhook`, `outbox`, or `none` without a webhook and an Orca bot, when messages are dropped as before), and `GET /v1/events` sends `{"type":"outbox","pending"}` when the outbox changes. Once a webhook URL is set the relay restarts and delivers by webhook, the outbox's batches included.
+
+### The discovery file
+
+While it runs, `orca-relay run` writes `relay-<port>.json` into `instances` of the user data folder (`orca-relay paths` prints it; `ORCA_RELAY_DISCOVERY_DIR` moves it; `--no-discovery` writes none) with `version`, `pid`, `url`, `token`, `botName`, `orcaBotId`, `configFile`, `stateDir` and `startedAt`. `token` is made at each start and opens every endpoint; the file is private to the user (as `relay.toml` is) and removed when the relay stops. The Orca plugin and `orca-relay mcp` find relays there, so nothing is typed.
+
+The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting: true }`; then it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value, or a change the relay would refuse at start (two enabled connectors for one channel, a Telegram connector without a token), is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml` or a restart already under way is a `409`. Error messages never repeat a submitted value.
+
 ## History
 
 The relay stores every inbound message as forwarded and every message it sends (one row per text chunk or file). Nothing is pruned.
 
-`GET /v1/history?channel=telegram&chatId=42&limit=20&before=<messageId|time>` returns the `limit` (default 20, max 500) latest messages of the chat, oldest first. `before` is a message id, an ISO 8601 time or epoch milliseconds (12+ digits); only older messages are listed, and an unknown message id gives an empty list.
+`GET /v1/history?channel=telegram&chatId=42&limit=20&before=<messageId|time>` returns the `limit` (default 20, max 500) latest messages of the chat, oldest first. `before` is a message ID, an ISO 8601 time or epoch milliseconds (12+ digits); only older messages are listed, and an unknown message ID gives an empty list.
 
 ```jsonc
 {
@@ -196,7 +300,7 @@ The relay stores every inbound message as forwarded and every message it sends (
 
 ## The command line
 
-`orca-relay` is the relay and its client. Every command takes `--config <relay.toml>` and `--env-file <file>` (or `--no-env-file` to read none, not even `./.env`); client commands take `--api-url` and `--token` (default: `RELAY_API_URL` / `RELAY_API_TOKEN`, or the local relay's own settings).
+`orca-relay` is the relay and its client. Every command takes `--config <relay.toml>` and `--env-file <file>` (or `--no-env-file` to read none, not even `./.env`); client commands take `--api-url`, `--token` and `--bot` (default: `RELAY_API_URL` / `RELAY_API_TOKEN`, or the local relay's own settings). The token is picked most specific first: `--token`; `--bot <name or id>` (the address and token from that bot's running relay's discovery file); the discovery file of the relay at `--api-url`; an explicit `--config`; the relay of the bot whose `bot.json` is in the current folder; then `./relay.toml` or the user's relay.toml, whose token only goes to the address it listens on. A refused request (401/403) says on stderr which token was sent and how to give the right one.
 
 ```sh
 orca-relay run                                   # the relay (the default command)
@@ -216,12 +320,17 @@ orca-relay delete --channel telegram --chat 42 --message-id 11
 orca-relay history --channel telegram --chat 42 --limit 50 --before 120 --text
 orca-relay fetch <attachment url> --out downloads
 orca-relay status | doctor | config check | pair <connector> | health
-orca-relay init | token | service install|uninstall|start|stop|restart|status
+orca-relay init [--listen 127.0.0.1:7781] [--orca-bot-id <id>] | token | paths
+orca-relay service [--instance <name>] install|uninstall|start|stop|restart|status   # named: one service per relay
+orca-relay run --exit-with-stdin              # stops when standard input closes (a parent such as the Orca plugin)
+orca-relay mcp [--bot <id or name>]          # MCP server on stdio: relay_send, relay_react, relay_history (for that bot's relay)
+orca-relay transcription [--bot <orca bot id>] [status]        # the transcription object of GET /v1/connectors
+orca-relay transcription [--bot <id>] set --ffmpeg <path> --whisper <path> --model <path> --language auto --enable
 orca-relay import --from-dir <old data dir> --env <old .env> --to <new state dir>
 orca-relay conformance --builtin telegram | -- <connector command>
 ```
 
-They print the relay's JSON answer and exit 1 on failure. The Windows scripts of the previous relay (`scripts\relay-send.ps1`, `scripts\relay-history.ps1`) keep working against the same API.
+They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the relay linked to the bot of `--bot`, and only that one; else the bot of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. `orca-relay paths` reports `features.transcriptionCli` when the command is there. The Windows scripts of the previous relay (`scripts\relay-send.ps1`, `scripts\relay-history.ps1`) keep working against the same API.
 
 ## Configuration
 
@@ -237,11 +346,12 @@ They print the relay's JSON answer and exit 1 on failure. The Windows scripts of
 | `RELAY_STATE_DIR` / `RELAY_INBOX_DIR` / `RELAY_DATABASE` | `data` / `<state>/inbox` / `relay.db` | Database, received files, logs, connector sessions. |
 | `RELAY_DEBOUNCE_MS` / `..._MAX_WAIT_MS` | `8000` / `30000` | Debounce quiet time and cap. |
 | `RELAY_ANSWER_DEBOUNCE_MS` / `..._MAX_WAIT_MS` | `3000` / `10000` | The same for answers. |
-| `RELAY_TELEGRAM_BOT_TOKEN` / `RELAY_TELEGRAM_ALLOWED_USERS` | (none) | The Telegram connector and its allowed user ids. |
+| `RELAY_TELEGRAM_BOT_TOKEN` / `RELAY_TELEGRAM_ALLOWED_USERS` | (none) | The Telegram connector and its allowed user IDs. |
 | `RELAY_TELEGRAM_ALL_LABEL` / `RELAY_TELEGRAM_API_URL` | `All recommended` / `https://api.telegram.org` | Answer-all label; a self-hosted Bot API server. |
 | `RELAY_ALLOWED_NUMBERS` / `RELAY_WHATSAPP_ENABLED` | (none) / on | WhatsApp numbers allowed to talk (setting them enables WhatsApp); `false` turns it off. |
 | `RELAY_WHATSAPP_CONNECTOR` / `RELAY_WA_DB` | `whatsmeow` | `whatsmeow`, `whatsapp-rust` or a command; the whatsmeow session file. |
 | `RELAY_FFMPEG_BIN` / `RELAY_WHISPER_BIN` / `RELAY_WHISPER_MODEL` / `RELAY_WHISPER_LANG` | `ffmpeg` / (none) / (none) / `auto` | Transcription. |
+| `RELAY_TRANSCRIPTION_ENABLED` | unset (legacy) | Set `false` to skip local transcription or `true` to enable it explicitly. |
 | `RELAY_TRANSCRIPT_ECHO` | `true` | Reply to each voice note with its transcript. |
 | `RELAY_PUBLIC_URL` / `RELAY_TLS_CERT` / `RELAY_TLS_KEY` | (none) | Relay on another machine: attachment URLs and built-in HTTPS. |
 | `RELAY_RESTRICT_FILES` / `RELAY_SEND_DIRS` | off loopback or with `RELAY_PUBLIC_URL`: `true` / (none) | Bots send only uploads, received files and these folders. |

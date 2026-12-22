@@ -5,9 +5,11 @@ mod client;
 mod doctor;
 mod import;
 mod init;
+mod mcp;
 mod pair;
 mod service;
 mod setup;
+mod transcription;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -76,8 +78,7 @@ enum Cmd {
     /// Print a new random token (API, admin).
     Token,
     /// Start the relay at logon (Windows Task Scheduler, systemd --user, macOS LaunchAgent).
-    #[command(subcommand)]
-    Service(service::ServiceCmd),
+    Service(service::ServiceArgs),
     /// Import the state and settings of a relay of the previous (TypeScript) generation.
     Import(import::ImportArgs),
     /// Write the Telegram update offset back into a previous relay's database (rollback).
@@ -86,6 +87,22 @@ enum Cmd {
     Conformance(ConformanceArgs),
     /// Write (or check) the protocol JSON Schema.
     Schema(SchemaArgs),
+    /// Serve MCP on stdio: tools an Orca bot uses to answer through its relay (the Orca plugin
+    /// offers it to the agents Orca launches).
+    Mcp(McpArgs),
+    /// Show or set up voice note transcription of a relay on this computer (for agents: no
+    /// token needed, it uses the relay's discovery file).
+    Transcription(transcription::TranscriptionArgs),
+    /// Print where orca-relay keeps its configuration, data and discovery files (JSON).
+    Paths,
+}
+
+#[derive(Args, Default)]
+struct McpArgs {
+    /// The Orca bot (id or name) whose relay to use; default: the bot.json of the current folder,
+    /// else the only relay running. The Orca plugin registers the server with it.
+    #[arg(long, env = "ORCA_RELAY_BOT")]
+    bot: Option<String>,
 }
 
 #[derive(Args, Default)]
@@ -93,6 +110,13 @@ struct RunArgs {
     /// Also write the log to this file (appended).
     #[arg(long)]
     log_file: Option<PathBuf>,
+    /// Write no discovery file (the Orca plugin and `orca-relay mcp` then cannot find this relay).
+    #[arg(long)]
+    no_discovery: bool,
+    /// Stop (as on Ctrl+C) when standard input closes: a parent that starts the relay (the Orca
+    /// plugin) ends it by closing the pipe, and its death ends the relay too.
+    #[arg(long)]
+    exit_with_stdin: bool,
 }
 
 #[derive(Subcommand)]
@@ -169,7 +193,36 @@ fn init_logging(file: Option<&PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+/// Resolves (for every waiter, also later ones) once standard input reaches its end or fails.
+fn watch_stdin() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 256];
+        let mut stdin = std::io::stdin();
+        while matches!(std::io::Read::read(&mut stdin, &mut buf), Ok(n) if n > 0) {}
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+/// A stop signal, or the end of standard input with `--exit-with-stdin`.
+async fn shutdown_signal(stdin: Option<tokio::sync::watch::Receiver<bool>>) {
+    let closed = async move {
+        match stdin {
+            Some(mut rx) => {
+                let _ = rx.wait_for(|c| *c).await;
+                tracing::info!("standard input closed: stopping");
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        () = os_signal() => {}
+        () = closed => {}
+    }
+}
+
+async fn os_signal() {
     #[cfg(unix)]
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -191,12 +244,24 @@ async fn run(global: &Global, args: RunArgs) -> anyhow::Result<()> {
     if let Some(path) = &loaded.file {
         tracing::info!("configuration: {}", path.display());
     }
-    relay_server::run(
-        loaded.config,
-        RunOptions { factory: factory(), legacy_telegram: legacy_telegram() },
-        shutdown_signal(),
-    )
-    .await
+    let mut config = loaded.config;
+    let stdin_watch = args.exit_with_stdin.then(watch_stdin);
+    loop {
+        let discovery = if args.no_discovery { None } else { setup::discovery_dir() };
+        let options = RunOptions { factory: factory(), legacy_telegram: legacy_telegram(), discovery };
+        let stop = shutdown_signal(stdin_watch.clone());
+        match relay_server::run(config.clone(), options, stop).await? {
+            relay_server::Exit::Stopped => return Ok(()),
+            // A connector edit through the API rewrote relay.toml (it was checked before it was
+            // written). Should the environment make it fail now, keep the settings that ran.
+            relay_server::Exit::Restart => match setup::load(global) {
+                Ok(loaded) => config = loaded.config,
+                Err(e) => {
+                    tracing::error!("the edited configuration does not load, keeping the last one: {e}")
+                }
+            },
+        }
+    }
 }
 
 async fn conformance(args: ConformanceArgs) -> anyhow::Result<bool> {
@@ -288,6 +353,22 @@ fn main() -> ExitCode {
             Cmd::ExportOffset(a) => import::export_offset(&global, a),
             Cmd::Conformance(a) => conformance(a).await,
             Cmd::Schema(a) => schema(a),
+            Cmd::Mcp(a) => mcp::serve(a.bot).await,
+            Cmd::Transcription(a) => transcription::transcription(a).await,
+            Cmd::Paths => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "configDir": setup::user_config_dir(),
+                        "dataDir": setup::user_data_dir(),
+                        "discoveryDir": setup::discovery_dir(),
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true, "mcpExactBot": true },
+                        "build": relay_server::core::build_info(false),
+                    })
+                );
+                Ok(true)
+            }
         }
     });
     match result {

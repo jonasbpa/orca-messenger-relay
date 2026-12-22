@@ -52,7 +52,7 @@ DOCKERFILE
     --volume "$toolchain:/toolchain:ro" \
     --volume "$cargo_home/registry:/cargo/registry" --volume "$cargo_home/git:/cargo/git" \
     --env HOME=/tmp --env CARGO_HOME=/cargo --env CARGO_TARGET_DIR="$target_dir" \
-    --env CARGO_TERM_COLOR --env CARGO_INCREMENTAL \
+    --env CARGO_TERM_COLOR --env CARGO_INCREMENTAL --env ORCA_RELAY_RELEASE \
     --env PATH=/toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     orca-relay-linux-build cargo "${build[@]}" >&2
 else

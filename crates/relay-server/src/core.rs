@@ -19,12 +19,29 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::audit::Audit;
-use crate::config::{Config, ConnectorConfig};
+use crate::config::{Config, ConnectorConfig, GroupMode, GroupPolicy};
 use crate::forward::Item;
 use crate::transcriber::Transcriber;
 
 /// Relay version, announced to connectors and in `/v1/status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The release tag of an official build: the release workflows set `ORCA_RELAY_RELEASE` when
+/// they compile the archives and images. Any other build (cargo build, a local or dev archive)
+/// has none and reports itself as a local build.
+pub fn release() -> Option<&'static str> {
+    option_env!("ORCA_RELAY_RELEASE").map(str::trim).filter(|r| !r.is_empty())
+}
+
+/// What `GET /v1/connectors` and `orca-relay paths` say about this program. The executable's
+/// path goes only to the relay's own session (a program of its user on its machine).
+pub fn build_info(local: bool) -> serde_json::Value {
+    let mut build = serde_json::json!({ "official": release().is_some(), "release": release() });
+    if local {
+        build["executable"] = serde_json::json!(std::env::current_exe().ok());
+    }
+    build
+}
 
 /// Builds built-in connectors by kind (`telegram`, `whatsapp-rust`); `None` for unknown kinds.
 pub type ConnectorFactory = Arc<dyn Fn(&ConnectorConfig) -> Option<Arc<dyn Connector>> + Send + Sync>;
@@ -52,12 +69,77 @@ pub struct HandleState {
     pub started: bool,
 }
 
+impl HandleState {
+    pub fn account(&self) -> Option<&str> {
+        self.status.account.as_deref().or_else(|| self.info.as_ref()?.account.as_deref())
+    }
+}
+
+/// A group the bot received a message from: what the panel offers to allow.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenGroup {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Epoch milliseconds of the last message seen.
+    pub last_seen: i64,
+}
+
+/// Groups kept per connector (the most recent ones).
+const SEEN_GROUPS: usize = 50;
+
 /// One configured connector.
 pub struct Handle {
     pub config: ConnectorConfig,
     pub connector: Arc<dyn Connector>,
     pub allowed: Vec<String>,
+    pub groups: GroupPolicy,
     pub state: RwLock<HandleState>,
+    /// Groups messages came from (also ones not allowed), newest first; kept in the database.
+    pub seen_groups: Mutex<Vec<SeenGroup>>,
+    /// People and groups the bot does not talk to yet (see `requests.rs`); kept in the database.
+    pub requests: Mutex<Vec<crate::requests::Request>>,
+    /// Open invites (code hashes); kept in the database.
+    pub invites: Mutex<Vec<crate::requests::Invite>>,
+    /// Names and handles for allowed senders, kept in the database apart from relay.toml.
+    pub contacts: Mutex<std::collections::BTreeMap<String, Contact>>,
+}
+
+/// A sender's name as last seen.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl Contact {
+    fn from_seen(name: Option<&str>, username: Option<&str>) -> Option<Self> {
+        let clean =
+            |value: &str| value.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>();
+        let name = name.map(clean).filter(|value| !value.is_empty());
+        let username = username.map(clean).filter(|value| !value.is_empty());
+        (name.is_some() || username.is_some()).then_some(Self { name, username })
+    }
+}
+
+pub(crate) fn contacts_key(id: &str) -> String {
+    format!("relay:contacts:{id}")
+}
+
+fn seen_groups_key(id: &str) -> String {
+    format!("relay:groups:{id}")
+}
+
+pub(crate) fn requests_key(id: &str) -> String {
+    format!("relay:requests:{id}")
+}
+
+pub(crate) fn invites_key(id: &str) -> String {
+    format!("relay:invites:{id}")
 }
 
 impl Handle {
@@ -83,6 +165,13 @@ impl Handle {
     }
 }
 
+/// 32 random bytes as hex.
+fn random_hex() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the session token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The installation id stored in the database, created on first use.
 fn installation_id(store: &Store) -> anyhow::Result<String> {
     const KEY: &str = "relay:installation";
@@ -106,7 +195,9 @@ pub struct Core {
     pub(crate) debouncer: Debouncer<Item>,
     seen: Mutex<(VecDeque<String>, HashSet<String>)>,
     pub(crate) stopping: AtomicBool,
-    pub(crate) last_webhook: Mutex<Option<(i64, bool)>>,
+    pub(crate) last_webhook: Mutex<Option<(i64, crate::forward::Delivery)>>,
+    /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
+    pub outbox: crate::outbox::Outbox,
     pub(crate) uploads_dir: PathBuf,
     /// This installation's random id (kept in the database): webhook ids are scoped by it, so
     /// two relays never send the same id for different messages.
@@ -117,6 +208,22 @@ pub struct Core {
     pending_events: Mutex<Option<mpsc::Receiver<SourcedEvent>>>,
     /// A stop asked for through the API (`POST /v1/shutdown`).
     stop_request: tokio::sync::Notify,
+    /// The stop was asked for to start again with an edited `relay.toml`.
+    restart: AtomicBool,
+    /// One connector edit at a time.
+    pub(crate) edit_lock: tokio::sync::Mutex<()>,
+    /// Ends the event loop once the connectors are stopped.
+    closed: tokio::sync::Notify,
+    /// Wakes the batches held for rejected credentials once the webhook accepts a call.
+    pub(crate) webhook_accepted: tokio::sync::Notify,
+    /// A random token made at each start, accepted for every endpoint, and written only to the
+    /// private discovery file (see `discovery.rs`) so the Orca plugin on this machine and its
+    /// tools pair with the relay without anyone typing a token.
+    pub session_token: String,
+    pub(crate) boot_id: String,
+    /// What `GET /v1/events` streams: connector states, webhook results, new groups, stops.
+    pub events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
+    pub(crate) stream_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Core {
@@ -141,11 +248,69 @@ impl Core {
                     )
                 })?
             };
+            let load = |key: String| store.get_kv(&key).ok().flatten();
+            let mut seen: Vec<SeenGroup> =
+                load(seen_groups_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+            let mut contacts: std::collections::BTreeMap<String, Contact> =
+                load(contacts_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+            let mut requests: Vec<crate::requests::Request> =
+                load(requests_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+            // Carry names over before removing requests the owner has allowed.
+            let (allowed, groups) = (c.allowed(), c.groups());
+            contacts.retain(|id, _| allowed.contains(id));
+            for request in &requests {
+                match request.kind.as_str() {
+                    "person" if allowed.contains(&request.id) => {
+                        if let Some(contact) =
+                            Contact::from_seen(request.name.as_deref(), request.username.as_deref())
+                        {
+                            contacts.entry(request.id.clone()).or_insert(contact);
+                        }
+                    }
+                    "group" if groups.allowed.contains(&request.id) && request.name.is_some() => {
+                        if let Some(group) = seen.iter_mut().find(|g| g.id == request.id) {
+                            if group.name.is_none() {
+                                group.name.clone_from(&request.name);
+                            }
+                        } else {
+                            seen.push(SeenGroup {
+                                id: request.id.clone(),
+                                name: request.name.clone(),
+                                last_seen: request.last_seen,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(value) = serde_json::to_string(&contacts) {
+                let key = contacts_key(&c.id);
+                if load(key.clone()).as_deref() != Some(&value) && !contacts.is_empty() {
+                    store.set_kv(&key, &value)?;
+                }
+            }
+            if let Ok(value) = serde_json::to_string(&seen) {
+                let key = seen_groups_key(&c.id);
+                if load(key.clone()).as_deref() != Some(&value) && !seen.is_empty() {
+                    store.set_kv(&key, &value)?;
+                }
+            }
+            requests.retain(|r| match r.kind.as_str() {
+                "person" => !allowed.contains(&r.id),
+                _ => !groups.allowed.contains(&r.id),
+            });
+            let invites =
+                load(invites_key(&c.id)).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
             handles.push(Arc::new(Handle {
-                allowed: c.allowed(),
+                allowed,
+                groups,
                 config: c.clone(),
                 connector,
                 state: RwLock::new(HandleState::default()),
+                seen_groups: Mutex::new(seen),
+                requests: Mutex::new(requests),
+                invites: Mutex::new(invites),
+                contacts: Mutex::new(contacts),
             }));
         }
         let audit = Audit::new(&config.state_dir);
@@ -158,6 +323,8 @@ impl Core {
             .build()?;
         let uploads_dir = config.state_dir.join("uploads");
         let installation = installation_id(&store)?;
+        let session_token = random_hex()?;
+        let boot_id = random_hex()?;
         let options = DebounceOptions {
             quiet: Duration::from_millis(config.debounce.quiet_ms),
             max_wait: Duration::from_millis(config.debounce.max_wait_ms),
@@ -189,19 +356,56 @@ impl Core {
                 seen: Mutex::default(),
                 stopping: AtomicBool::new(false),
                 last_webhook: Mutex::default(),
+                outbox: crate::outbox::Outbox::default(),
                 uploads_dir,
                 installation,
                 legacy_telegram,
                 events: Mutex::default(),
                 pending_events: Mutex::default(),
                 stop_request: tokio::sync::Notify::new(),
+                restart: AtomicBool::new(false),
+                edit_lock: tokio::sync::Mutex::new(()),
+                closed: tokio::sync::Notify::new(),
+                webhook_accepted: tokio::sync::Notify::new(),
+                session_token,
+                boot_id,
+                events_out: tokio::sync::broadcast::channel(64).0,
+                stream_stop: tokio::sync::watch::channel(false).0,
             }
         }))
+    }
+
+    /// Tells the `GET /v1/events` listeners (none listening is fine).
+    pub fn publish(&self, event: serde_json::Value) {
+        let _ = self.events_out.send(event);
+    }
+
+    fn publish_connector(&self, handle: &Handle) {
+        let s = handle.snapshot();
+        self.publish(json!({
+            "type": "connector",
+            "id": handle.config.id,
+            "state": s.status.state,
+            "detail": s.status.detail,
+            "pairing": s.pairing.is_some(),
+            "started": s.started,
+        }));
     }
 
     /// Asks the running relay to stop as on Ctrl+C (open batches flushed, connectors stopped).
     pub fn request_stop(&self) {
         self.stop_request.notify_one();
+    }
+
+    /// Asks the running relay to stop as on Ctrl+C and start again (its configuration changed).
+    pub fn request_restart(&self) {
+        self.restart.store(true, Ordering::SeqCst);
+        self.stop_request.notify_one();
+    }
+
+    /// Whether the relay stops to start again.
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::SeqCst)
     }
 
     /// Resolves once `request_stop` was called (also when it was called before).
@@ -304,10 +508,21 @@ impl Core {
                             c.id, result.connector.platform, c.channel
                         );
                     }
+                    if handle.groups.mode != GroupMode::Off && result.capabilities.groups != Some(true) {
+                        warn!(
+                            "connector {} has groups = \"{}\" but {} does not support groups: group messages stay dropped",
+                            c.id,
+                            handle.groups.mode.as_str(),
+                            result.connector.kind
+                        );
+                    }
                     if let Ok(mut s) = handle.state.write() {
                         s.info = Some(result.connector);
                         s.caps = result.capabilities;
                         s.started = true;
+                    }
+                    if c.kind == "telegram" {
+                        self.look_up_telegram_contacts(handle);
                     }
                 }
                 Err(e) => {
@@ -325,8 +540,16 @@ impl Core {
         let Some(mut rx) = self.pending_events.lock().ok().and_then(|mut r| r.take()) else { return };
         let core = self.clone();
         tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                core.on_event(ev).await;
+            loop {
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Some(ev) => core.on_event(ev).await,
+                        None => break,
+                    },
+                    // Connectors keep their event senders: without this the loop (and the hub
+                    // it holds) would outlive a restart.
+                    () = core.closed.notified() => break,
+                }
             }
         });
     }
@@ -337,6 +560,13 @@ impl Core {
             Event::Inbound { message, reply } => {
                 let result = self.accept(&handle, message);
                 let _ = reply.send(result);
+            }
+            Event::Stranger { stranger, reply } => {
+                let core = self.clone();
+                tokio::spawn(async move {
+                    let result = core.stranger(&handle, stranger).await;
+                    let _ = reply.send(Ok(result));
+                });
             }
             Event::Answer { answer, reply } => {
                 let result = self.answer(&handle, answer);
@@ -364,6 +594,7 @@ impl Core {
                     }
                     s.status = status;
                 }
+                self.publish_connector(&handle);
             }
             Event::Ready(result) => {
                 info!(
@@ -384,6 +615,7 @@ impl Core {
                 if let Ok(mut s) = handle.state.write() {
                     s.pairing = Some(pairing);
                 }
+                self.publish_connector(&handle);
             }
             Event::Log(line) => match line.level.as_str() {
                 "error" => error!(target: "connector", "[{}] {}", handle.config.id, line.message),
@@ -408,9 +640,22 @@ impl Core {
         message: Inbound,
     ) -> Result<InboundResult, ConnectorError> {
         let channel = handle.config.channel.clone();
-        // The connector already filters senders; check again so a connector bug cannot open the
-        // relay up.
-        if !handle.allowed.iter().any(|a| a == &message.sender) {
+        if handle.allowed.contains(&message.sender) {
+            self.remember_contact(
+                handle,
+                &message.sender,
+                message.sender_name.as_deref(),
+                message.sender_username.as_deref(),
+            );
+        }
+        if message.group.is_some() {
+            if !self.group_message_allowed(handle, &message) {
+                // Group chatter the bot does not take part in: nothing to forward, no error.
+                return Ok(InboundResult::default());
+            }
+        } else if !handle.allowed.iter().any(|a| a == &message.sender) {
+            // The connector already filters senders; check again so a connector bug cannot open
+            // the relay up.
             self.audit.write("inbound-refused", json!({"channel": channel}));
             warn!("refused a {channel} message from a sender that is not allowed");
             return Err(ConnectorError::invalid("sender is not allowed"));
@@ -433,9 +678,74 @@ impl Core {
         Ok(result)
     }
 
+    /// Whether a group message goes to the bot: groups are on, the group is allowed, the sender
+    /// may talk there and, with `mentions`, the bot was mentioned or replied to. Every group is
+    /// remembered, so the owner can allow it from the panel.
+    fn group_message_allowed(self: &Arc<Self>, handle: &Arc<Handle>, message: &Inbound) -> bool {
+        let name = message.group.as_ref().and_then(|g| g.name.clone());
+        self.remember_group(handle, &message.chat, name);
+        let policy = &handle.groups;
+        let ok = policy.mode != GroupMode::Off
+            && policy.allowed.iter().any(|g| g == &message.chat)
+            && (policy.anyone || handle.allowed.iter().any(|a| a == &message.sender))
+            && (policy.mode == GroupMode::All || message.mentioned);
+        if !ok {
+            debug!("connector {}: a group message was not for the bot", handle.config.id);
+        }
+        if !policy.allowed.iter().any(|g| g == &message.chat) {
+            // A group the owner has not allowed: a request (with its name, no message content).
+            self.request(
+                handle,
+                crate::requests::Seen {
+                    kind: "group",
+                    id: message.chat.clone(),
+                    name: message.group.as_ref().and_then(|g| g.name.clone()),
+                    ..Default::default()
+                },
+            );
+        }
+        ok
+    }
+
+    fn remember_group(&self, handle: &Handle, id: &str, name: Option<String>) {
+        let Ok(mut seen) = handle.seen_groups.lock() else { return };
+        let now = relay_core::time::now_ms();
+        let changed = match seen.iter().position(|g| g.id == id) {
+            // Written again only when the name changed or an hour went by.
+            Some(i) => {
+                let g = seen.remove(i);
+                let changed = (name.is_some() && name != g.name) || now - g.last_seen > 3_600_000;
+                seen.insert(0, SeenGroup { name: name.or(g.name), last_seen: now, ..g });
+                changed
+            }
+            None => {
+                seen.insert(0, SeenGroup { id: id.to_string(), name, last_seen: now });
+                let mut nearby = 0;
+                seen.retain(|g| {
+                    if handle.groups.allowed.contains(&g.id) {
+                        return true;
+                    }
+                    nearby += 1;
+                    nearby <= SEEN_GROUPS
+                });
+                true
+            }
+        };
+        if changed && let Ok(v) = serde_json::to_string(&*seen) {
+            let _ = self.store.set_kv(&seen_groups_key(&handle.config.id), &v);
+            self.publish(json!({"type": "group", "connector": handle.config.id, "id": id}));
+        }
+    }
+
     /// Counts an attempt and processes a buffered message (or gives up on it).
     pub(crate) fn start_processing(self: &Arc<Self>, channel: String, message: Inbound) {
-        let attempts = self.store.buffer_attempt(&channel, &message).unwrap_or(1);
+        let awaiting_webhook = self.config.webhook.url.is_none() && self.config.orca_bot_id.is_some();
+        let attempts = if awaiting_webhook {
+            let _ = self.store.buffer_reset_attempts(&channel, &message);
+            0
+        } else {
+            self.store.buffer_attempt(&channel, &message).unwrap_or(1)
+        };
         if attempts > MAX_ATTEMPTS {
             let core = self.clone();
             tokio::spawn(async move { core.give_up(&channel, message).await });
@@ -477,6 +787,10 @@ impl Core {
             warn!("replaying {} buffered message(s)", left.len());
         }
         for b in left {
+            if b.channel == crate::forward::TEST_BUFFER_CHANNEL {
+                self.replay_test(b.message);
+                continue;
+            }
             if self.by_channel(&b.channel).is_none() {
                 warn!("kept a buffered {} message: that channel is not configured", b.channel);
                 continue;
@@ -502,6 +816,7 @@ impl Core {
         if let Ok(mut slot) = self.events.lock() {
             slot.take();
         }
+        self.closed.notify_one();
     }
 
     /// Sends a short notice to the owner (best effort).
@@ -514,5 +829,339 @@ impl Core {
         if let Err(e) = handle.call(Command::SendText(cmd)).await {
             warn!("could not tell the owner: {e}");
         }
+    }
+}
+
+/// How long a group the owner has not allowed may keep the bot before it leaves, if at all:
+/// `autoLeave` in the connector's settings (off by default for existing configurations) and
+/// `autoLeaveMinutes` (10 by default).
+pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
+    let on = c.settings.get("autoLeave").and_then(serde_json::Value::as_bool) == Some(true);
+    let minutes = c
+        .settings
+        .get("autoLeaveMinutes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 7 * 24 * 60);
+    on.then(|| std::time::Duration::from_secs(minutes * 60))
+}
+
+impl Core {
+    /// Someone a connector does not forward: an invite code lets them in, else a request.
+    pub(crate) async fn stranger(
+        self: &Arc<Self>,
+        handle: &Arc<Handle>,
+        s: relay_connector::Stranger,
+    ) -> relay_connector::StrangerResult {
+        use crate::requests::{Seen, preview};
+        let mut result = relay_connector::StrangerResult::default();
+        if let Some(group) = &s.group {
+            self.remember_group(handle, &s.chat, group.name.clone());
+            if handle.groups.allowed.contains(&s.chat) {
+                return result;
+            }
+        }
+        if s.group.is_none() {
+            // Telegram: `/start <code>`; WhatsApp: the code as the message.
+            let code = s.start.as_deref().or(s.preview.as_deref()).map(str::trim);
+            let code = code.map(|text| {
+                if handle.config.channel == "whatsapp" {
+                    text.strip_prefix(crate::requests::WHATSAPP_INVITE_PREFIX).unwrap_or(text)
+                } else {
+                    text
+                }
+            });
+            if let Some(code) = code.filter(|c| (8..=64).contains(&c.len()) && !c.contains(' '))
+                && self.redeem_invite(handle, code, &s.sender).await
+            {
+                self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
+                result.allowed = true;
+                result.reply = Some(format!("Welcome! You can now write to {}.", self.config.bot_name));
+                return result;
+            }
+        }
+        let seen = match &s.group {
+            Some(g) => Seen { kind: "group", id: s.chat.clone(), name: g.name.clone(), ..Seen::default() },
+            None => Seen {
+                kind: "person",
+                id: s.sender.clone(),
+                name: s.sender_name.clone(),
+                username: s.username.clone(),
+                preview: s.preview.as_deref().and_then(preview),
+            },
+        };
+        self.request(handle, seen);
+        result
+    }
+
+    /// Keeps the name (and handle) a sender showed, when it changed. Writes only on a change.
+    fn remember_contact(&self, handle: &Handle, id: &str, name: Option<&str>, username: Option<&str>) {
+        let Some(next) = Contact::from_seen(name, username) else { return };
+        let Ok(mut map) = handle.contacts.lock() else { return };
+        let entry = map.get(id).cloned().unwrap_or_default();
+        let merged = Contact {
+            name: next.name.or(entry.name),
+            // Telegram supplies a complete user profile on each message.
+            username: if handle.config.kind == "telegram" {
+                next.username
+            } else {
+                next.username.or(entry.username)
+            },
+        };
+        self.save_contact(handle, id, &mut map, merged);
+    }
+
+    fn save_contact(
+        &self,
+        handle: &Handle,
+        id: &str,
+        map: &mut std::collections::BTreeMap<String, Contact>,
+        merged: Contact,
+    ) {
+        if map.get(id) == Some(&merged) {
+            return;
+        }
+        map.insert(id.to_string(), merged);
+        if let Ok(v) = serde_json::to_string(map) {
+            let _ = self.store.set_kv(&contacts_key(&handle.config.id), &v);
+        }
+        self.publish(json!({"type": "contact", "connector": handle.config.id}));
+    }
+
+    /// Backfills IDs already allowed before the relay learned to save names. Live profiles win
+    /// if an inbound message arrives while a lookup is in flight.
+    fn look_up_telegram_contacts(self: &Arc<Self>, handle: &Arc<Handle>) {
+        let core = self.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            for id in &handle.allowed {
+                if core.stopping() {
+                    break;
+                }
+                if handle.contacts.lock().is_ok_and(|contacts| contacts.contains_key(id)) {
+                    continue;
+                }
+                if let Ok(Some((name, username))) =
+                    tokio::time::timeout(Duration::from_secs(5), handle.connector.private_chat_profile(id))
+                        .await
+                    && let Some(contact) = Contact::from_seen(name.as_deref(), username.as_deref())
+                    && let Ok(mut map) = handle.contacts.lock()
+                    && !map.contains_key(id)
+                {
+                    core.save_contact(&handle, id, &mut map, contact);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+
+    /// Records a request (unless the owner ignored it) and arms auto-leave for a new group.
+    pub(crate) fn request(self: &Arc<Self>, handle: &Arc<Handle>, seen: crate::requests::Seen) {
+        let now = relay_core::time::now_ms();
+        let (kind, id) = (seen.kind, seen.id.clone());
+        let recorded = match handle.requests.lock() {
+            Ok(mut list) => crate::requests::record(&mut list, seen, now),
+            Err(_) => return,
+        };
+        if recorded.save {
+            self.save_requests(handle);
+        }
+        if recorded.new {
+            self.publish(json!({"type": "request", "connector": handle.config.id, "kind": kind}));
+            self.audit.write("relay-request", json!({"connector": handle.config.id, "kind": kind}));
+            if kind == "group" {
+                self.arm_leave(handle, id, now);
+            }
+        }
+    }
+
+    pub(crate) fn save_requests(&self, handle: &Handle) {
+        if let Ok(list) = handle.requests.lock()
+            && let Ok(v) = serde_json::to_string(&*list)
+        {
+            let _ = self.store.set_kv(&requests_key(&handle.config.id), &v);
+        }
+    }
+
+    pub(crate) fn save_invites(&self, handle: &Handle) {
+        if let Ok(list) = handle.invites.lock()
+            && let Ok(v) = serde_json::to_string(&*list)
+        {
+            let _ = self.store.set_kv(&invites_key(&handle.config.id), &v);
+        }
+    }
+
+    async fn redeem_invite(self: &Arc<Self>, handle: &Arc<Handle>, code: &str, sender: &str) -> bool {
+        let _edit = self.edit_lock.lock().await;
+        if self.stopping() || self.restart_requested() || *self.stream_stop.borrow() {
+            return false;
+        }
+        let Ok(mut invites) = handle.invites.lock() else { return false };
+        let Some(at) = crate::requests::redemption(&invites, code, sender, relay_core::time::now_ms()) else {
+            return false;
+        };
+        let key = invites_key(&handle.config.id);
+        let store = |invites: &[crate::requests::Invite]| {
+            serde_json::to_string(invites).ok().is_some_and(|value| self.store.set_kv(&key, &value).is_ok())
+        };
+        let mut reserved = invites.clone();
+        reserved[at].redeeming = Some(sender.to_string());
+        if !store(&reserved) {
+            return false;
+        }
+        if let Err(err) = crate::manage::allow_invited_sender(&self.config, &handle.config.id, sender) {
+            if !store(&invites) {
+                *invites = reserved;
+            }
+            warn!("connector {}: could not add an invited sender: {}", handle.config.id, err.message());
+            return false;
+        }
+        *invites = reserved;
+        let mut consumed = invites.clone();
+        consumed.remove(at);
+        if store(&consumed) {
+            *invites = consumed;
+        }
+        drop(invites);
+        if let Ok(mut list) = handle.requests.lock() {
+            list.retain(|r| !(r.kind == "person" && r.id == sender));
+        }
+        self.save_requests(handle);
+        self.audit.write("relay-invite-used", json!({"connector": handle.config.id}));
+        let core = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let _edit = core.edit_lock.lock().await;
+            if !core.stopping() && !*core.stream_stop.borrow() {
+                core.request_restart();
+            }
+        });
+        true
+    }
+
+    /// After the grace time, leaves a group the owner has not allowed (if the connector can).
+    fn arm_leave(self: &Arc<Self>, handle: &Arc<Handle>, chat: String, first_seen: i64) {
+        let Some(grace) = auto_leave(&handle.config) else { return };
+        let wait = (first_seen + grace.as_millis() as i64 - relay_core::time::now_ms()).max(0) as u64;
+        let core = self.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + std::time::Duration::from_millis(wait);
+            while tokio::time::Instant::now() < until {
+                if core.stopping() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(wait.min(1000))).await;
+            }
+            loop {
+                if core.stopping() || handle.groups.allowed.contains(&chat) {
+                    return;
+                }
+                let pending = handle
+                    .requests
+                    .lock()
+                    .map(|l| l.iter().any(|r| r.kind == "group" && r.id == chat && !r.left))
+                    .unwrap_or(false);
+                let state = handle.snapshot();
+                if !pending || state.caps.leave_groups != Some(true) {
+                    return;
+                }
+                if state.status.state == ConnectorState::Connected {
+                    break;
+                }
+                // An overdue request can be restored while the connector is still reconnecting.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let _edit = core.edit_lock.lock().await;
+            if core.stopping() || core.restart_requested() || *core.stream_stop.borrow() {
+                return;
+            }
+            match handle.call(Command::LeaveGroup(relay_connector::LeaveGroup::new(chat.clone()))).await {
+                Ok(_) => {
+                    info!("connector {}: left a group the owner has not allowed", handle.config.id);
+                    if let Ok(mut l) = handle.requests.lock()
+                        && let Some(r) = l.iter_mut().find(|r| r.kind == "group" && r.id == chat)
+                    {
+                        r.left = true;
+                    }
+                    core.save_requests(&handle);
+                    core.audit.write("relay-group-left", json!({"connector": handle.config.id}));
+                    core.publish(json!({"type": "request", "connector": handle.config.id, "kind": "group"}));
+                }
+                Err(e) => warn!("connector {}: could not leave a group: {e}", handle.config.id),
+            }
+        });
+    }
+
+    /// Arms auto-leave again for groups still waiting (a restart dropped their timers).
+    pub fn rearm_leaves(self: &Arc<Self>) {
+        for handle in &self.handles {
+            let pending: Vec<(String, i64)> = handle
+                .requests
+                .lock()
+                .map(|l| {
+                    l.iter()
+                        .filter(|r| r.kind == "group" && !r.left)
+                        .map(|r| (r.id.clone(), r.first_seen))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (chat, first) in pending {
+                if !handle.groups.allowed.iter().any(|g| g == &chat) {
+                    self.arm_leave(handle, chat, first);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    #[test]
+    fn a_build_without_the_release_marker_is_local_and_names_its_program_only_locally() {
+        let local = super::build_info(true);
+        assert_eq!(local["official"], super::release().is_some());
+        assert_eq!(local["release"].as_str(), super::release());
+        assert!(
+            local["executable"]
+                .as_str()
+                .is_some_and(|p| p.contains("relay_server") || p.contains("relay-server"))
+        );
+        assert!(super::build_info(false).get("executable").is_none());
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::*;
+
+    fn conn(kind: &str, channel: &str, settings: serde_json::Value) -> ConnectorConfig {
+        ConnectorConfig {
+            id: "c".into(),
+            kind: kind.into(),
+            channel: channel.into(),
+            command: vec![],
+            settings,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn auto_leave_requires_explicit_opt_in() {
+        for (kind, channel) in
+            [("telegram", "telegram"), ("whatsapp-rust", "whatsapp"), ("external", "whatsapp")]
+        {
+            assert_eq!(auto_leave(&conn(kind, channel, json!({}))), None);
+            assert_eq!(auto_leave(&conn(kind, channel, json!({"autoLeave": false}))), None);
+            assert_eq!(
+                auto_leave(&conn(kind, channel, json!({"autoLeave": true}))),
+                Some(Duration::from_secs(600))
+            );
+        }
+        assert_eq!(auto_leave(&conn("external", "custom", json!({}))), None);
+        assert_eq!(
+            auto_leave(&conn("external", "custom", json!({"autoLeave": true, "autoLeaveMinutes": 3}))),
+            Some(Duration::from_secs(180))
+        );
     }
 }

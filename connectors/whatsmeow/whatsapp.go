@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -21,6 +22,9 @@ type whatsApp struct {
 	dbPath    string
 	pairPhone string
 	client    *whatsmeow.Client
+	// Group subjects already looked up (also "" for one that could not be).
+	names   map[types.JID]string
+	namesMu sync.Mutex
 }
 
 func newWhatsApp(dbPath, pairPhone string) *whatsApp {
@@ -67,7 +71,11 @@ func (w *whatsApp) start(ctx context.Context, c *connector) error {
 		case *events.Message:
 			c.enqueue(v)
 		case *events.Connected:
-			c.status("connected", "")
+			var account string
+			if jid := w.client.Store.ID; jid != nil && jid.Server == types.DefaultUserServer {
+				account = jid.User
+			}
+			c.connected(account)
 		case *events.Disconnected:
 			c.status("disconnected", "")
 		case *events.LoggedOut:
@@ -168,6 +176,34 @@ func (w *whatsApp) phoneOf(ctx context.Context, info types.MessageInfo) string {
 		}
 	}
 	return ""
+}
+
+func (w *whatsApp) groupName(ctx context.Context, chat types.JID) string {
+	w.namesMu.Lock()
+	name, ok := w.names[chat]
+	w.namesMu.Unlock()
+	if ok || w.client == nil {
+		return name
+	}
+	if info, err := w.client.GetGroupInfo(ctx, chat); err == nil {
+		name = info.Name
+	} else {
+		logf("warn", "could not read a group's name: %v", err)
+	}
+	w.namesMu.Lock()
+	if w.names == nil {
+		w.names = map[types.JID]string{}
+	}
+	w.names[chat] = name
+	w.namesMu.Unlock()
+	return name
+}
+
+func (w *whatsApp) leaveGroup(ctx context.Context, chat types.JID) error {
+	if w.client == nil {
+		return errNotConnected()
+	}
+	return w.client.LeaveGroup(ctx, chat)
 }
 
 func (w *whatsApp) ownJIDs() []types.JID {

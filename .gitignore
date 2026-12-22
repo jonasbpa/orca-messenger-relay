@@ -1,6 +1,9 @@
 # Rust build output
 target/
 
+# Orca plugin typings and shots (`orca plugin types`, `orca plugin shot`)
+/.orca/
+
 # Connector builds and dependencies
 node_modules/
 connectors/whatsmeow/whatsmeow-connector

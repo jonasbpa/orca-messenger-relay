@@ -26,7 +26,7 @@ type fakePlatform struct {
 func newFakePlatform() *fakePlatform { return &fakePlatform{} }
 
 func (f *fakePlatform) start(_ context.Context, c *connector) error {
-	c.status("connected", "conformance mode")
+	c.connected(fixtureBot)
 	return nil
 }
 func (f *fakePlatform) stop()           {}
@@ -62,6 +62,10 @@ func (f *fakePlatform) phoneOf(_ context.Context, info types.MessageInfo) string
 	}
 	return ""
 }
+
+func (f *fakePlatform) groupName(context.Context, types.JID) string { return "Fixture group" }
+
+func (f *fakePlatform) leaveGroup(context.Context, types.JID) error { return nil }
 
 func (f *fakePlatform) ownJIDs() []types.JID {
 	return []types.JID{{User: fixtureBot, Server: types.DefaultUserServer}}

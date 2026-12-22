@@ -37,15 +37,27 @@ type platform interface {
 	// phoneOf resolves a sender to a phone number (following LID addressing).
 	phoneOf(ctx context.Context, info types.MessageInfo) string
 	ownJIDs() []types.JID
+	// groupName is a group's subject ("" when unknown); looked up once per group.
+	groupName(ctx context.Context, chat types.JID) string
+	// leaveGroup makes the bot leave a group.
+	leaveGroup(ctx context.Context, chat types.JID) error
 }
 
 type connector struct {
-	relay    *peer
-	init     initializeParams
-	allowed  map[string]struct{}
-	platform platform
-	queue    chan *events.Message
-	wg       sync.WaitGroup
+	relay   *peer
+	init    initializeParams
+	allowed map[string]struct{}
+	groups  bool // settings.groups is mentions or all
+	// The same group policy the relay applies before forwarding.
+	everyGroupMessage bool
+	anyGroupSender    bool
+	allowedGroups     map[string]struct{}
+	platform          platform
+	queue             chan *events.Message
+	wg                sync.WaitGroup
+	// Groups last told to the relay as requests, and when.
+	groupsTold   map[string]time.Time
+	groupsToldMu sync.Mutex
 }
 
 func capabilities() map[string]any {
@@ -63,7 +75,103 @@ func capabilities() map[string]any {
 		"contacts":     map[string]any{"out": true, "in": true},
 		"pairing":      []string{"qr", "code"},
 		"readReceipts": true,
+		"groups":       true,
+		"strangers":    true,
+		"leaveGroups":  true,
 	}
+}
+
+// strangerParams is a `stranger` request (protocol 1.2): someone the connector does not forward.
+type strangerParams struct {
+	Chat       string     `json:"chat"`
+	Sender     string     `json:"sender"`
+	SenderName string     `json:"senderName,omitempty"`
+	Group      *groupInfo `json:"group,omitempty"`
+	Preview    string     `json:"preview,omitempty"`
+}
+
+type strangerResult struct {
+	Allowed bool   `json:"allowed"`
+	Reply   string `json:"reply,omitempty"`
+}
+
+// groupDue says whether to tell the relay about a group again (at most every ten minutes).
+func (c *connector) groupDue(chat string) bool {
+	c.groupsToldMu.Lock()
+	defer c.groupsToldMu.Unlock()
+	if c.groupsTold == nil {
+		c.groupsTold = map[string]time.Time{}
+	}
+	if at, ok := c.groupsTold[chat]; ok && time.Since(at) < 10*time.Minute {
+		return false
+	}
+	c.groupsTold[chat] = time.Now()
+	return true
+}
+
+// stranger tells the relay about someone it does not forward, and sends its reply when the
+// relay let them in (an invite code as their message).
+func (c *connector) stranger(ctx context.Context, evt *events.Message, phone string, drop dropReason) {
+	p := strangerParams{Chat: evt.Info.Chat.String(), Sender: phone, SenderName: evt.Info.PushName}
+	if drop == dropGroup {
+		if !c.groupDue(p.Chat) {
+			return
+		}
+		p.SenderName = ""
+		p.Group = &groupInfo{Name: c.platform.groupName(ctx, evt.Info.Chat)}
+	} else {
+		if phone == "" {
+			return
+		}
+		text, _ := extractText(evt.Message)
+		if r := []rune(text); len(r) > 200 {
+			text = string(r[:200])
+		}
+		p.Preview = text
+	}
+	var res strangerResult
+	if err := c.relay.call(ctx, "stranger", p, &res); err != nil {
+		return
+	}
+	if res.Allowed && res.Reply != "" {
+		_, _ = c.platform.send(ctx, evt.Info.Chat, textMessage(evt.Info.Chat, res.Reply, ""))
+	}
+}
+
+// listFrom reads a list setting: an array or a comma-separated string.
+func listFrom(settings map[string]any, key string) map[string]struct{} {
+	out := map[string]struct{}{}
+	add := func(s string) {
+		if s = strings.TrimSpace(s); s != "" {
+			out[s] = struct{}{}
+		}
+	}
+	switch v := settings[key].(type) {
+	case string:
+		for _, s := range strings.Split(v, ",") {
+			add(s)
+		}
+	case []any:
+		for _, s := range v {
+			if s, ok := s.(string); ok {
+				add(s)
+			}
+		}
+	}
+	return out
+}
+
+// wantsMedia says whether to download a message's media: always in private chats, and in
+// groups only for messages the relay can forward.
+func (c *connector) wantsMedia(m inboundMessage) bool {
+	if m.Group == nil {
+		return true
+	}
+	if _, ok := c.allowedGroups[m.Chat]; !ok {
+		return false
+	}
+	_, senderAllowed := c.allowed[m.Sender]
+	return c.groups && (c.anyGroupSender || senderAllowed) && (c.everyGroupMessage || m.Mentioned)
 }
 
 // allowedFrom reads settings.allowed: a list or a comma-separated string of phone numbers.
@@ -127,7 +235,7 @@ func (c *connector) handle(ctx context.Context, method string, raw json.RawMessa
 		return c.simulate(ctx, p.Fixture)
 	}
 	switch method {
-	case "send.text", "send.file", "send.sticker", "send.location", "send.contact", "edit", "delete", "react", "typing":
+	case "send.text", "send.file", "send.sticker", "send.location", "send.contact", "edit", "delete", "react", "typing", "group.leave":
 	case "send.poll":
 		return nil, errUnsupported("polls on whatsmeow")
 	case "media.download":
@@ -235,6 +343,17 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 	case "typing":
 		_ = c.platform.presence(ctx, chat, p.On)
 		return struct{}{}, nil
+	case "group.leave":
+		if chat.Server != types.GroupServer {
+			return nil, errInvalid("chat: a group")
+		}
+		if err := c.platform.leaveGroup(ctx, chat); err != nil {
+			return nil, err
+		}
+		c.groupsToldMu.Lock()
+		delete(c.groupsTold, chat.String())
+		c.groupsToldMu.Unlock()
+		return struct{}{}, nil
 	}
 	return nil, &rpcError{Code: codeNoMethod, Message: "method not found: " + method}
 }
@@ -254,6 +373,14 @@ func (c *connector) initialize(raw json.RawMessage) (any, error) {
 		c.init.BotName = "The bot"
 	}
 	c.allowed = allowedFrom(c.init.Settings)
+	switch settingString(c.init.Settings, "groups") {
+	case "all":
+		c.groups, c.everyGroupMessage = true, true
+	case "mentions":
+		c.groups = true
+	}
+	c.allowedGroups = listFrom(c.init.Settings, "allowedGroups")
+	c.anyGroupSender = settingString(c.init.Settings, "groupSenders") == "anyone"
 	if c.init.Conformance || os.Getenv("RELAY_CONFORMANCE") == "1" {
 		c.init.Conformance = true
 		c.platform = newFakePlatform()
@@ -296,6 +423,14 @@ func (c *connector) status(state, detail string) {
 	c.relay.notify("status", params)
 }
 
+func (c *connector) connected(account string) {
+	params := map[string]any{"state": "connected"}
+	if account != "" {
+		params["account"] = account
+	}
+	c.relay.notify("status", params)
+}
+
 // enqueue keeps messages in arrival order: one worker downloads and forwards them in turn.
 func (c *connector) enqueue(evt *events.Message) {
 	if c.queue != nil {
@@ -321,17 +456,24 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	phone := c.platform.phoneOf(ctx, evt.Info)
-	m, drop := mapMessage(evt, phone, c.allowed, c.platform.ownJIDs())
+	m, drop := mapMessage(evt, phone, c.allowed, c.platform.ownJIDs(), c.groups)
 	switch drop {
 	case dropNone:
 	case dropNotAllowed:
 		logf("warn", "ignored a message from a number that is not allowed")
 		c.relay.notify("audit", map[string]any{"event": "whatsapp-not-allowed"})
+		c.stranger(ctx, evt, phone, drop)
+		return false, nil
+	case dropGroup:
+		c.stranger(ctx, evt, phone, drop)
 		return false, nil
 	default:
 		return false, nil
 	}
-	if m.download != nil {
+	if m.msg.Group != nil {
+		m.msg.Group.Name = c.platform.groupName(ctx, evt.Info.Chat)
+	}
+	if m.download != nil && c.wantsMedia(m.msg) {
 		c.store(ctx, &m)
 	}
 	var res acceptResult
@@ -339,6 +481,13 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 	if err == nil && res.Accepted {
 		c.platform.markRead(ctx, evt.Info.ID, evt.Info.Chat, evt.Info.Sender)
 		return true, nil
+	}
+	if m.msg.Group != nil {
+		// Group chatter the relay does not forward is no failure: nothing to tell the group.
+		if err != nil {
+			logf("error", "deliver to the relay failed: %v", err)
+		}
+		return err == nil && res.Accepted, err
 	}
 	if err == nil {
 		err = errors.New("relay did not accept the message")

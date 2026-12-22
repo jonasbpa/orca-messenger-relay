@@ -16,6 +16,7 @@ use relay_store::{Store, StoredPoll, StoredQuestion};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::Global;
+#[cfg(test)]
 use crate::init::write_private;
 
 #[derive(Args)]
@@ -576,7 +577,7 @@ pub fn import_files(plan: &Plan, env: &Env) -> anyhow::Result<Imported> {
         let labels = plan.keep_labels && (bot != "bot" || relay != "relay");
         let state_dir = config_state_dir(&plan.to);
         let text = render_config(env, &state_dir, labels.then_some((bot.as_str(), relay.as_str())));
-        write_private(&staged_config, &text)?;
+        relay_server::private_file::replace(&staged_config, text.as_bytes())?;
         Ok(Imported { counts, bot, relay, labels })
     })();
     drop(old);

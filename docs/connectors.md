@@ -11,7 +11,7 @@ A program the relay starts as a child process and talks to over stdio (JSON-RPC 
 1. Read [connector-protocol.md](connector-protocol.md); the [JSON Schema](../schema/v1/) is the reference for every message. The Go ([`connectors/whatsmeow`](../connectors/whatsmeow)) and Node ([`connectors/baileys`](../connectors/baileys)) connectors are complete examples, each a few hundred lines: an RPC codec, a pure mapping from platform messages to `inbound`, the commands, and the conformance fixtures.
 2. Answer `initialize` with your capabilities. Advertise only what works; anything else must answer `unsupported`.
 3. Send `inbound` for allowed private messages and acknowledge them on the platform (read receipt, offset) only after the relay answered `{"accepted": true}`.
-4. Implement conformance mode (`"conformance": true` or `RELAY_CONFORMANCE=1`): no network, made-up ids, and `test.simulateInbound` running platform-native fixtures through your real mapping code.
+4. Implement conformance mode (`"conformance": true` or `RELAY_CONFORMANCE=1`): no network, made-up IDs, and `test.simulateInbound` running platform-native fixtures through your real mapping code.
 5. Run the suite until it passes:
 
    ```sh
@@ -32,7 +32,7 @@ command = ["signal-connector", "--flag"]   # next to orca-relay, on PATH, or a p
 allowed = ["+15551234567"]
 ```
 
-An external connector runs under the same OS account as the relay and receives its settings (secrets included): users must trust it like the relay itself. Lines on stdout are limited to 16 MiB. Rules that keep the relay safe: write only JSON-RPC on stdout (logs go to stderr, which the relay copies into its log, so never log pairing codes or secrets there); write received media only inside the `inboxDir` you were given; drop groups, broadcasts, your own echoes and senders outside `settings.allowed`; exit on EOF on stdin and within 5 seconds of `shutdown`. The relay restarts a connector that exits (1 s doubling to 60 s).
+An external connector runs under the same OS account as the relay and receives its settings (secrets included): users must trust it like the relay itself. Lines on stdout are limited to 16 MiB. Rules that keep the relay safe: write only JSON-RPC on stdout (logs go to stderr, which the relay copies into its log, so never log pairing codes or secrets there); write received media only inside the `inboxDir` you were given; drop groups, broadcasts, your own echoes and senders outside `settings.allowed` (with protocol 1.2, tell the relay about such senders and groups with `stranger` instead of forwarding them); exit on EOF on stdin and within 5 seconds of `shutdown`. The relay restarts a connector that exits (1 s doubling to 60 s).
 
 ## Built-in connector (Rust)
 

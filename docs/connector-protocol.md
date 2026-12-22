@@ -5,8 +5,8 @@ A connector links the relay to one messaging platform. Built-in connectors (Tele
 ## Transport
 
 - [JSON-RPC 2.0](https://www.jsonrpc.org/specification), one JSON object per line (UTF-8, `\n`), no batches.
-- The relay writes to the connector's **stdin** and reads its **stdout**. stdout carries protocol messages only: any other line is a protocol error. Logs go to **stderr**; the relay copies each line into its own log, tagged with the connector id.
-- Both sides send requests and notifications. Request ids are unique per sender (numbers or strings).
+- The relay writes to the connector's **stdin** and reads its **stdout**. stdout carries protocol messages only: any other line is a protocol error. Logs go to **stderr**; the relay copies each line into its own log, tagged with the connector ID.
+- Both sides send requests and notifications. Request IDs are unique per sender (numbers or strings).
 - Unknown fields are ignored on both sides. Optional fields may be left out or set to `null`.
 - Binary data never crosses the pipe. Files travel as absolute paths: received media goes into the `inboxDir` the relay gives at `initialize`, files to send are paths the relay checked.
 - EOF on stdin means the relay is gone: the connector exits.
@@ -26,7 +26,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 ```jsonc
 // relay → connector
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-  "protocol":"1.0",
+  "protocol":"1.3",
   "relay":{"version":"2.0.0"},
   "instance":"whatsapp",                         // connector id from the config
   "stateDir":"/abs/data/connectors/whatsapp",    // the connector's own files (session keys)
@@ -37,7 +37,7 @@ A connector that exits unexpectedly is restarted with backoff (1 s doubling to 6
 
 // connector → relay
 {"jsonrpc":"2.0","id":1,"result":{
-  "protocol":"1.0",
+  "protocol":"1.3",
   "connector":{"kind":"whatsmeow","platform":"whatsapp","version":"0.1.0"},
   "capabilities":{ /* see Capabilities */ }}}
 ```
@@ -63,7 +63,10 @@ Every field is optional; a missing capability means unsupported. The relay refus
   "contacts": {"out": true, "in": true},
   "questions": {"buttons": false, "polls": {"maxOptions": 10, "multi": true}, "forceReply": false},
   "pairing": ["qr", "code"],
-  "readReceipts": true
+  "readReceipts": true,
+  "groups": true,             // 1.1: forwards group messages when settings.groups is on
+  "strangers": true,          // 1.2: sends `stranger` instead of only dropping strangers
+  "leaveGroups": true         // 1.2: implements `group.leave`
 }
 ```
 
@@ -81,6 +84,7 @@ An allowed message from the owner. The connector answers nothing to the platform
   "chat":"15551234567@s.whatsapp.net",   // platform chat id, passed back unchanged on sends
   "sender":"15551234567",         // the id the allowlist checks (phone digits, user id)
   "senderName":"Alex",
+  "senderUsername":"alex",        // 1.2, optional: the sender's handle (Telegram username, no @)
   "ts":1765190400,                // epoch seconds
   "text":"see this",              // text or caption, "" when none
   "kind":"image",                 // text | image | audio | document | sticker | location | contact | unknown
@@ -91,12 +95,31 @@ An allowed message from the owner. The connector answers nothing to the platform
   "location":{"latitude":52.52,"longitude":13.405,"name":"Cafe","address":"Main St 1"},
   "contacts":[{"name":"Sam","phones":["+15550001111"],"vcard":"BEGIN:VCARD..."}],
   "edited":false,                 // true: the owner edited message `id`; text is the new text
-  "deleted":false}}               // true: the owner deleted message `id`
+  "deleted":false,                // true: the owner deleted message `id`
+  "group":{"name":"Team"},        // 1.1, groups only: `chat` is the group, `sender` the member
+  "mentioned":true}}              // 1.1, groups only: the bot was mentioned or replied to
 ```
 
 Media: either `path` (already written inside `inboxDir`), or `ref` (the relay calls `media.download` while the message waits in its batch), or `error` (why it could not be stored, e.g. `file is too large`, `video is not supported`). The relay forwards only paths inside the inbox.
 
-Only private chats with allowed senders are sent. Groups, broadcasts, statuses, the connector's own echoes and other bots are dropped by the connector; the relay checks the allowlist again.
+Only private chats with allowed senders are sent. Broadcasts, statuses, the connector's own echoes and other bots are dropped by the connector; the relay checks the allowlist again.
+
+**Groups (1.1).** A connector that advertises `groups` and has `settings.groups` set to `mentions` or `all` sends the messages of every group it is in, whoever wrote them, with `group` and `mentioned`: the relay applies `allowedGroups` and `groupSenders`, keeps a list of the groups it saw for the owner, and answers `{"accepted":false}` for what it does not forward (not an error: tell the group nothing). `mentioned` is true when the message names the bot (an @mention, or a reply to one of the bot's messages). Media of group messages the relay cannot forward need not be downloaded: a connector may skip it for groups outside `allowedGroups`, and, with `mentions`, for messages that do not mention the bot. A connector without `groups`, or with `settings.groups` off or missing, drops group messages as before.
+
+### `stranger` (request, 1.2)
+
+A connector that advertises `strangers` sends it when someone writes to the bot whom it does not forward: a sender not in `settings.allowed` (in a private chat), or a group message it drops (groups off, or the bot added to a group). The relay never forwards it to the bot; it keeps the sender or the group as a request the owner allows or ignores, and an invite code can let the sender in.
+
+```jsonc
+{"jsonrpc":"2.0","id":8,"method":"stranger","params":{
+  "chat":"7","sender":"7","senderName":"Ana","username":"ana",
+  "preview":"hello, can I use this?",   // at most 200 characters, untrusted
+  "start":"Kx2...",                     // Telegram: the payload of /start <payload>
+  "group":{"name":"Team"}}}             // a group: `chat` is the group
+→ {"jsonrpc":"2.0","id":8,"result":{"allowed":true,"reply":"Welcome! You can now write to Nova."}}
+```
+
+With `allowed`, the connector sends `reply` (if any) to `chat` and forwards the sender's next messages (the relay restarts the connector with the sender in `settings.allowed`). Otherwise it stays quiet, or says what it always said (Telegram: the sender's user ID). A connector account name for the owner goes in `initialize`'s `connector.account` (1.2: a Telegram `@username`, a WhatsApp number), which the relay uses to build invite links.
 
 ### `answer` (request)
 
@@ -116,14 +139,14 @@ The connector shows `toast` as the tap acknowledgement (Telegram `answerCallback
 
 ### Notifications
 
-- `status` `{state, detail?}`: `starting | pairing | connected | disconnected | loggedOut | error`.
+- `status` `{state, detail?, account?}`: `starting | pairing | connected | disconnected | loggedOut | error`. With protocol 1.3, include the optional `account` on `connected` if the identity becomes available after the handshake. For WhatsApp, use international phone digits from the paired account. Omit it if WhatsApp only supplies a linked identifier (LID) and its phone number is unavailable.
 - `pairing` `{kind: "qr" | "code", value, expiresAt?}`: shown by `orca-relay pair` and `GET /v1/connectors/{id}/pairing`.
 - `log` `{level: "error" | "warn" | "info" | "debug", message}`.
 - `audit` `{event, fields?}`: written to the relay's `audit.jsonl` (no message text ever).
 
 ## Relay → connector
 
-All requests; the result is `{}` unless shown. `chat` is the platform chat id from `inbound`.
+All requests; the result is `{}` unless shown. `chat` is the platform chat ID from `inbound`.
 
 | Method | Params | Result |
 | --- | --- | --- |
@@ -138,6 +161,7 @@ All requests; the result is `{}` unless shown. `chat` is the platform chat id fr
 | `react` | `chat, messageId, emoji` (`""` removes) | `{}` |
 | `typing` | `chat, on` | `{}` |
 | `media.download` | `chat, messageId, ref, mime, fileName?` | `{path}` |
+| `group.leave` (1.2, capability `leaveGroups`) | `chat` | `{}`: the bot leaves the group |
 | `health` | | `{connected, loggedIn, detail?}` |
 | `shutdown` | | `{}` |
 
@@ -162,11 +186,11 @@ JSON-RPC errors; `data.kind` says what happened:
 
 With `"conformance": true` in `initialize` (and `RELAY_CONFORMANCE=1` in the environment), the connector never touches the network:
 
-- sends succeed with made-up message ids, except a `path` that does not exist (`notFound`);
+- sends succeed with made-up message IDs, except a `path` that does not exist (`notFound`);
 - `status` goes to `connected` right after `initialized`;
 - it answers `test.simulateInbound {fixture}` by running a platform-native fixture through its own mapping code and sending the resulting `inbound`/`answer` requests (or nothing, for a fixture that must be dropped), then answers `{"emitted": n}` after the relay answered them.
 
-Fixtures every connector implements: `text`, `quote`, `voice`, `photo`, `document`, `unsupported` (a video), `notAllowed` (sender not in `settings.allowed`), `group`, and, for each advertised capability, `sticker`, `location`, `contact`, `edit`, `delete`, `buttonTap`, `pollVote`. A connector answers `unsupported` for a fixture its platform cannot produce. Fixture media is a few placeholder bytes written into `inboxDir`.
+Fixtures every connector implements: `text`, `quote`, `voice`, `photo`, `document`, `unsupported` (a video), `notAllowed` (sender not in `settings.allowed`; with `strangers` advertised, told to the relay as one `stranger` and not forwarded), `group` (dropped; with `groups` advertised, the suite also starts the connector with `settings.groups = "all"` and expects it forwarded with `group`), and, for each advertised capability, `sticker`, `location`, `contact`, `edit`, `delete`, `buttonTap`, `pollVote`. A connector answers `unsupported` for a fixture its platform cannot produce. Fixture media is a few placeholder bytes written into `inboxDir`.
 
 `orca-relay conformance --allowed <sender id> -- <command> [args...]` (or `--builtin <kind>` instead of the command) runs the suite: handshake and version negotiation, capability honesty (every advertised command succeeds, every other one answers `unsupported`), schema validation of every message, the fixtures above, file rules (inbox paths, `notFound`), idempotent `inbound`, `inbound` acknowledged only after the relay's answer, `shutdown` within 5 s, exit on EOF, and no non-JSON line on stdout.
 

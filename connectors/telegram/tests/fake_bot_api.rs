@@ -53,6 +53,9 @@ async fn method(
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(err));
         }
         "getFile" => json!({"file_id": params["file_id"], "file_path": "voice/file_7.oga", "file_size": 5}),
+        "getChat" if params["chat_id"] == 42 => {
+            json!({"id": 42, "type": "private", "first_name": "Ana", "last_name": "Lee", "username": "analee"})
+        }
         m if m.starts_with("send") => json!({"message_id": 500}),
         _ => json!(true),
     };
@@ -110,6 +113,12 @@ async fn talks_to_a_bot_api_server() {
     params.settings = json!({"token": "TEST:token", "apiUrl": url, "allowed": ["42"]});
     let connector = TelegramConnector::new();
     connector.start(ConnectorContext { params, events: sink, state: state.clone() }).await.unwrap();
+    assert_eq!(
+        connector.private_chat_profile("42").await,
+        Some((Some("Ana Lee".into()), Some("analee".into())))
+    );
+    assert_eq!(connector.private_chat_profile("7").await, None);
+    assert_eq!(connector.private_chat_profile("@analee").await, None);
 
     // The "relay": accept inbound messages, answer taps.
     let inbound = Arc::new(Mutex::new(Vec::new()));

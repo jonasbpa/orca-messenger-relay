@@ -26,6 +26,7 @@ A message is acknowledged to the platform only after it is in the buffer, and it
 | `connectors/whatsapp-rust` | Built-in WhatsApp connector (Rust, experimental) |
 | `connectors/whatsmeow` | External WhatsApp connector (Go) |
 | `connectors/baileys` | External WhatsApp connector (Node) |
+| `orca-plugin`, `orca-plugin.json` | Orca plugin (manifest at the root so Orca installs it from the repository): a sidebar panel per bot that shows and edits the relay's channels through the admin API (worker in TypeScript with no build step; the panel in Preact, bundled into `orca-plugin/panel/panel.js`) |
 | `schema/v1` | Generated JSON Schema of the protocol (checked in CI) |
 | `scripts` | Windows helpers kept from the first release (send, history, Orca terminal), the release lockfile sync, and the build and Linux check of the release archives |
 | `docs` | Setup guide, reference, protocol, connectors, migration, releasing |
@@ -42,4 +43,5 @@ A message is acknowledged to the platform only after it is in the buffer, and it
 | Connector protocol | [JSON-RPC 2.0](https://www.jsonrpc.org/specification) over stdio, schema from [schemars](https://github.com/GREsau/schemars), checked with [jsonschema](https://github.com/Stranger6667/jsonschema) |
 | Transcription | [ffmpeg](https://ffmpeg.org) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp) as child processes |
 | Command line | [clap](https://github.com/clap-rs/clap) |
+| Orca plugin | TypeScript worker (Orca's plugin API); panel in [Preact](https://preactjs.com), bundled with [esbuild](https://esbuild.github.io) |
 | Releases | [Release Please](https://github.com/googleapis/release-please), GitHub Actions, GHCR |

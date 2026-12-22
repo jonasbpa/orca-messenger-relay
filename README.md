@@ -57,7 +57,7 @@ orca-relay init --bot-name "<your bot>" --telegram-token "<token from BotFather>
 orca-relay run
 ```
 
-Message your new Telegram bot. It answers with your Telegram user id. `init` printed where it wrote `relay.toml`: put the id there, in `allowed = ["<your id>"]`.
+Message your new Telegram bot. It answers with your Telegram user ID. `init` printed where it wrote `relay.toml`: put the ID there, in `allowed = ["<your id>"]`.
 
 **3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Then stop the relay with Ctrl+C, check the setup and start it again:
 
@@ -68,8 +68,24 @@ orca-relay run
 
 The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp](docs/orca-setup.md#whatsapp), [starting at logon](docs/orca-setup.md#5-start-the-relay-at-logon-optional) and a [relay on another machine](docs/orca-setup.md#6-relay-on-another-machine-optional).
 
+## Orca plugin
+
+The **Messenger Relay** plugin runs and configures the relay from Orca. Its panel in the right sidebar follows the bot selected in the left sidebar:
+
+- **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256), and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
+- **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), the bot's webhook (pasted once from its automation's card), and relay-wide behavior. No secret is shown back after it is saved.
+- **Live:** the panel and a status bar item follow the relay's events.
+- **Tools for the bot:** the Orca plugin gives the bot `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
+
+```sh
+orca plugin install jonasbpa/orca-messenger-relay
+```
+
+[More about the plugin](orca-plugin/README.md)
+
 ## Features
 
+- **Groups:** optional, per channel: the bot takes part in the groups you allow, on every message or only when mentioned or replied to (Telegram and the whatsmeow connector).
 - **Telegram:** private chats with allowed users, inline-button questions with a recommended option and "answer all", native polls and forced replies.
 - **WhatsApp:** a linked secondary number, paired with a QR code or a pairing code from `orca-relay pair`.
 - **Files and more:** photos, documents, audio, stickers, locations, contacts, replies, reactions, typing, edits and deletes, where the platform allows. Anything a connector cannot do fails with a clear `unsupported` error. [What each channel supports](docs/reference.md#outbound-the-api)
@@ -90,7 +106,7 @@ The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp
 
 ## Security
 
-- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats. The connector checks the sender and the relay checks it again. Groups, broadcasts and statuses are dropped. Unknown Telegram users only get their own user id back.
+- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats, plus the groups you allow (`allowedGroups`, off by default). The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped. Unknown Telegram users only get their own user ID back.
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
 - **Files out.** On a local setup `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
 - **Messages are data.** The relay never acts on message content; it only forwards it.

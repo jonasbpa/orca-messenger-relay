@@ -73,6 +73,14 @@ pub struct StickerInfo {
     pub file_id: Option<String>,
 }
 
+/// The group a message was written in (`chatId` is the group's id).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// One inbound message as the webhook describes it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WebhookMessage {
@@ -96,6 +104,10 @@ pub struct WebhookMessage {
     pub edited: bool,
     pub deleted: bool,
     pub ts: String,
+    /// A group message (optional field, after schema 1).
+    pub group: Option<GroupInfo>,
+    /// A group message that mentions the bot or replies to it.
+    pub mentioned: bool,
 }
 
 /// What the bot receives: consecutive messages of a chat, debounced into one POST. The top
@@ -158,6 +170,16 @@ impl WebhookMessage {
         if let Some(c) = &self.contacts {
             map.serialize_entry("contacts", c)?;
         }
+        self.write_group(map)
+    }
+
+    fn write_group<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        if let Some(g) = &self.group {
+            map.serialize_entry("group", g)?;
+        }
+        if self.mentioned {
+            map.serialize_entry("mentioned", &true)?;
+        }
         Ok(())
     }
 }
@@ -212,6 +234,7 @@ impl Serialize for WebhookPayload {
                 map.serialize_entry("contacts", c)?;
             }
             map.serialize_entry("ts", &t.ts)?;
+            t.write_group(&mut map)?;
         }
         map.serialize_entry("messages", &self.messages)?;
         map.end()
@@ -223,7 +246,8 @@ impl Serialize for WebhookPayload {
 /// `fromName` and `ts` are the last message's; `text` and `transcript` join the non-blank ones
 /// with a newline; attachments, answers and contacts are concatenated in order; distinct media
 /// errors join with "; "; `replyTo`/`quoted` are the first quoting message's; `sticker` and
-/// `location` are the last message's that has one.
+/// `location` are the last message's that has one; `group` is the last message's and
+/// `mentioned` is set when any message mentions the bot.
 pub fn merge_messages(batch: Vec<WebhookMessage>) -> WebhookPayload {
     assert!(!batch.is_empty(), "merge_messages: empty batch");
     if batch.len() == 1 {
@@ -265,6 +289,8 @@ pub fn merge_messages(batch: Vec<WebhookMessage>) -> WebhookPayload {
         edited: false,
         deleted: false,
         ts: last.ts.clone(),
+        group: last.group.clone(),
+        mentioned: batch.iter().any(|m| m.mentioned),
     };
     WebhookPayload { top, messages: batch }
 }
@@ -310,6 +336,8 @@ pub fn to_payload(
         edited: message.edited,
         deleted: message.deleted,
         ts: iso_ms(message.ts.saturating_mul(1000)),
+        group: message.group.as_ref().map(|g| GroupInfo { name: g.name.clone() }),
+        mentioned: message.group.is_some() && message.mentioned,
         ..WebhookMessage::default()
     }
 }
@@ -505,6 +533,29 @@ mod tests {
         assert!(body.starts_with(
             r#"{"channel":"telegram","chatId":"42","from":"42","fromName":"Ana","messageId":"3","text":"first\nthird","transcript":"spoken","replyTo":"7","quoted":"#
         ));
+    }
+
+    #[test]
+    fn group_messages_carry_the_group_and_mentions_last() {
+        let mut a = msg("1", "@bot look");
+        a.group = Some(GroupInfo { name: Some("Team".into()) });
+        a.mentioned = true;
+        let mut b = msg("2", "this one");
+        b.group = Some(GroupInfo { name: Some("Team".into()) });
+        let one = serde_json::to_string(&merge_messages(vec![a.clone()])).unwrap();
+        assert!(
+            one.contains(
+                r#""ts":"2023-11-14T22:13:21.000Z","group":{"name":"Team"},"mentioned":true,"messages""#
+            ),
+            "{one}"
+        );
+        let both = serde_json::to_value(merge_messages(vec![a, b])).unwrap();
+        assert_eq!(both["group"]["name"], "Team");
+        assert_eq!(both["mentioned"], true);
+        assert!(both["messages"][1].get("mentioned").is_none());
+        // Private chats keep exactly the old body.
+        let private = serde_json::to_value(merge_messages(vec![msg("3", "hi")])).unwrap();
+        assert!(private.get("group").is_none() && private.get("mentioned").is_none());
     }
 
     #[test]

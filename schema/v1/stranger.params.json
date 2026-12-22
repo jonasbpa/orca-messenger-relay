@@ -1,0 +1,73 @@
+{
+  "$defs": {
+    "Group": {
+      "description": "The group a message was written in.",
+      "properties": {
+        "name": {
+          "description": "The group's name, when the platform gives it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "(1.2) `stranger` params: someone the connector does not forward (a sender not in\n`settings.allowed`, or a group message it drops) wrote to the bot. The relay keeps it as a\nrequest for the owner to allow or ignore; nothing reaches the bot.",
+  "properties": {
+    "chat": {
+      "description": "The chat: the sender's private chat, or the group.",
+      "type": "string"
+    },
+    "group": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Group"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Set for a group: the bot is in it (added, or a message there)."
+    },
+    "preview": {
+      "description": "The start of the message text, at most 200 characters. Untrusted.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sender": {
+      "description": "The sender (as `inbound.sender` would name them).",
+      "type": "string"
+    },
+    "senderName": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "start": {
+      "description": "Telegram: the payload of `/start <payload>` (a deep link `t.me/<bot>?start=<payload>`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "username": {
+      "description": "The sender's handle, when the platform has one (Telegram `username`, without `@`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "chat",
+    "sender"
+  ],
+  "title": "Stranger",
+  "type": "object"
+}

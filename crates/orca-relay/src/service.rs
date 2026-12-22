@@ -21,6 +21,42 @@ pub const TASK_NAME: &str = "Orca Messenger Relay";
 pub const UNIT_NAME: &str = "orca-relay.service";
 pub const AGENT_LABEL: &str = "io.github.jonasbpa.orca-relay";
 
+/// The names a service is registered under. Without an instance they are the ones every
+/// earlier release used; with one (the Orca plugin runs one relay per bot) they get a suffix.
+pub struct Names {
+    pub task: String,
+    pub unit: String,
+    pub label: String,
+}
+
+pub fn names(instance: Option<&str>) -> anyhow::Result<Names> {
+    match instance {
+        None => Ok(Names { task: TASK_NAME.into(), unit: UNIT_NAME.into(), label: AGENT_LABEL.into() }),
+        Some(i) => {
+            if i.is_empty()
+                || i.len() > 40
+                || !i.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                anyhow::bail!("--instance: 1-40 lowercase letters, digits or -");
+            }
+            Ok(Names {
+                task: format!("{TASK_NAME} ({i})"),
+                unit: format!("orca-relay-{i}.service"),
+                label: format!("{AGENT_LABEL}.{i}"),
+            })
+        }
+    }
+}
+
+#[derive(clap::Args)]
+pub struct ServiceArgs {
+    /// A named service, to run several relays (one per bot); without it, the single default one.
+    #[arg(long, global = true)]
+    pub instance: Option<String>,
+    #[command(subcommand)]
+    pub cmd: ServiceCmd,
+}
+
 #[derive(Subcommand)]
 pub enum ServiceCmd {
     /// Register the relay to start at logon.
@@ -169,7 +205,7 @@ pub fn systemd_unit(l: &Launch) -> String {
     )
 }
 
-pub fn launch_agent(l: &Launch) -> String {
+pub fn launch_agent(l: &Launch, label: &str) -> String {
     let args = std::iter::once(l.exe.display().to_string())
         .chain(l.args())
         .map(|a| format!("    <string>{}</string>\n", xml_escape(&a)))
@@ -180,7 +216,7 @@ pub fn launch_agent(l: &Launch) -> String {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>{AGENT_LABEL}</string>
+  <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
 {args}  </array>
@@ -199,6 +235,7 @@ pub fn launch_agent(l: &Launch) -> String {
 </plist>
 "#,
         workdir = xml_escape(&l.workdir.display().to_string()),
+        label = xml_escape(label),
     )
 }
 
@@ -241,14 +278,15 @@ fn launch(global: &Global) -> anyhow::Result<Launch> {
     })
 }
 
-pub async fn service(global: &Global, cmd: ServiceCmd) -> anyhow::Result<bool> {
-    match cmd {
-        ServiceCmd::Install { dry_run } => install(global, dry_run),
-        ServiceCmd::Uninstall { dry_run } => uninstall(dry_run),
-        ServiceCmd::Start => start(global).await,
-        ServiceCmd::Stop => stop(global).await,
-        ServiceCmd::Restart => Ok(stop(global).await? && start(global).await?),
-        ServiceCmd::Status => status(),
+pub async fn service(global: &Global, args: ServiceArgs) -> anyhow::Result<bool> {
+    let n = names(args.instance.as_deref())?;
+    match args.cmd {
+        ServiceCmd::Install { dry_run } => install(global, &n, dry_run),
+        ServiceCmd::Uninstall { dry_run } => uninstall(&n, dry_run),
+        ServiceCmd::Start => start(global, &n).await,
+        ServiceCmd::Stop => stop(global, &n).await,
+        ServiceCmd::Restart => Ok(stop(global, &n).await? && start(global, &n).await?),
+        ServiceCmd::Status => status(&n),
     }
 }
 
@@ -266,24 +304,24 @@ fn gui_domain() -> String {
     format!("gui/{uid}")
 }
 
-async fn start(global: &Global) -> anyhow::Result<bool> {
+async fn start(global: &Global, n: &Names) -> anyhow::Result<bool> {
     let ok = if cfg!(windows) {
-        run(Command::new("schtasks").args(["/Run", "/TN", TASK_NAME]), false)?
+        run(Command::new("schtasks").args(["/Run", "/TN", &n.task]), false)?
     } else if cfg!(target_os = "macos") {
-        let path = home()?.join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"));
+        let path = home()?.join("Library/LaunchAgents").join(format!("{}.plist", n.label));
         // Still loaded: kickstart it. Unloaded by `service stop` (bootout): bootstrap it again.
         let domain = gui_domain();
         let loaded = without_secrets_std(&mut Command::new("launchctl"))
-            .args(["print", &format!("{domain}/{AGENT_LABEL}")])
+            .args(["print", &format!("{domain}/{}", n.label)])
             .output()
             .is_ok_and(|o| o.status.success());
         if loaded {
-            run(Command::new("launchctl").args(["kickstart", &format!("{domain}/{AGENT_LABEL}")]), false)?
+            run(Command::new("launchctl").args(["kickstart", &format!("{domain}/{}", n.label)]), false)?
         } else {
             run(Command::new("launchctl").args(["bootstrap", &domain]).arg(&path), false)?
         }
     } else {
-        run(Command::new("systemctl").args(["--user", "start", UNIT_NAME]), false)?
+        run(Command::new("systemctl").args(["--user", "start", &n.unit]), false)?
     };
     if !ok {
         return Ok(false);
@@ -301,23 +339,75 @@ async fn start(global: &Global) -> anyhow::Result<bool> {
     }
 }
 
-async fn stop(global: &Global) -> anyhow::Result<bool> {
+async fn stop(global: &Global, n: &Names) -> anyhow::Result<bool> {
     if cfg!(windows) {
         // Ending the task ends its `conhost` only: orca-relay.exe keeps running (and holding the
         // port and the Telegram poll). Ask the relay itself to stop, as Ctrl+C would.
         let _ = without_secrets_std(&mut Command::new("schtasks"))
-            .args(["/End", "/TN", TASK_NAME])
+            .args(["/End", "/TN", &n.task])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
         return stop_through_api(global).await;
     }
     if cfg!(target_os = "macos") {
-        // `KeepAlive` would start it again after a plain kill.
-        let target = format!("{}/{AGENT_LABEL}", gui_domain());
-        return run(Command::new("launchctl").args(["bootout", &target]), false);
+        return mac_unload(n, false);
     }
-    run(Command::new("systemctl").args(["--user", "stop", UNIT_NAME]), false)
+    if !unit_known(n)? {
+        println!("the service is not registered");
+        return Ok(true);
+    }
+    run(Command::new("systemctl").args(["--user", "stop", &n.unit]), false)
+}
+
+/// What a read-only query prints; an error when it cannot say, so nothing is taken for absent.
+fn query(cmd: &mut Command) -> anyhow::Result<String> {
+    without_secrets_std(cmd);
+    let shown = format!("{:?}", cmd).replace('"', "");
+    let out = cmd.output().map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!("{shown} failed ({})", out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether systemd knows the unit (its file is there, or it still runs without one).
+fn unit_known(n: &Names) -> anyhow::Result<bool> {
+    let shown = query(Command::new("systemctl").args([
+        "--user",
+        "show",
+        "--property=LoadState,ActiveState",
+        &n.unit,
+    ]))?;
+    Ok(!unit_absent(&shown))
+}
+
+fn unit_absent(shown: &str) -> bool {
+    let is = |line: &str| shown.lines().any(|l| l.trim() == line);
+    is("LoadState=not-found") && is("ActiveState=inactive")
+}
+
+/// Whether Task Scheduler lists the task (`schtasks /Query /FO CSV /NH`: the name comes first).
+fn task_listed(csv: &str, task: &str) -> bool {
+    let row = format!("\"\\{task}\",").to_lowercase();
+    csv.lines().any(|l| l.trim_start().to_lowercase().starts_with(&row))
+}
+
+/// launchd exit 113 means that the named service is absent from the GUI domain.
+fn mac_unload(n: &Names, dry_run: bool) -> anyhow::Result<bool> {
+    let target = format!("{}/{}", gui_domain(), n.label);
+    let mut bootout = Command::new("launchctl");
+    bootout.args(["bootout", &target]);
+    if dry_run {
+        return run(&mut bootout, true);
+    }
+    let absent = || {
+        without_secrets_std(&mut Command::new("launchctl"))
+            .args(["print", &target])
+            .output()
+            .map(|status| status.status.code() == Some(113))
+    };
+    Ok(absent()? || run(&mut bootout, false)? || absent()?)
 }
 
 /// Where to reach the relay's API from this machine (a wildcard listen address via loopback).
@@ -391,7 +481,7 @@ async fn stop_through_api(global: &Global) -> anyhow::Result<bool> {
     }
 }
 
-fn install(global: &Global, dry_run: bool) -> anyhow::Result<bool> {
+fn install(global: &Global, n: &Names, dry_run: bool) -> anyhow::Result<bool> {
     let l = launch(global)?;
     if l.config.is_none() {
         println!(
@@ -402,7 +492,7 @@ fn install(global: &Global, dry_run: bool) -> anyhow::Result<bool> {
         let user = std::env::var("USERDOMAIN").map(|d| format!("{d}\\")).unwrap_or_default()
             + &std::env::var("USERNAME").unwrap_or_default();
         let xml = windows_task_xml(&l, &user);
-        let file = std::env::temp_dir().join("orca-relay-task.xml");
+        let file = std::env::temp_dir().join(format!("orca-relay-task-{}.xml", std::process::id()));
         if dry_run {
             println!("{xml}");
         } else {
@@ -412,20 +502,21 @@ fn install(global: &Global, dry_run: bool) -> anyhow::Result<bool> {
             std::fs::write(&file, bytes)?;
         }
         let ok = run(
-            Command::new("schtasks").args(["/Create", "/F", "/TN", TASK_NAME, "/XML"]).arg(&file),
+            Command::new("schtasks").args(["/Create", "/F", "/TN", &n.task, "/XML"]).arg(&file),
             dry_run,
         )?;
         let _ = std::fs::remove_file(&file);
         if ok && !dry_run {
             println!(
-                "registered the task \"{TASK_NAME}\"; it starts at the next logon (or: schtasks /Run /TN \"{TASK_NAME}\")"
+                "registered the task \"{t}\"; it starts at the next logon (or: schtasks /Run /TN \"{t}\")",
+                t = n.task
             );
         }
         return Ok(ok);
     }
     if cfg!(target_os = "macos") {
-        let path = home()?.join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"));
-        let plist = launch_agent(&l);
+        let path = home()?.join("Library/LaunchAgents").join(format!("{}.plist", n.label));
+        let plist = launch_agent(&l, &n.label);
         if dry_run {
             println!("would write {}:\n{plist}", path.display());
         } else {
@@ -439,7 +530,7 @@ fn install(global: &Global, dry_run: bool) -> anyhow::Result<bool> {
             .unwrap_or_default();
         return run(Command::new("launchctl").args(["bootstrap", &format!("gui/{uid}")]).arg(&path), dry_run);
     }
-    let path = home()?.join(".config/systemd/user").join(UNIT_NAME);
+    let path = home()?.join(".config/systemd/user").join(&n.unit);
     let unit = systemd_unit(&l);
     if dry_run {
         println!("would write {}:\n{unit}", path.display());
@@ -448,52 +539,59 @@ fn install(global: &Global, dry_run: bool) -> anyhow::Result<bool> {
         std::fs::write(&path, unit)?;
     }
     let ok = run(Command::new("systemctl").args(["--user", "daemon-reload"]), dry_run)?
-        && run(Command::new("systemctl").args(["--user", "enable", "--now", UNIT_NAME]), dry_run)?;
+        && run(Command::new("systemctl").args(["--user", "enable", "--now", &n.unit]), dry_run)?;
     if ok {
         println!("to start it at boot without logging in: loginctl enable-linger $USER");
     }
     Ok(ok)
 }
 
-fn uninstall(dry_run: bool) -> anyhow::Result<bool> {
+fn uninstall(n: &Names, dry_run: bool) -> anyhow::Result<bool> {
     if cfg!(windows) {
-        return run(Command::new("schtasks").args(["/Delete", "/F", "/TN", TASK_NAME]), dry_run);
+        if !dry_run
+            && !task_listed(&query(Command::new("schtasks").args(["/Query", "/FO", "CSV", "/NH"]))?, &n.task)
+        {
+            println!("the service is not registered");
+            return Ok(true);
+        }
+        return run(Command::new("schtasks").args(["/Delete", "/F", "/TN", &n.task]), dry_run);
     }
     if cfg!(target_os = "macos") {
-        let path = home()?.join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist"));
-        let uid = without_secrets_std(&mut Command::new("id"))
-            .arg("-u")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let ok =
-            run(Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{AGENT_LABEL}")]), dry_run)?;
-        if !dry_run {
-            let _ = std::fs::remove_file(&path);
+        let path = home()?.join("Library/LaunchAgents").join(format!("{}.plist", n.label));
+        let ok = mac_unload(n, dry_run)?;
+        if ok && !dry_run {
+            remove_registration(&path)?;
         }
         return Ok(ok);
     }
-    let ok = run(Command::new("systemctl").args(["--user", "disable", "--now", UNIT_NAME]), dry_run)?;
-    if !dry_run {
-        let _ = std::fs::remove_file(home()?.join(".config/systemd/user").join(UNIT_NAME));
-        let _ =
-            without_secrets_std(&mut Command::new("systemctl")).args(["--user", "daemon-reload"]).status();
+    let ok = (!dry_run && !unit_known(n)?)
+        || run(Command::new("systemctl").args(["--user", "disable", "--now", &n.unit]), dry_run)?;
+    if ok && !dry_run {
+        remove_registration(&home()?.join(".config/systemd/user").join(&n.unit))?;
+        return run(Command::new("systemctl").args(["--user", "daemon-reload"]), false);
     }
     Ok(ok)
 }
 
-fn status() -> anyhow::Result<bool> {
+fn remove_registration(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn status(n: &Names) -> anyhow::Result<bool> {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("schtasks");
-        c.args(["/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"]);
+        c.args(["/Query", "/TN", &n.task, "/V", "/FO", "LIST"]);
         c
     } else if cfg!(target_os = "macos") {
         let mut c = Command::new("launchctl");
-        c.args(["list", AGENT_LABEL]);
+        c.args(["list", &n.label]);
         c
     } else {
         let mut c = Command::new("systemctl");
-        c.args(["--user", "status", UNIT_NAME, "--no-pager"]);
+        c.args(["--user", "status", &n.unit, "--no-pager"]);
         c
     };
     run(&mut cmd, false)
@@ -525,7 +623,8 @@ token = \"0123456789abcdef0123456789abcdef\"
         .unwrap();
         let global = Global { config: Some(file.clone()), env_file: None, no_env_file: true };
         let config = setup::load(&global).unwrap().config;
-        let options = relay_server::RunOptions { factory: crate::factory(), legacy_telegram: None };
+        let options =
+            relay_server::RunOptions { factory: crate::factory(), legacy_telegram: None, discovery: None };
         let relay = tokio::spawn(relay_server::run(config, options, std::future::pending()));
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         assert!(wait_until(Duration::from_secs(10), || answers(addr)).await);
@@ -548,6 +647,19 @@ token = \"0123456789abcdef0123456789abcdef\"
     }
 
     #[test]
+    fn instances_get_their_own_names_and_the_default_keeps_the_old_ones() {
+        let d = names(None).unwrap();
+        assert_eq!((d.task.as_str(), d.unit.as_str()), (TASK_NAME, UNIT_NAME));
+        let i = names(Some("bot-nova")).unwrap();
+        assert_eq!(i.task, "Orca Messenger Relay (bot-nova)");
+        assert_eq!(i.unit, "orca-relay-bot-nova.service");
+        assert_eq!(i.label, "io.github.jonasbpa.orca-relay.bot-nova");
+        for bad in ["", "Bot", "a b", "x/y", &"a".repeat(41)] {
+            assert!(names(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn writes_a_systemd_user_unit() {
         let unit = systemd_unit(&launch());
         assert!(unit.contains("ExecStart=\"/opt/orca relay/orca-relay\" --config /home/u/.config/orca-relay/relay.toml --env-file /home/u/relay/.env run --log-file"));
@@ -557,7 +669,7 @@ token = \"0123456789abcdef0123456789abcdef\"
 
     #[test]
     fn writes_a_launch_agent() {
-        let plist = launch_agent(&launch());
+        let plist = launch_agent(&launch(), AGENT_LABEL);
         assert!(plist.contains("<string>/opt/orca relay/orca-relay</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains(AGENT_LABEL));
@@ -601,6 +713,19 @@ token = \"0123456789abcdef0123456789abcdef\"
             assert_eq!(spelled(Path::new("relay.toml"), &cwd), cwd.join("relay.toml"));
         }
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn tells_an_absent_registration_from_one_that_is_there() {
+        assert!(unit_absent("LoadState=not-found\nActiveState=inactive\n"));
+        // Its file is gone but it still runs: it has to be stopped.
+        assert!(!unit_absent("LoadState=not-found\nActiveState=active\n"));
+        assert!(!unit_absent("LoadState=loaded\nActiveState=inactive\n"));
+        assert!(!unit_absent(""));
+        let csv = "\"\\Other\",\"N/A\",\"Ready\"\r\n\"\\Orca Messenger Relay (bot-1)\",\"N/A\",\"Ready\"\r\n";
+        assert!(task_listed(csv, "Orca Messenger Relay (bot-1)"));
+        assert!(!task_listed(csv, "Orca Messenger Relay (bot-2)"));
+        assert!(!task_listed(csv, "Orca Messenger Relay"));
     }
 
     #[test]

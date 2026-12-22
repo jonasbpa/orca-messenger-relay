@@ -106,6 +106,7 @@ impl Relay {
         match method {
             "inbound" => Ok(json!({"accepted": true})),
             "answer" => Ok(json!({})),
+            "stranger" => Ok(json!({"allowed": false})),
             other => {
                 Err(ConnectorError::new(ErrorKind::MethodNotFound, format!("method not found: {other}")))
             }
@@ -238,6 +239,16 @@ impl Driver for BuiltinDriver {
                         tokio::spawn(async move {
                             let r = relay
                                 .serve("inbound", serde_json::to_value(&message).unwrap_or_default())
+                                .await;
+                            let _ = reply.send(r.and_then(|v| {
+                                serde_json::from_value(v).map_err(|e| ConnectorError::failed(e.to_string()))
+                            }));
+                        });
+                    }
+                    Event::Stranger { stranger, reply } => {
+                        tokio::spawn(async move {
+                            let r = relay
+                                .serve("stranger", serde_json::to_value(&stranger).unwrap_or_default())
                                 .await;
                             let _ = reply.send(r.and_then(|v| {
                                 serde_json::from_value(v).map_err(|e| ConnectorError::failed(e.to_string()))
@@ -457,6 +468,19 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
                 events.is_empty(),
                 format!("{} event(s)", events.len()),
             ),
+            (Expect::Stranger, Ok(_)) => {
+                let strangers: Vec<&Received> = got.iter().filter(|r| r.method == "stranger").collect();
+                report.check(
+                    format!("fixture {name}: told as a stranger, not forwarded"),
+                    events.is_empty() && strangers.len() == 1,
+                    format!("{} inbound, {} stranger", events.len(), strangers.len()),
+                );
+                if let Some(s) = strangers.first()
+                    && let Err(e) = validate(params_schema("stranger"), &s.params)
+                {
+                    report.check(format!("fixture {name}: stranger matches the schema"), false, e);
+                }
+            }
             (Expect::Answer, Ok(_)) => {
                 let ok = events.len() == 1 && events[0].method == "answer";
                 report.check(
@@ -627,6 +651,19 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     if caps.typing.is_some() {
         let _ = driver.request("typing", json!({"chat": chat, "on": false})).await;
     }
+    if caps.leave_groups == Some(true) {
+        let group = if parsed.connector.platform == "whatsapp" {
+            "120363000000000000@g.us"
+        } else {
+            "-1001234567890"
+        };
+        let leave = driver.request("group.leave", json!({"chat": group})).await;
+        report.check(
+            "group.leave (leaveGroups) succeeds",
+            leave.is_ok(),
+            leave.err().map(|e| e.to_string()).unwrap_or_default(),
+        );
+    }
     let unknown = driver.request("does.not.exist", json!({})).await;
     report.check(
         "unknown methods answer method-not-found",
@@ -675,6 +712,38 @@ pub async fn run(target: Target, allowed: Vec<String>) -> Report {
     );
     let (clean, detail) = stop_verdict(&driver.shutdown().await);
     report.check("shuts down within 5 s", clean, detail);
+
+    // 10. Groups (1.1): a connector that advertises them forwards a group message once
+    // `settings.groups` is on, marked with `group`.
+    if caps.groups == Some(true) {
+        let relay = Relay::default();
+        match new_driver(&target, relay.clone()).await {
+            Ok(mut d) => {
+                let mut params = init_params(&dir, PROTOCOL_VERSION, allowed.clone());
+                params.settings["groups"] = json!("all");
+                let started = d.initialize(params).await;
+                let result = d.request("test.simulateInbound", json!({"fixture": "group"})).await;
+                let got = relay.take();
+                let inbound: Vec<&Received> = got.iter().filter(|r| r.method == "inbound").collect();
+                let ok = started.is_ok()
+                    && result.is_ok()
+                    && inbound.len() == 1
+                    && inbound[0].params.get("group").is_some_and(Value::is_object);
+                report.check(
+                    "with groups on, a group message is forwarded with `group`",
+                    ok,
+                    format!("{} inbound event(s)", inbound.len()),
+                );
+                if let Some(m) = inbound.first()
+                    && let Err(e) = validate(params_schema("inbound"), &m.params)
+                {
+                    report.check("group inbound matches the schema", false, e);
+                }
+                let _ = d.shutdown().await;
+            }
+            Err(e) => report.check("connector starts with groups on", false, e),
+        }
+    }
     if let Target::Command(cmd) = &target
         && let Ok(mut d) = StdioDriver::spawn(cmd, Relay::default()).await
     {
@@ -706,6 +775,8 @@ type InboundCheck = fn(&Value, &Path) -> Result<(), String>;
 enum Expect {
     Inbound(InboundCheck),
     Dropped,
+    /// (1.2) Not forwarded, but told to the relay as a `stranger`.
+    Stranger,
     Answer,
     Unsupported,
 }
@@ -781,7 +852,7 @@ fn fixtures_for(caps: &Capabilities) -> Vec<(&'static str, Expect)> {
                 if v.pointer("/media/error").is_some() { Ok(()) } else { Err("expected media.error".into()) }
             }),
         ),
-        ("notAllowed", Expect::Dropped),
+        ("notAllowed", if caps.strangers == Some(true) { Expect::Stranger } else { Expect::Dropped }),
         ("group", Expect::Dropped),
         (
             "sticker",
