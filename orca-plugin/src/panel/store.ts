@@ -34,7 +34,8 @@ export type Bridge = {
   prefs?: { get(key: string): Promise<unknown>; set(key: string, value: string): Promise<void> }
 }
 
-export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
+/** `stays`: until dismissed, as errors do. */
+export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number; stays?: boolean }
 
 /** How a change that saves by itself is doing. */
 export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
@@ -97,6 +98,8 @@ export type State = {
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
+  /** The step the last attempt failed at and what is left, shown in the confirmation. */
+  removeError: string | null
   /** The confirmation to delete the downloaded programs is open. */
   confirmProgram: boolean
   keepWebhook: boolean
@@ -146,6 +149,7 @@ export function initial(): State {
     asked: false,
     invites: {},
     confirmRemove: false,
+    removeError: null,
     confirmProgram: false,
     keepWebhook: false,
     confirmWebhookId: null,
@@ -930,23 +934,49 @@ export class Store {
 
   /** Removes the relay the panel set up for this bot (after the owner confirmed). */
   askRemove(): void {
+    this.set({ confirmRemove: true, removeError: null, keepWebhook: false, removeHookId: this.boundHook() })
+  }
+
+  /** The relay's webhook as the confirmation names it; undefined when the relay cannot say (it is
+   *  stopped, or its webhook is not Orca's): the worker then looks it up. */
+  private boundHook(): string | null | undefined {
     const v = this.state.view
     const webhook = v?.focus === 'bot' && v.link ? v.relay?.webhook : undefined
-    const removeHookId = webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
-    this.set({ confirmRemove: true, keepWebhook: false, removeHookId })
+    return webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
   }
 
   async removeRelay(): Promise<boolean> {
     const bot = this.bot
     if (!bot) return false
     const { keepWebhook, removeHookId } = this.state
-    const ok = await this.act(
+    this.set({ removeError: null })
+    let removed = false
+    let notice: string | undefined
+    await this.act(
       'removeRelay',
-      () => this.bridge.request('relay.removeRelay', { botId: bot.id, keepWebhook, expectedHookId: removeHookId }, SLOW),
+      async () => {
+        const next = await this.bridge.request('relay.removeRelay', { botId: bot.id, keepWebhook, expectedHookId: removeHookId }, SLOW) as View & { notice?: string }
+        removed = true
+        notice = next.notice
+        return next
+      },
       `The relay was removed from ${bot.name}.`
     )
-    if (ok && this.bot?.id === bot.id) this.set({ confirmRemove: false, tab: 'home' })
-    return ok
+    if (this.bot?.id !== bot.id) return removed
+    if (removed) {
+      this.set({ confirmRemove: false, tab: 'home' })
+      if (notice) this.set({ toast: { tone: 'info', text: `The relay was removed from ${bot.name}. ${notice}`, at: Date.now(), stays: true } })
+      return true
+    }
+    // The confirmation stays open with the reason, over what the relay looks like now: some steps
+    // may be done, and the next press goes on from there.
+    this.set({ removeError: this.state.toast?.text ?? null, toast: null })
+    await this.refresh()
+    const v = this.state.view
+    if (v?.focus !== 'bot' || v.bot.id !== bot.id) return false
+    // Gone after all, such as when only the answer took too long.
+    this.set(v.link?.mode ? { removeHookId: this.boundHook() } : { confirmRemove: false })
+    return false
   }
 
   async deleteWebhook(): Promise<boolean> {

@@ -2,7 +2,7 @@
 import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
 import { shown } from './panel/logic'
-import { Store } from './panel/store'
+import { Store, type State } from './panel/store'
 import type { Connector, CustomInfo, Job, Review, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
@@ -515,4 +515,44 @@ test('panel preferences are kept per bot in the plugin storage', async () => {
   const bare = new Store({ request: async () => linked([]) })
   assert.equal(await bare.pref('model-folder', 'bot-1'), null)
   await bare.setPref('model-folder', 'bot-1', '/x')
+})
+
+test('removes a stopped relay with its webhook, without having to keep it first', async () => {
+  const stopped = { ...linked([]), link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'service', running: false }, relay: null } as View
+  const { s, asked } = store({ 'relay.view': () => stopped, 'relay.removeRelay': () => ({ focus: 'bot', bot, link: null, setup }) })
+  await s.refresh()
+  s.askRemove()
+  assert.equal(s.state.keepWebhook, false)
+  assert.ok(await s.removeRelay())
+  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { botId: 'bot-1', keepWebhook: false, expectedHookId: undefined }])
+  assert.ok(!s.state.confirmRemove)
+  assert.equal(s.state.toast?.text, 'The relay was removed from Nova.')
+})
+
+test('a removal that stops halfway keeps the confirmation open with the reason, and the next press goes on', async () => {
+  const running = linked([]) as Extract<View, { relay: unknown }>
+  running.relay!.webhook.orcaHookId = 'wh_A1b2C3d4E5f6G7h8'
+  let view: View = running
+  let fail = true
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.removeRelay': () => {
+      if (!fail) return { focus: 'bot', bot, link: null, setup, notice: 'Its webhook was left.' }
+      // It stopped before the step that failed: what the panel knew of the webhook is out of date.
+      view = { ...running, link: { ...running.link, running: false }, relay: null }
+      throw new Error('Could not delete the relay’s data: in use. Still there: data and settings.')
+    }
+  })
+  await s.refresh()
+  s.askRemove()
+  assert.ok(!(await s.removeRelay()))
+  assert.ok(s.state.confirmRemove)
+  assert.match(s.state.removeError ?? '', /Still there: data and settings/)
+  assert.equal(s.state.toast, null)
+  fail = false
+  assert.ok(await s.removeRelay())
+  assert.deepEqual(asked.filter(([n]) => n === 'relay.removeRelay').map(([, i]) => (i as { expectedHookId?: string }).expectedHookId), ['wh_A1b2C3d4E5f6G7h8', undefined])
+  // Why the webhook stayed is not a passing remark.
+  const toast = s.state.toast as State['toast']
+  assert.ok(toast?.stays && /left/.test(toast.text))
 })

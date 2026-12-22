@@ -1036,15 +1036,15 @@ function ConfirmRemove() {
         </label>
         <p class="muted small">
           {s.state.removeHookId === undefined
-            ? 'Start this bot’s relay to verify its webhook, or select Keep webhook.'
+            ? `If its webhook is one of ${name}’s in this Orca, removal also deletes that automation and its run history unless you keep it.`
             : 'Removal also deletes the bound webhook automation and its run history unless you keep it.'}
         </p>
+        {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
         <div class="row end">
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: false })}>
             Cancel
           </Button>
-          <Button icon="trash" variant="danger" busy="removeRelay"
-            disabled={!s.state.keepWebhook && s.state.removeHookId === undefined} onClick={() => s.removeRelay()}>
+          <Button icon="trash" variant="danger" busy="removeRelay" onClick={() => s.removeRelay()}>
             Remove relay
           </Button>
         </div>
