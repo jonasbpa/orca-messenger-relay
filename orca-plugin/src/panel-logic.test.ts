@@ -1,7 +1,7 @@
-// The panel's pure rules: which tab a connector is on, input checks, the webhook paste box.
+// The panel's pure rules: which tab a connector is on, input checks, the webhook fields.
 import { assert, test } from 'orca/testing'
 import { telegram } from './fake-relay'
-import { problemText, changes, checkGroup, checkId, checkPerson, checklist, classifyPaste, dirty, draftOf, health, newId, splitCommand, tabOf } from './panel/logic'
+import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkGroup, checkId, checkPerson, checklist, dirty, draftOf, health, newId, splitCommand, tabOf } from './panel/logic'
 import type { Connector } from './protocol'
 
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
@@ -29,13 +29,17 @@ test('checks people and groups the way the relay does', () => {
   assert.ok('error' in checkGroup('whatsapp', 'family'))
 })
 
-test('the paste box tells a webhook URL from a signing secret', () => {
-  assert.deepEqual(classifyPaste(' https://hooks.orca.example/abc?k=1 '), { kind: 'url', value: 'https://hooks.orca.example/abc?k=1' })
-  assert.deepEqual(classifyPaste('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'), { kind: 'secret', value: 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw' })
-  assert.equal(classifyPaste('whsec_short').kind, 'unknown')
-  assert.equal(classifyPaste('hello').kind, 'unknown')
-  assert.equal(classifyPaste('ftp://x').kind, 'unknown')
-  assert.deepEqual(classifyPaste('  '), { kind: 'unknown', reason: '' })
+test('the webhook URL and its signing secret are checked each on its own', () => {
+  assert.equal(webhookUrl(' https://hooks.orca.example/abc?k=1 '), 'https://hooks.orca.example/abc?k=1')
+  for (const bad of ['hello', 'ftp://x', '  ', 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw']) assert.equal(webhookUrl(bad), null)
+  assert.equal(secretProblem(' whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw '), null)
+  assert.equal(secretProblem(''), null)
+  assert.match(secretProblem('whsec_short')!, /cut short/)
+  assert.match(secretProblem('https://hooks.orca.example/abc')!, /starts with whsec_/)
+  assert.deepEqual(takeSecret('https://hooks.orca.example/abc\nwhsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw\n'),
+    { rest: 'https://hooks.orca.example/abc', secret: 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw' })
+  assert.deepEqual(takeSecret('whsec_one whsec_two'), { rest: '', secret: 'whsec_one' })
+  assert.deepEqual(takeSecret(' https://hooks.orca.example/abc '), { rest: 'https://hooks.orca.example/abc', secret: '' })
 })
 
 test('splits a command line, keeping quoted words whole', () => {

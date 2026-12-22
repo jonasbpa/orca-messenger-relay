@@ -113,27 +113,27 @@ export function checkGroup(channel: string, raw: string): { value: string } | { 
   return t ? { value: t } : { error: 'Type a group ID.' }
 }
 
-/** What a pasted text is, for the webhook's one paste box. */
-export type Pasted =
-  | { kind: 'url'; value: string }
-  | { kind: 'secret'; value: string }
-  | { kind: 'unknown'; reason: string }
-
-export function classifyPaste(raw: string): Pasted {
-  const t = raw.trim()
-  if (!t) return { kind: 'unknown', reason: '' }
-  if (/^whsec_[A-Za-z0-9+/=_-]{16,}$/.test(t)) return { kind: 'secret', value: t }
-  if (/^whsec_/.test(t)) return { kind: 'unknown', reason: 'That signing secret looks cut short. Copy it again.' }
-  let url: URL
+/** The webhook URL in a text, or null. */
+export function webhookUrl(raw: string): string | null {
   try {
-    url = new URL(t)
+    const url = new URL(raw.trim())
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : null
   } catch {
-    return { kind: 'unknown', reason: 'Paste the webhook URL (https://...) or its signing secret (whsec_...).' }
+    return null
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-    return { kind: 'unknown', reason: 'The webhook URL starts with https://.' }
-  }
-  return { kind: 'url', value: url.toString() }
+}
+
+/** Why a text is not a signing secret, or null when it is one (or there is nothing yet). */
+export function secretProblem(raw: string): string | null {
+  const t = raw.trim()
+  if (!t || /^whsec_[A-Za-z0-9+/=_-]{16,}$/.test(t)) return null
+  return t.startsWith('whsec_') ? 'That signing secret looks cut short. Copy it again.' : 'A signing secret starts with whsec_.'
+}
+
+/** Takes a signing secret out of a text pasted as the URL, so that field never keeps one. */
+export function takeSecret(raw: string): { rest: string; secret: string } {
+  const secrets = /whsec_[A-Za-z0-9+/=_-]*/g
+  return { rest: raw.replace(secrets, '').trim(), secret: raw.match(secrets)?.[0] ?? '' }
 }
 
 /** Splits a command line into words; "double" or 'single' quotes keep spaces in one word. */

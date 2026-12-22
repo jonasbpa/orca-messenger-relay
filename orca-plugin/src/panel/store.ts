@@ -6,11 +6,13 @@ import {
   checkGroup,
   checkId,
   checkPerson,
-  classifyPaste,
   draftOf,
   groupsSupported,
   newId,
+  secretProblem,
   splitCommand,
+  takeSecret,
+  webhookUrl,
   type Draft,
   type TabId
 } from './logic'
@@ -52,9 +54,11 @@ export type State = {
   setupMode: RelayMode
   remoteUrl: string
   remoteToken: string
-  /** The webhook paste box. */
-  paste: string
-  pasteNote: { tone: 'danger' | 'info'; text: string } | null
+  /** The webhook card's two fields, and what is wrong with each. */
+  urlPaste: string
+  urlNote: string | null
+  secretPaste: string
+  secretNote: string | null
   pendingWebhookUrl: string | null
   /** The webhook prompt was copied (this panel run). */
   asked: boolean
@@ -65,9 +69,9 @@ export type State = {
   keepWebhook: boolean
   removeHookId?: string | null
   confirmWebhookId: string | null
-  /** Replace was pressed on the saved signing secret: the paste box asks for the new one. */
+  /** Replace was pressed on the saved signing secret: its field asks for the new one. */
   replaceSecret: boolean
-  /** The saved webhook URL is being replaced: its paste box shows again. */
+  /** The saved webhook URL is being replaced: its field shows again. */
   replaceUrl: boolean
   /** The bot's webhooks in Orca, asked when the Settings tab opens. */
   hooks: { status: 'idle' | 'loading' | 'ready'; info: WebhookInfo | null }
@@ -98,8 +102,10 @@ export function initial(): State {
     setupMode: 'service',
     remoteUrl: 'http://127.0.0.1:7780',
     remoteToken: '',
-    paste: '',
-    pasteNote: null,
+    urlPaste: '',
+    urlNote: null,
+    secretPaste: '',
+    secretNote: null,
     pendingWebhookUrl: null,
     custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
     asked: false,
@@ -556,33 +562,53 @@ export class Store {
   }
 
   /** A new URL stays in this panel until the owner chooses how the relay should sign. */
-  async pasteWebhook(text: string): Promise<boolean> {
-    const p = classifyPaste(text)
-    if (p.kind === 'unknown') {
-      this.set({ paste: text, pasteNote: p.reason ? { tone: 'danger', text: p.reason } : null })
+  async pasteWebhookUrl(text: string): Promise<boolean> {
+    const { rest, secret } = takeSecret(text)
+    if (secret) this.set({ secretPaste: secret, secretNote: secretProblem(secret) })
+    const url = webhookUrl(rest)
+    if (!url) {
+      this.set({ urlPaste: rest, urlNote: rest ? 'The webhook URL starts with https://.' : null })
       return false
     }
-    if (p.kind === 'url') {
-      this.set({ pendingWebhookUrl: p.value, paste: '', pasteNote: null, toast: null })
-      return true
-    }
-    return this.activateWebhook(p.value)
+    this.set({ pendingWebhookUrl: url, urlPaste: '', urlNote: null, toast: null })
+    return this.state.secretPaste ? this.pasteSecret(this.state.secretPaste) : true
+  }
+
+  /** The secret saves at once, or waits in its field for the URL it belongs to. */
+  async pasteSecret(text: string): Promise<boolean> {
+    const secret = text.trim()
+    const problem = secretProblem(secret)
+    this.set({ secretPaste: secret, secretNote: problem })
+    if (!secret || problem) return false
+    const v = this.state.view
+    const configured = v?.focus === 'bot' && !!v.link && !!v.relay?.webhook.configured
+    if (!this.state.pendingWebhookUrl && (!configured || this.state.replaceUrl)) return true
+    return this.activateWebhook(secret)
   }
 
   async activateWebhook(signingKey: string): Promise<boolean> {
     const url = this.state.pendingWebhookUrl
     if (!url && !signingKey) return false
-    this.set({ paste: '', pasteNote: { tone: 'info', text: 'Saving webhook settings...' } })
     const botId = this.bot?.id
     const ok = await this.saveSettings(
       'webhook',
       { ...(url ? { webhookUrl: url } : {}), webhookSigningKey: signingKey },
       url ? 'Webhook URL saved.' : 'Signing secret saved: calls are signed now.'
     )
-    if (this.bot?.id === botId) {
-      this.set(ok ? { pendingWebhookUrl: null, replaceUrl: false, replaceSecret: false, pasteNote: null } : { pasteNote: null })
+    if (ok && this.bot?.id === botId) {
+      this.closeWebhookFields()
+      // The automation behind a new URL may be newer than the list step 1 shows: ask Orca again.
+      if (url) this.set({ hooks: { status: 'idle', info: this.state.hooks.info } })
     }
     return ok
+  }
+
+  /** Empties the webhook card's fields and drops a URL that is not saved yet. */
+  closeWebhookFields(open: { replaceUrl?: boolean; replaceSecret?: boolean } = {}): void {
+    this.set({
+      pendingWebhookUrl: null, urlPaste: '', urlNote: null, secretPaste: '', secretNote: null,
+      replaceUrl: false, replaceSecret: false, ...open
+    })
   }
 
   async loadWebhooks(): Promise<void> {

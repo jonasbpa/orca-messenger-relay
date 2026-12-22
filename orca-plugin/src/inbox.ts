@@ -27,8 +27,8 @@ export function webhookPrompt(botName: string): string {
     command,
     '',
     '3. Then tell me, step by step:',
-    `   - press Copy URL on the "${INBOX_NAME}" card in this chat (or in Orca: Settings > Bots > ${botName} > Webhooks), and paste it into the paste box on the Settings tab of the Messenger Relay panel;`,
-    `   - optional but recommended: on the same card open Key and signing secret, press Add… next to Signing secret (Change… if a secret is set), choose Orca makes one, and press Generate secret. Press Copy secret and paste it into the same paste box in the panel so the relay can sign its calls.`,
+    `   - press Copy URL on the "${INBOX_NAME}" card in this chat (or in Orca: Settings > Bots > ${botName} > Webhooks), and paste it into Webhook URL on the Settings tab of the Messenger Relay panel;`,
+    `   - optional but recommended: on the same card open Key and signing secret, press Add… next to Signing secret (Change… if a secret is set), choose Orca makes one, and press Generate secret. Press Copy secret and paste it into Signing secret on that tab so the relay can sign its calls.`,
     '',
     'Until the URL is in the panel, the relay keeps the messages it receives and delivers them once the webhook is set.'
   ].join('\n')

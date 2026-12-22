@@ -78,23 +78,48 @@ test('adds WhatsApp, then people and groups in one save; a wrong number is caugh
   ])
 })
 
+const SECRET = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
+
 test('a new webhook waits for signing mode and saves it in the same edit', async () => {
   const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.saveSettings': () => linked([]) })
   await s.refresh()
-  assert.ok(!(await s.pasteWebhook('just text')))
-  assert.equal(s.state.pasteNote?.tone, 'danger')
-  assert.ok(await s.pasteWebhook('https://hooks.example/abc'))
+  assert.ok(!(await s.pasteWebhookUrl('just text')))
+  assert.match(s.state.urlNote ?? '', /starts with https/)
+  assert.equal(s.state.secretNote, null)
+  assert.ok(await s.pasteWebhookUrl('https://hooks.example/abc'))
   assert.equal(asked.length, 1)
   assert.equal(await s.sendTest(), false)
-  assert.ok(await s.pasteWebhook('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'))
+  assert.ok(!(await s.pasteSecret('whsec_short')))
+  assert.match(s.state.secretNote ?? '', /cut short/)
+  assert.equal(s.state.urlNote, null)
+  assert.ok(await s.pasteSecret(SECRET))
   assert.deepEqual(asked.slice(1), [
-    ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/abc', webhookSigningKey: 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw' }]
+    ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/abc', webhookSigningKey: SECRET }]
   ])
-  assert.equal(s.state.paste, '')
+  assert.equal(s.state.secretPaste, '')
   assert.equal(s.state.pendingWebhookUrl, null)
-  assert.ok(await s.pasteWebhook('https://hooks.example/replacement'))
+  assert.equal(s.state.hooks.status, 'idle')
+  assert.ok(await s.pasteWebhookUrl('https://hooks.example/replacement'))
   assert.ok(await s.activateWebhook(''))
   assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/replacement', webhookSigningKey: '' }])
+})
+
+test('a secret pasted as the URL moves to its own field and waits there for the URL', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.saveSettings': () => linked([]) })
+  await s.refresh()
+  s.closeWebhookFields({ replaceUrl: true })
+  assert.ok(!(await s.pasteWebhookUrl(SECRET)))
+  assert.deepEqual([s.state.urlPaste, s.state.urlNote, s.state.secretPaste], ['', null, SECRET])
+  assert.ok(await s.pasteSecret(SECRET))
+  assert.equal(asked.length, 1)
+  s.closeWebhookFields()
+  assert.deepEqual([s.state.secretPaste, s.state.replaceUrl], ['', false])
+  s.closeWebhookFields({ replaceUrl: true })
+  assert.ok(await s.pasteWebhookUrl(`https://hooks.example/abc\n${SECRET}`))
+  assert.deepEqual(asked.slice(1), [
+    ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/abc', webhookSigningKey: SECRET }]
+  ])
+  assert.deepEqual([s.state.urlPaste, s.state.secretPaste, s.state.replaceUrl], ['', '', false])
 })
 
 test('a connector of your own: checked, then sent with its command line split', async () => {
@@ -187,7 +212,7 @@ test('delivery: a test message, the webhook prompt, and the signing secret Orca 
   assert.equal(copied[0].includes('Make a signing secret'), false)
   assert.equal('makeSecret' in s, false)
   s.set({ replaceSecret: true })
-  assert.ok(await s.pasteWebhook('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'))
+  assert.ok(await s.pasteSecret(SECRET))
   assert.equal(s.state.replaceSecret, false)
   assert.ok(await s.removeSecret())
   assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-1', webhookSigningKey: '' }])
