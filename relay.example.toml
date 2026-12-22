@@ -1,7 +1,7 @@
 # orca-relay configuration. `orca-relay init` writes a starting copy to the user config folder;
 # `orca-relay config check` prints the effective settings with secrets masked. RELAY_*
-# environment variables override everything here (see .env.example). Keep the real file
-# private: it holds tokens. Relative paths are relative to this file's folder.
+# environment variables override everything here (see .env.example). The real file
+# holds tokens. Relative paths are relative to this file's folder.
 
 bot_name = "The bot"
 state_dir = "data"           # database, inbox, logs, connector sessions
