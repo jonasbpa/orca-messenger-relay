@@ -413,12 +413,10 @@ class Relays {
       const notice = await removeManagedRelay({
         sys: deps.sys, botId, managed: m, configDir, dataDir, keepWebhook, expectedHookId,
         program: () => removalProgram(deps.sys, () => this.binary(m), async (bin) => !!(await binaryVersion(deps.sys, bin))),
-        runningWebhook: async () => {
-          const live = (await instances(deps.sys)).find((i) => i.orcaBotId === botId && samePath(i.configFile, m.configFile))
-          return live ? connectors(deps.sys.fetch, live.url, live.token).then(
-            // One too old to name its webhook: its settings do.
-            ({ webhook }) => webhook.configured && webhook.orcaHookId === undefined ? null : webhook, () => null) : null
-        },
+        webhookOf: (relay) => connectors(deps.sys.fetch, relay.url, relay.token).then(
+          // One too old to name its webhook: its settings do.
+          ({ webhook }) => webhook.configured && webhook.orcaHookId === undefined ? null : webhook, () => null),
+        otherConfigs: Object.entries(await this.managed()).filter(([id]) => id !== botId).map(([, other]) => other.configFile),
         stopChild: () => this.supervisor.stop(botId, 5000),
         save: (next) => setRecord(this.orca, MANAGED, botId, next)
       })
@@ -792,7 +790,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   const managedOf = async (botId: string, what: string) => {
     const m = (await relays.managed())[botId]
     if (!m) throw new RelayError(`Only a relay this panel set up can be ${what} here.`, 'conflict')
-    return m
+    if (what === 'removed') return m
+    // Using the relay again ends a removal that stopped halfway: what it settled no longer holds.
+    const { removal: _halfway, ...rest } = m
+    return rest
   }
 
   orca.panels.handle('relay.view', () => relays.view())

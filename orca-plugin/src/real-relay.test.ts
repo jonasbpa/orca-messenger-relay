@@ -27,6 +27,7 @@ function standInCli(sys: Sys, program: string): string[][] {
   sys.run = async (name, args, timeoutMs, env) => {
     if (name !== program) return run(name, args, timeoutMs, env)
     calls.push(args)
+    if (args[1] === 'show') return { code: 1, stdout: '{"ok":false,"error":{"message":"webhook_not_found"}}', stderr: '' }
     return { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [], hooks: [] } }), stderr: '' }
   }
   return calls

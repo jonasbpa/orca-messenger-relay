@@ -33,6 +33,8 @@ export type Managed = {
   botName?: string
   /** Stopped by the owner (not running is then expected, not a failure). */
   stopped?: boolean
+  /** What a removal that stopped halfway already settled (`deleted`: also when there was no webhook). */
+  removal?: { serviceRemoved?: boolean; webhook?: { deleted: true } | { notice: string } }
   /** Service setup was interrupted and must complete before Start can use it. */
   needsServiceInstall?: boolean
 }
@@ -456,7 +458,7 @@ async function configOwner(sys: Sys, bin: string, configFile: string) {
   const r = await sys.run(bin, ['--config', configFile, '--no-env-file', 'config', 'check'], 10000, managedEnv(sys))
   if (r.code !== 0) return null
   try {
-    return JSON.parse(r.stdout) as { orcaBotId?: string; stateDir?: string; api?: { listen?: string } }
+    return JSON.parse(r.stdout) as { orcaBotId?: string; stateDir?: string; api?: { listen?: string }; webhook?: { url?: string | null } }
   } catch {
     return null
   }
@@ -493,18 +495,20 @@ async function managedFolders(sys: Sys, m: Managed, hasConfig = true): Promise<{
 /**
  * That a relay about to be removed is this bot's. Its relay.toml says so (`text`; null: it is
  * gone, and then no relay can be using the folder), also when the program is gone or cannot load
- * the file.
+ * the file. Answers what the program says of the file, or null when it cannot say.
  */
-export async function managedRelayOwner(sys: Sys, bin: string | null, botId: string, m: Managed, text: string | null): Promise<void> {
+export async function managedRelayOwner(sys: Sys, bin: string | null, botId: string, m: Managed, text: string | null): ReturnType<typeof configOwner> {
   const { state } = await managedFolders(sys, m, text !== null)
-  if (text === null) return
-  const config = (bin ? await configOwner(sys, bin, m.configFile) : null) ?? {
+  if (text === null) return null
+  const loaded = bin ? await configOwner(sys, bin, m.configFile) : null
+  const config = loaded ?? {
     orcaBotId: /^\s*orca_bot_id\s*=\s*["']([^"'\\]+)["']/m.exec(text.split(/^\s*\[/m)[0])?.[1], stateDir: state
   }
   if (config.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
       comparablePath(sys, config.stateDir) !== comparablePath(sys, state)) {
     throw new RelayError('Could not verify that this managed relay belongs to the selected bot.', 'conflict')
   }
+  return loaded
 }
 
 /** Legacy records keep their original config, state, port, and service registration. */

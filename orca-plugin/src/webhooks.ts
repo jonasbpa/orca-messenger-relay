@@ -3,6 +3,7 @@
 // webhook itself, from the prompt the owner pastes into its chat (see inbox.ts).
 import type { WebhookHook, WebhookInfo } from './protocol'
 import { pathsOf, type Sys } from './system'
+import { isTable, parseToml } from './toml'
 
 /**
  * The worker's own runtime variables: a CLI started with them runs as that runtime (Node or Bun)
@@ -120,25 +121,41 @@ export async function deleteWebhook(sys: Sys, botId: string, hookId: string, che
   if (!removed.ok) throw new Error('Orca did not confirm deletion. Refresh the webhook status before retrying.')
 }
 
-/** The webhook a relay.toml names, for a relay that is not running to say. */
-export function webhookOfConfig(toml: string): { configured: boolean; orcaHookId: string | null } {
-  let section = ''
-  for (const line of toml.split(/\r?\n/)) {
-    const header = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line)
-    if (header) section = header[1]
-    const url = section === 'webhook' ? /^\s*url\s*=\s*["']([^"']+)["']/.exec(line)?.[1] : undefined
-    // Orca's copied URL ends in /hooks/<public hook ID>/<private key>.
-    if (url) return { configured: true, orcaHookId: /^https:\/\/connector\.orca\.dev\/hooks\/(wh_[A-Za-z0-9]{16})\/[^/]+$/.exec(url)?.[1] ?? null }
+/** The public ID in a webhook URL Orca copied (/hooks/<public hook ID>/<private key>), as the relay reads it. */
+function orcaHookId(address: string): string | null {
+  try {
+    const url = new URL(address)
+    const [root, hooks, id, key, ...more] = url.pathname.split('/')
+    return url.protocol === 'https:' && url.hostname === 'connector.orca.dev' && !url.port && !url.username && !url.password &&
+      root === '' && hooks === 'hooks' && /^wh_[A-Za-z0-9]{16}$/.test(id) && key && !more.length ? id : null
+  } catch {
+    return null
   }
-  return { configured: false, orcaHookId: null }
+}
+
+export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
+
+/** The webhook a relay.toml names, for a relay that is not running to say; null: it cannot be read. */
+export function webhookOfConfig(toml: string): BoundWebhook | null {
+  try {
+    const { webhook } = parseToml(toml)
+    if (webhook !== undefined && !isTable(webhook)) return null
+    const url = webhook?.url
+    if (url === undefined) return { configured: false, orcaHookId: null }
+    return typeof url === 'string' ? { configured: true, orcaHookId: orcaHookId(url) } : null
+  } catch {
+    return null
+  }
 }
 
 /**
- * The automation Orca deletes along with this bot's webhook. `gone`: Orca has no such webhook of
- * this bot; `shared`: it is not only for this webhook; `unsupported`: this Orca has no CLI for it.
+ * The automation Orca deletes along with this bot's webhook. `gone`: Orca has no such webhook;
+ * `foreign`: it is another bot's; `shared`: the automation is not only for this webhook;
+ * `unsupported`: this Orca has no CLI for it; `unconfirmed`: not this bot's, and Orca did not say
+ * whether it still has it.
  */
 export async function boundAutomation(sys: Sys, botId: string, hookId: string): Promise<
-  { state: 'found'; automationId: string } | { state: 'gone' | 'shared' | 'unsupported' }
+  { state: 'found'; automationId: string } | { state: 'gone' | 'foreign' | 'shared' | 'unsupported' | 'unconfirmed' }
 > {
   const r = await orcaCli(sys, ['webhooks', 'list', '--bot', botId], 20000)
   if (!r.ok) {
@@ -148,7 +165,11 @@ export async function boundAutomation(sys: Sys, botId: string, hookId: string): 
   const hooks = (r.result as { hooks?: unknown } | null)?.hooks
   if (!Array.isArray(hooks)) throw new Error('Orca did not list this bot’s webhooks.')
   const hook = (hooks as Record<string, unknown>[]).find((h) => h.hookId === hookId)
-  if (!hook) return { state: 'gone' }
+  if (!hook) {
+    // The list is this bot's only: Orca is asked for the webhook itself too.
+    const shown = await orcaCli(sys, ['webhooks', 'show', '--hook', hookId], 20000)
+    return { state: shown.ok ? JSON.stringify(shown.result ?? null).includes(hookId) ? 'foreign' : 'unconfirmed' : shown.error === 'webhook_not_found' ? 'gone' : 'unconfirmed' }
+  }
   const automationId = deletableAutomation(hook, botId)
   return automationId ? { state: 'found', automationId } : { state: 'shared' }
 }
