@@ -1,6 +1,6 @@
 {
   "name": "orca-relay-plugin-panel",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Builds the Messenger Relay plugin panel (Preact) into panel/panel.js",
   "license": "MIT",
