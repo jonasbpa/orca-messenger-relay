@@ -17,7 +17,20 @@ A connector links the relay to one messenger. The relay keeps everything that is
    The suite starts your program in conformance mode: no network, made-up message IDs, and `test.simulateInbound` running sample messages of your messenger through your real mapping code (`src/fake.js` in both examples).
 6. **Add it in Orca.** In the Messenger Relay panel of a relay on this computer, open **Custom** and press **Choose folder**. Nothing has run yet: the panel shows the name, the exact command and what is missing. Install the dependencies if it has any, tick that you trust it and press **Check and connect**. The panel runs the same checks, connects, and shows your login (a QR code or a code), settings, people and groups.
 
-While you work on it, turn the connector off and on to load your changes. When the manifest, the command, or a file the command names changes, the panel asks you to look at it again first.
+While you work on it, turn the connector off and on to load your changes. When a watched file changes, the panel asks you to look at the connector again before it runs.
+
+### What asks for a new review
+
+Your approval covers the command and the files it starts with:
+
+- `orca-connector.json`, and `package.json` next to it;
+- the program, when it is in the connector's folder;
+- the files the arguments name, also after `=` (`--import=./entry.js`) and without their extension (`node entry`);
+- for an argument that names a folder (`node .`, `python -m planes`): its `package.json` and the file `main` names, `index.*`, `__main__.*` and `__init__.*`.
+
+**Not watched:** other code in the folder, such as the files your entry file imports, installed packages (`node_modules`), and the runtime itself. They can change without a new review, so keep the folder where only you can write. The review lists the watched files under **Details**, and warns when the command does not say which file it starts (`npm start`). Name the file instead: `node src/main.js`.
+
+Don't name a file the connector writes to in the command: each change would ask for a new review. Keep those in `stateDir`.
 
 ## The manifest
 

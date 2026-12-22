@@ -3,10 +3,11 @@
 //!
 //! Looking at a folder starts nothing: the manifest is read and programs are only looked up.
 //! What the owner approves is a [`Review`]; its digest covers the manifest, the resolved
-//! program and arguments, and the connector's own files that the command names. The digest is
-//! kept in `relay.toml` (`approved`) and computed again before every start, so a changed
-//! manifest, command or program is never run without asking. The runtime (`node`) is pinned by
-//! its path, not its content: updating it in place asks nothing.
+//! program and arguments, and the connector's own files the command starts with
+//! ([`Watched`]). The digest is kept in `relay.toml` (`approved`) and computed again before
+//! every start, so a change in any of them is never run without asking. Other code in the folder
+//! and installed packages are not covered, and the review says so. The runtime (`node`) is pinned
+//! by its path, not its content: updating it in place asks nothing.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -60,6 +61,7 @@ pub struct InstallPlan {
 #[serde(rename_all = "camelCase")]
 pub struct Review {
     pub digest: String,
+    pub watched: Watched,
     pub folder: Option<PathBuf>,
     pub dir: PathBuf,
     pub manifest: Option<Manifest>,
@@ -116,6 +118,12 @@ fn stays_inside(path: &str) -> Result<(), Problem> {
 fn check_argument(folder: &Path, arg: &str) -> Result<(), Problem> {
     let value = if arg.starts_with('-') { arg.split_once('=').map(|(_, v)| v) } else { Some(arg) };
     let Some(value) = value.filter(|v| !v.is_empty()) else { return Ok(()) };
+    if value.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return Err(problem(
+            "manifest",
+            format!("{value}: name the file by its path in the folder, not as a URL"),
+        ));
+    }
     stays_inside(value)?;
     if folder.join(value).symlink_metadata().is_ok() {
         inside(folder, value)?;
@@ -180,33 +188,131 @@ fn read_manifest(folder: &Path) -> Result<Option<(Manifest, Vec<u8>)>, Problem> 
     Ok(Some((m, bytes)))
 }
 
-/// The digest of what `launch` runs now. The connector's own files that the command names are
-/// part of it; a runtime outside the folder is not.
-fn digest(launch: &Launch, manifest: Option<&[u8]>) -> Result<String, Problem> {
-    let missing = |p: &str| problem("missingProgram", format!("{p} is no longer there"));
+/// What a file the command starts with may be called when an argument leaves out its extension.
+const CODE: [&str; 20] = [
+    "js", "mjs", "cjs", "ts", "mts", "cts", "json", "node", "wasm", "py", "pyw", "rb", "php", "lua", "sh",
+    "ps1", "cmd", "bat", "exe", "jar",
+];
+
+/// The most of a `package.json` that is read for its `main`.
+const MAX_PACKAGE_BYTES: u64 = 1024 * 1024;
+
+/// The files an approval watches; see [`watched_files`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Watched {
+    /// Relative to the folder it runs in, with `/`; a full path when it is elsewhere.
+    pub files: Vec<String>,
+    /// Whether one of them is code the command starts with. `false` for commands such as
+    /// `npm start`, which say nowhere which file runs.
+    pub entry: bool,
+}
+
+/// The parts of an argument that may name a file: all of it, what follows `=`, and what is
+/// attached to a short option (`-r./entry.js`).
+fn named(arg: &str) -> impl Iterator<Item = &str> {
+    let whole = (!arg.starts_with('-')).then_some(arg);
+    let value = arg.split_once('=').map(|(_, v)| v);
+    let attached = (arg.starts_with('-') && !arg.starts_with("--")).then(|| arg.get(2..)).flatten();
+    [whole, value, attached].into_iter().flatten().filter(|v| !v.is_empty())
+}
+
+/// The files a program would load for `path`, as runtimes look them up: the file itself, the file
+/// without its extension, or the entry of a folder. `main` is off for what a `package.json` names,
+/// so that one cannot lead to the next.
+fn load(path: &Path, main: bool, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return;
+    }
+    let add = |base: &Path, name: &str, out: &mut Vec<PathBuf>| {
+        out.extend(CODE.iter().map(|ext| base.join(format!("{name}.{ext}"))).filter(|p| p.is_file()));
+    };
+    if let (Some(base), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        add(base, name, out);
+    }
+    if !path.is_dir() {
+        return;
+    }
+    for name in ["index", "__main__", "__init__"] {
+        add(path, name, out);
+    }
+    let package = path.join("package.json");
+    if main && package.is_file() {
+        let mut bytes = Vec::new();
+        let read =
+            std::fs::File::open(&package).and_then(|f| f.take(MAX_PACKAGE_BYTES).read_to_end(&mut bytes));
+        let json = read.ok().and_then(|_| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if let Some(entry) = json.as_ref().and_then(|j| j["main"].as_str()).filter(|m| !m.is_empty()) {
+            load(&path.join(entry), false, out);
+        }
+        out.push(package);
+    }
+}
+
+/// The connector's own files the command starts with: the program, unless it is a runtime outside
+/// the folder; the files its arguments name; and the folder's `package.json`, which decides how
+/// they load. What those files import, and installed packages, are not among them.
+fn watched_files(launch: &Launch) -> Result<Vec<PathBuf>, Problem> {
     let (program, args) =
         launch.command.split_first().ok_or_else(|| problem("manifest", "there is no command"))?;
-    let mut files = Vec::new();
-    let path = Path::new(program);
+    let mut found = Vec::new();
+    let program = Path::new(program);
     // Without a manifest the owner chose the program itself; with one, a program outside the
     // folder is a runtime.
-    if launch.folder.as_deref().is_none_or(|f| path.starts_with(f)) {
-        files.push((program.clone(), sha(path).map_err(|_| missing(program))?));
+    if launch.folder.as_deref().is_none_or(|f| program.starts_with(f)) {
+        found.push(program.to_path_buf());
     }
-    for arg in args {
-        let p = launch.dir.join(arg);
-        if p.is_file() {
-            files.push((arg.clone(), sha(&p).map_err(|_| missing(arg))?));
+    if let Some(package) = launch.folder.as_ref().map(|f| f.join("package.json")).filter(|p| p.is_file()) {
+        found.push(package);
+    }
+    for value in args.iter().flat_map(|a| named(a)) {
+        load(&launch.dir.join(value), true, &mut found);
+    }
+    let mut files = Vec::new();
+    for path in found {
+        let real = canonical(&path)
+            .map_err(|_| problem("missingProgram", format!("{} is no longer there", path.display())))?;
+        if launch.folder.as_ref().is_some_and(|f| !real.starts_with(f)) {
+            return Err(problem(
+                "manifest",
+                format!("{} leads out of the connector's folder", path.display()),
+            ));
         }
+        files.push(real);
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// The digest of what `launch` runs now, and the files it covers.
+fn fingerprint(launch: &Launch, manifest: Option<&[u8]>) -> Result<(String, Watched), Problem> {
+    let mut hashes = Vec::new();
+    let mut watched = Watched { files: Vec::new(), entry: false };
+    if manifest.is_some() {
+        watched.files.push(MANIFEST_FILE.into());
+    }
+    for path in watched_files(launch)? {
+        let hash = sha(&path)
+            .map_err(|_| problem("missingProgram", format!("{} could not be read", path.display())))?;
+        // Data such as a JSON file does not say which code runs.
+        watched.entry |= match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase) {
+            Some(ext) => ext == "dll" || (ext != "json" && CODE.contains(&ext.as_str())),
+            None => true,
+        } || launch.folder.is_none();
+        let shown = path.strip_prefix(&launch.dir).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        watched.files.push(shown);
+        hashes.push((path, hash));
     }
     let body = json!({
-        "v": 1,
+        "v": 2,
         "manifest": manifest.map(|m| hex(&Sha256::digest(m))),
         "dir": launch.dir,
         "command": launch.command,
-        "files": files,
+        "files": hashes,
     });
-    Ok(format!("sha256:{}", hex(&Sha256::digest(body.to_string().as_bytes()))))
+    Ok((format!("sha256:{}", hex(&Sha256::digest(body.to_string().as_bytes()))), watched))
 }
 
 /// Looks at a folder, or at a program chosen by itself, without starting anything.
@@ -238,8 +344,10 @@ pub fn review(path: &Path, args: &[String]) -> Result<Review, Problem> {
     }
     let command = std::iter::once(text(&real)?).chain(args.iter().cloned()).collect();
     let launch = Launch { command, dir: dir.clone(), folder: None, approved: None };
+    let (digest, watched) = fingerprint(&launch, None)?;
     Ok(Review {
-        digest: digest(&launch, None)?,
+        digest,
+        watched,
         folder: None,
         dir,
         manifest: None,
@@ -319,8 +427,10 @@ fn review_folder(folder: PathBuf, manifest: Manifest, bytes: &[u8]) -> Result<Re
         })
         .transpose()?;
     let launch = Launch { command, dir: folder.clone(), folder: Some(folder.clone()), approved: None };
+    let (digest, watched) = fingerprint(&launch, Some(bytes))?;
     Ok(Review {
-        digest: digest(&launch, Some(bytes))?,
+        digest,
+        watched,
         folder: Some(folder.clone()),
         dir: folder,
         manifest: Some(manifest),
@@ -408,7 +518,7 @@ impl Launch {
                 "The program that runs this connector is no longer where it was. Review the connector to find it again.",
             ));
         }
-        let now = digest(self, read.as_ref().map(|(_, b)| b.as_slice())).map_err(|_| changed())?;
+        let (now, _) = fingerprint(self, read.as_ref().map(|(_, b)| b.as_slice())).map_err(|_| changed())?;
         if &now != approved {
             return Err(changed());
         }
@@ -531,6 +641,95 @@ mod tests {
         assert_eq!(launch.verify().unwrap_err().code, "missingProgram");
     }
 
+    /// Reviews a folder whose command is a runtime outside it, as `node` is.
+    fn with_runtime(f: &Folder, args: &[&str]) -> Review {
+        let mut launch = review(&f.0, &[]).unwrap().launch();
+        let runtime = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        launch.command = std::iter::once(runtime).chain(args.iter().map(|a| a.to_string())).collect();
+        let bytes = std::fs::read(f.0.join(MANIFEST_FILE)).unwrap();
+        let (digest, watched) = fingerprint(&launch, Some(&bytes)).unwrap();
+        Review { digest, watched, command: launch.command, ..review(&f.0, &[]).unwrap() }
+    }
+
+    #[test]
+    fn the_files_a_command_starts_with_are_watched_however_it_names_them() {
+        let cases: [(&[&str], &[&str]); 9] = [
+            (&["src/main.js"], &["src/main.js"]),
+            (&["entry"], &["entry.mjs"]),
+            (&["--import=./entry.mjs", "src/main.js"], &["entry.mjs", "src/main.js"]),
+            (&["--import", "./entry.mjs", "src/main"], &["entry.mjs", "src/main.js"]),
+            (&["-r./entry.mjs", "src/main.js"], &["entry.mjs", "src/main.js"]),
+            (&["."], &["lib/start.js"]),
+            (&["pkg"], &["pkg/index.js", "pkg/package.json"]),
+            (&["-m", "planes"], &["planes/__init__.py", "planes/__main__.py"]),
+            (&["-mplanes"], &["planes/__init__.py", "planes/__main__.py"]),
+        ];
+        for (i, (args, expected)) in cases.into_iter().enumerate() {
+            let f = Folder::new(&format!("watched {i}"), json!({}));
+            for dir in ["lib", "pkg", "planes", "node_modules/dep"] {
+                std::fs::create_dir_all(f.0.join(dir)).unwrap();
+            }
+            for (file, text) in [
+                ("package.json", r#"{"main": "./lib/start"}"#),
+                ("pkg/package.json", "{}"),
+                ("entry.mjs", "1"),
+                ("lib/start.js", "1"),
+                ("pkg/index.js", "1"),
+                ("planes/__init__.py", "1"),
+                ("planes/__main__.py", "1"),
+                ("src/other.js", "1"),
+                ("node_modules/dep/index.js", "1"),
+            ] {
+                std::fs::write(f.0.join(file), text).unwrap();
+            }
+            let r = with_runtime(&f, args);
+            let mut all = vec![MANIFEST_FILE, "package.json"];
+            all.extend(expected);
+            let mut files = r.watched.files.clone();
+            all.sort_unstable();
+            files.sort_unstable();
+            assert_eq!(files, all, "{args:?}");
+            assert!(r.watched.entry, "{args:?}");
+            let launch = r.launch();
+            launch.verify().unwrap();
+            // Other code in the folder and installed packages do not ask again.
+            std::fs::write(f.0.join("src/other.js"), "2").unwrap();
+            std::fs::write(f.0.join("node_modules/dep/index.js"), "2").unwrap();
+            launch.verify().unwrap();
+            for file in &r.watched.files {
+                let path = f.0.join(file);
+                let before = std::fs::read(&path).unwrap();
+                std::fs::write(&path, [before.as_slice(), b" "].concat()).unwrap();
+                assert_eq!(launch.verify().unwrap_err().code, "needsReview", "{args:?}: {file}");
+                std::fs::write(&path, before).unwrap();
+                launch.verify().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_file_that_would_load_instead_asks_again() {
+        let f = Folder::new("instead", json!({}));
+        let launch = with_runtime(&f, &["src/main"]).launch();
+        launch.verify().unwrap();
+        std::fs::write(f.0.join("src/main.cjs"), "other").unwrap();
+        assert_eq!(launch.verify().unwrap_err().code, "needsReview");
+    }
+
+    #[test]
+    fn a_review_says_when_the_command_names_no_code() {
+        let f = Folder::new("no entry", json!({}));
+        std::fs::write(f.0.join("package.json"), r#"{"scripts": {"start": "node src/main.js"}}"#).unwrap();
+        std::fs::write(f.0.join("config.json"), "{}").unwrap();
+        assert!(!with_runtime(&f, &["start"]).watched.entry);
+        assert!(!with_runtime(&f, &["start", "--config=config.json"]).watched.entry);
+        // The program itself is code, in the folder or chosen alone.
+        assert!(review(&f.0, &[]).unwrap().watched.entry);
+        assert!(review(&f.0.join("tool.exe"), &["--flag".into()]).unwrap().watched.entry);
+        let shown = serde_json::to_value(with_runtime(&f, &["start"])).unwrap();
+        assert_eq!(shown["watched"], json!({"files": [MANIFEST_FILE, "package.json"], "entry": false}));
+    }
+
     #[test]
     fn a_runtime_is_pinned_by_path_and_may_update_in_place() {
         let f = Folder::new("runtime", json!({}));
@@ -538,7 +737,7 @@ mod tests {
         let mut r = review(&f.0, &[]).unwrap().launch();
         r.command[0] = runtime.0.join("tool.exe").to_string_lossy().into_owned();
         let bytes = std::fs::read(f.0.join(MANIFEST_FILE)).unwrap();
-        r.approved = Some(digest(&r, Some(&bytes)).unwrap());
+        r.approved = Some(fingerprint(&r, Some(&bytes)).unwrap().0);
         std::fs::write(runtime.0.join("tool.exe"), "a newer node").unwrap();
         r.verify().unwrap();
     }
@@ -566,6 +765,7 @@ mod tests {
             json!(["./tool.exe", "--config=../../x"]),
             json!(["./tool.exe", "..\\secret.js"]),
             json!(["./tool.exe", "/etc/passwd"]),
+            json!(["./tool.exe", "--import=file:///etc/passwd"]),
         ] {
             let f = Folder::new("escape", json!({ "command": command }));
             assert_eq!(review(&f.0, &[]).unwrap_err().code, "manifest", "{command}");
@@ -578,6 +778,10 @@ mod tests {
     #[test]
     fn links_out_of_the_folder_are_refused() {
         let f = Folder::new("links", json!({"command": ["./tool.exe", "linked.js"]}));
+        std::os::unix::fs::symlink("/etc/hosts", f.0.join("linked.js")).unwrap();
+        assert_eq!(review(&f.0, &[]).unwrap_err().code, "manifest");
+        // Also when only its lookup leads there.
+        let f = Folder::new("link-lookup", json!({"command": ["./tool.exe", "linked"]}));
         std::os::unix::fs::symlink("/etc/hosts", f.0.join("linked.js")).unwrap();
         assert_eq!(review(&f.0, &[]).unwrap_err().code, "manifest");
         let f = Folder::new("link-program", json!({"command": ["./sh"]}));
