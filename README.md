@@ -81,7 +81,7 @@ orca-relay run
 
 Message your new Telegram bot. It answers with your Telegram user ID. `init` printed where it wrote `relay.toml`: put the ID there, in `allowed = ["<your id>"]`.
 
-**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Without a webhook URL, a relay set up this way drops the messages it receives. Then stop the relay with Ctrl+C, check the setup and start it again:
+**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Until the URL is set, a relay set up by hand drops the messages it receives. Then stop the relay with Ctrl+C, check the setup and start it again:
 
 ```sh
 orca-relay doctor
@@ -105,7 +105,7 @@ Orca does not sandbox the plugin's worker: it runs with your user's access, so a
 
 ## Features
 
-- **Telegram:** private chats and groups, through a bot of your own from @BotFather.
+- **Telegram:** private chats and groups, through a bot of your own from [@BotFather](https://t.me/BotFather).
 - **WhatsApp:** private chats and groups, through a linked secondary number paired with a QR code or a pairing code.
 - **Groups:** off by default. The bot takes part only in the groups you allow, on every message or only when mentioned or replied to, and by default answers only the people you allow. [Group settings and limits](docs/reference.md#inbound-the-webhook)
 - **Questions (Telegram):** inline buttons with a recommended option and "answer all", native polls and forced replies, in private chats. The bot gets the answer as data in a webhook call. Every call has its own `eventId`, so several taps on one message can each start a run. [Answers to questions](docs/reference.md#answers-to-questions)
@@ -120,7 +120,7 @@ Orca does not sandbox the plugin's worker: it runs with your user's access, so a
 
 - WhatsApp has no buttons, polls or forced replies here; the bot asks in plain text.
 - In WhatsApp groups, the connector remembers who wrote only the latest 2,000 messages since it started. After a restart, a reply to an older group message goes out without the quote, and a reaction to one fails.
-- A Telegram bot sees every message of a group only with its privacy mode off (`/setprivacy` in @BotFather).
+- A Telegram bot sees every message of a group only with its privacy mode off (`/setprivacy` in [@BotFather](https://t.me/BotFather)).
 - The Baileys connector does not pass group messages on.
 - Files received on Telegram are limited to 20 MB, a Bot API limit.
 
@@ -149,7 +149,7 @@ Report vulnerabilities through the [private reporting process](SECURITY.md), not
 
 **Do I need a server or a public URL?** No. The relay can run on the computer where Orca runs. It has to reach Telegram or WhatsApp and the webhook URL Orca gives you.
 
-**Is the WhatsApp connection official?** No. Every WhatsApp connector here is an unofficial client on the linked-device protocol, which WhatsApp does not allow, and it can restrict or ban the account. Use a secondary number you can afford to lose.
+**Is the WhatsApp connection official?** No. Every WhatsApp connector here is an unofficial client on the linked-device protocol, which WhatsApp does not allow, and WhatsApp can restrict or ban the account. Use a secondary number you can afford to lose.
 
 **Where are my messages stored?** In a SQLite database and an inbox folder on the relay's machine. Nothing is pruned automatically, and nothing is encrypted on disk. Messages also pass through Telegram or WhatsApp and reach your bot, which has its own storage and model provider.
 
