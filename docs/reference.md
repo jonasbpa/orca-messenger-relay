@@ -59,6 +59,8 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 
 A group message reaches the bot as usual, with `chatId` the group, `from` the member, `group` and, when it applies, `mentioned`; answers sent to that `chatId` go to the group. With `mentions` the batch carries `mentioned: true` when any of its messages does. The relay remembers the groups it got messages from (allowed or not; never their text), which the [connector endpoints](#connector-settings-the-orca-plugin) list so the owner can allow one. Telegram bots see every group message only with privacy mode off (`/setprivacy` in @BotFather); otherwise only mentions, replies and commands. Buttons and polls are answered in private chats only.
 
+**Replies and reactions in WhatsApp groups** have to name who wrote the message, and the connector remembers that only for the latest 2,000 group messages since it started. After the relay or the WhatsApp connector restarts, a reply to an older group message goes out without the quote, and a reaction to one fails. Direct chats are not affected.
+
 `from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
 
 Bots must tolerate channels they do not know (a new connector) and fields they do not know.
