@@ -258,6 +258,11 @@ export function changes(c: Connector, d: Draft): Omit<ConnectorEdit, 'botId' | '
   }
 }
 
+/** Whether a draft holds any change, sent or not; typed text is none. */
+export function hasChanges(d: Draft): boolean {
+  return Object.keys(d.people).length > 0 || Object.keys(d.groups).length > 0 || d.groupMode !== undefined || d.anyone !== undefined
+}
+
 /** The draft without what `sent` already carried, unless the owner changed it again since. */
 export function without(d: Draft, sent: Draft): Draft {
   const left = (now: Record<string, boolean>, gone: Record<string, boolean>) =>

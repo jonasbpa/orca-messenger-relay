@@ -8,6 +8,7 @@ import {
   checkPerson,
   emptyDraft,
   groupsSupported,
+  hasChanges,
   newId,
   secretProblem,
   settingValue,
@@ -201,12 +202,14 @@ export class Store {
       if (lost) this.toast('danger', `The last change for ${lost} was not saved: another bot was selected.`)
       return
     }
-    // Drafts of connectors that are gone, or with nothing left to save or typed, drop.
+    // Drafts of connectors that are gone, or with nothing left to save or typed, drop. One being
+    // saved stays: this view may be from before the save, when an undo looks like no change.
     const drafts: Record<string, Draft> = {}
     const relay = next.focus === 'bot' && next.link ? next.relay : null
     for (const [id, d] of Object.entries(this.state.drafts)) {
       const c = relay?.connectors.find((x) => x.id === id)
-      if (c && (Object.keys(changes(c, d)).length > 0 || d.personInput || d.groupInput)) drafts[id] = d
+      if (this.saving.has(`${this.bot?.id}:${id}`)) drafts[id] = d
+      else if (c && (Object.keys(changes(c, d)).length > 0 || d.personInput || d.groupInput)) drafts[id] = d
     }
     this.set({ view: next, drafts })
   }
@@ -476,6 +479,17 @@ export class Store {
         const now = this.state.drafts[id]
         if (now) this.set({ drafts: { ...this.state.drafts, [id]: without(now, sent) } })
       }
+      const left = this.state.drafts[id]
+      if (left && this.bot?.id === bot.id) {
+        // Without the connector to compare with, a change still waiting could not be sent.
+        if (ok && !this.connector(id) && hasChanges(left)) {
+          ok = false
+          this.toast('danger', 'The last change was not saved: the relay did not show its channels.')
+        }
+        // What is left says what the relay already has; only typed text stays.
+        const { personInput, personError, groupInput, groupError } = left
+        this.set({ drafts: { ...this.state.drafts, [id]: { ...emptyDraft(), personInput, personError, groupInput, groupError } } })
+      }
     } finally {
       this.saving.delete(key)
     }
@@ -489,9 +503,13 @@ export class Store {
     try {
       const next = (await work()) as View
       if (this.bot?.id !== bot.id) return true
-      // Something newer was asked meanwhile, maybe before this was saved: ask again.
+      // Something newer was asked meanwhile, maybe before this was saved: ask again. The answer
+      // shows until then, so what comes next is never compared with a view from before the save.
       if (mine === this.request) this.show(next, mine)
-      else await this.refresh()
+      else {
+        this.set({ view: next })
+        await this.refresh()
+      }
       return true
     } catch (err) {
       this.toast('danger', this.bot?.id === bot.id ? message(err) : `A change for ${bot.name} was not saved: ${message(err)}`)

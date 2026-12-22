@@ -96,6 +96,79 @@ test('a refused change goes back to what the relay has', async () => {
   assert.equal(s.state.toast?.text, 'The relay refused: no')
 })
 
+test('an undo made while the first save is on its way is sent, whatever refreshes overlap', async () => {
+  for (const whileSaving of [true, false]) {
+    let allowed: string[] = []
+    const views: (() => void)[] = []
+    const saves: (() => void)[] = []
+    const settle = () => new Promise((done) => setTimeout(done, 5))
+    const { s, asked } = store({
+      // A view holds what the relay had when it was asked for, and is answered when the test says.
+      'relay.view': () => {
+        const then = linked([wa({ allowed })])
+        return new Promise((done) => views.push(() => done(then)))
+      },
+      'relay.saveConnector': (edit: { addAllowed?: string[]; removeAllowed?: string[] }) => new Promise((done) => saves.push(() => {
+        allowed = [...allowed.filter((x) => !edit.removeAllowed?.includes(x)), ...(edit.addAllowed ?? [])]
+        done(linked([wa({ allowed })]))
+      }))
+    })
+    const first = s.refresh()
+    views.shift()!()
+    await first
+    const c = s.connector('whatsapp')!
+    s.type(c, { personInput: '+1 555 010 0100' })
+    const saving = s.addPerson(c)
+    // The relay announces a change: one refresh from before the save, answered before or after it.
+    s.changed()
+    const old = views.shift()!
+    void s.removePerson(c, '15550100100')
+    if (whileSaving) {
+      old()
+      await settle()
+    }
+    saves.shift()!()
+    await settle()
+    // The refresh that follows the save is overtaken by yet another one, still unanswered.
+    s.changed()
+    if (!whileSaving) old()
+    views.shift()?.()
+    await settle()
+    saves.shift()?.()
+    for (let i = 0; i < 4; i++) {
+      for (const answer of views.splice(0)) answer()
+      await settle()
+    }
+    await saving
+    const sent = asked.filter(([n]) => n === 'relay.saveConnector').map(([, i]) => i)
+    assert.deepEqual(sent, [
+      { botId: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100'] },
+      { botId: 'bot-1', id: 'whatsapp', removeAllowed: ['15550100100'] }
+    ], `refresh answered ${whileSaving ? 'during' : 'after'} the save`)
+    assert.deepEqual(allowed, [])
+    assert.deepEqual(shown(s.connector('whatsapp')!, s.draft(s.connector('whatsapp')!)).allowed, [])
+    assert.deepEqual(s.draft(c).people, {}, 'nothing is left waiting')
+    assert.match(s.state.saves['whatsapp:people'], /^(saved|idle)$/)
+  }
+})
+
+test('an undo that can no longer be sent is not shown as saved', async () => {
+  let answer = () => {}
+  const { s } = store({
+    'relay.view': () => linked([wa()]),
+    'relay.saveConnector': () => new Promise((done) => { answer = () => done({ ...linked([]), relay: null, error: 'gone' }) })
+  })
+  await s.refresh()
+  const c = s.connector('whatsapp')!
+  s.type(c, { personInput: '+1 555 010 0100' })
+  const saving = s.addPerson(c)
+  void s.removePerson(c, '15550100100')
+  answer()
+  assert.ok(!(await saving))
+  assert.equal(s.state.saves['whatsapp:people'], 'error')
+  assert.match(s.state.toast?.text ?? '', /last change was not saved/)
+})
+
 test('a change belongs to the bot it was made for', async () => {
   let view = linked([wa()])
   let answer = () => {}
