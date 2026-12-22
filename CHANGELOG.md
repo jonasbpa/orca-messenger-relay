@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. From 0.2.0 on, entries are written by [Release Please](https://github.com/googleapis/release-please) from the [Conventional Commits](https://www.conventionalcommits.org/) on `main`.
 
+## [0.4.0](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.3.0...v0.4.0) (2026-12-22)
+
+
+### Features
+
+* add connectors of your own from the panel, with Baileys as the example ([#21](https://github.com/jonasbpa/orca-messenger-relay/issues/21)) ([8b51d2c](https://github.com/jonasbpa/orca-messenger-relay/commit/8b51d2c67b837c284a352525fbafa4159d62b90d))
+
+
+### Documentation
+
+* update the README and guides, lead with the Orca plugin and remove the migration guide ([#24](https://github.com/jonasbpa/orca-messenger-relay/issues/24)) ([834b0be](https://github.com/jonasbpa/orca-messenger-relay/commit/834b0be5c6eaefe60541d57e28760af2242050f1))
+
 ## [0.3.0](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.2.1...v0.3.0) (2026-12-22)
 
 

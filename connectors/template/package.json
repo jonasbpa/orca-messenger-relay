@@ -1,6 +1,6 @@
 {
   "name": "orca-relay-connector-template",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Starting point for a connector of your own for orca-relay",
   "license": "MIT",
