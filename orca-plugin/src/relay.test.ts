@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { ADMIN, fakeRelay } from './fake-relay'
-import { checkToken, connectors, RelayError, relayUrl, splitList, waitForRestart } from './relay'
+import { checkToken, connectors, RelayError, relayUrl, saveConnector, splitList, waitForRestart } from './relay'
 
 test('plain http only to this machine, https anywhere, an address only', () => {
   assert.equal(relayUrl(' http://127.0.0.1:7780/ '), 'http://127.0.0.1:7780')
@@ -44,4 +44,12 @@ test('an old relay without the endpoint is named as such', async () => {
   const old = (url: string, init?: RequestInit) =>
     url.endsWith('/v1/connectors') ? Promise.resolve(new Response('{"ok":false,"error":"not found"}', { status: 404 })) : relay.fetch(url, init)
   await assert.rejects(connectors(old, 'http://127.0.0.1:7780', ADMIN), /too old/)
+})
+
+test('an older relay that only takes whole lists gets them, from what it has now', async () => {
+  const relay = fakeRelay()
+  relay.old = true
+  const edit = { id: 'telegram', addAllowed: ['7'], removeAllowed: ['42'] }
+  assert.equal(await saveConnector(relay.fetch, 'http://127.0.0.1:7780', ADMIN, edit), false)
+  assert.deepEqual(relay.calls.at(-1)?.body, { allowed: ['7'] })
 })

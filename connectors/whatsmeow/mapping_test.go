@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -290,5 +294,57 @@ func TestGroupRepliesNameTheAuthor(t *testing.T) {
 	}
 	if len(c.authors.known) != maxAuthors || len(c.authors.order) != maxAuthors {
 		t.Fatalf("%d messages remembered", len(c.authors.known))
+	}
+}
+
+// Allowing someone restarts the connector: it still knows who wrote what.
+func TestGroupAuthorsSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	group := types.JID{User: "120363000000000000", Server: types.GroupServer}
+	member := types.JID{User: "99887755", Server: types.HiddenUserServer, Device: 3}
+	start := func() *connector {
+		c := &connector{}
+		raw := fmt.Sprintf(`{"protocol":"1.3","stateDir":%q,"inboxDir":%q,"conformance":true}`, dir, dir)
+		if _, err := c.handle(context.Background(), "initialize", []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := start()
+	c.authors.remember(group, "THEIRS", author{jid: member})
+	c.authors.remember(group, "OURS", author{jid: member, own: true})
+	path := filepath.Join(dir, authorsFile)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"chat":"1203`) // a crash in the middle of a line
+	_ = f.Close()
+
+	c = start()
+	if a, ok := c.authors.of(group, "THEIRS"); !ok || a.own || a.jid != member.ToNonAD() {
+		t.Fatalf("after a restart: %v %v", a, ok)
+	}
+	if a, ok := c.authors.of(group, "OURS"); !ok || !a.own {
+		t.Fatalf("the bot's own after a restart: %v %v", a, ok)
+	}
+	for i := range 2*maxAuthors + 50 {
+		c.authors.remember(group, fmt.Sprint(i), author{jid: member})
+	}
+	all, err := os.ReadFile(path)
+	if n := bytes.Count(all, []byte("\n")); err != nil || n > 2*maxAuthors {
+		t.Fatalf("the file has %d lines: %v", n, err)
+	}
+	if info, _ := os.Stat(path); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("others can read it: %v", info.Mode())
+	}
+	c = start()
+	if _, ok := c.authors.of(group, fmt.Sprint(2*maxAuthors+49)); !ok || len(c.authors.known) != maxAuthors {
+		t.Fatalf("%d messages after a restart", len(c.authors.known))
+	}
+	// Another account may be linked after a logout.
+	c.authors.forget()
+	if _, ok := start().authors.of(group, "100"); ok {
+		t.Fatal("a logout must forget them")
 	}
 }

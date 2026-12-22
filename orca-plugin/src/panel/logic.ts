@@ -1,6 +1,6 @@
 // What the panel decides without the DOM or the worker: which connectors belong to which tab,
 // input checks, and what a pasted text is. Unit-tested in panel-logic.test.ts.
-import type { Connector, ConnectorEdit, GroupMode, Preset, RelayInfo, TranscriptionInfo, View } from '../protocol'
+import type { Connector, ConnectorEdit, ConnectorSetting, GroupMode, IdField, Preset, RelayInfo, Review, TranscriptionInfo, View } from '../protocol'
 
 export type TabId = 'home' | 'telegram' | 'whatsapp' | 'custom' | 'service' | 'settings'
 export const TABS: { id: TabId; label: string }[] = [
@@ -22,6 +22,13 @@ export function tabOf(c: Connector): TabId {
   return 'custom'
 }
 
+/** What the owner calls a connector: its own name, the product's, or (added by hand) its ID. */
+export function titleOf(c: Connector): string {
+  if (c.preset === 'telegram') return 'Telegram'
+  if (tabOf(c) === 'whatsapp') return 'WhatsApp'
+  return c.name || c.id
+}
+
 export function connectorsOn(relay: RelayInfo | null, tab: TabId): Connector[] {
   return (relay?.connectors ?? []).filter((c) => tabOf(c) === tab)
 }
@@ -31,6 +38,8 @@ export type Health = { tone: 'ok' | 'warn' | 'bad' | 'off'; label: string }
 
 export function health(c: Connector): Health {
   if (!c.enabled) return { tone: 'off', label: 'Off' }
+  if (c.custom?.problem || c.problem?.code === 'needsReview') return { tone: 'bad', label: 'Needs review' }
+  if (c.problem?.code === 'settings') return { tone: 'warn', label: 'Not set up yet' }
   switch (c.state) {
     case 'connected':
       return { tone: 'ok', label: 'Connected' }
@@ -49,6 +58,8 @@ export function health(c: Connector): Health {
 
 /** A connector's problem, without the relay's "connector <id>: " prefix (the panel names it). */
 export function problemText(c: Connector): string {
+  if (c.custom?.problem) return c.custom.problem.message
+  if (c.problem) return c.problem.message
   const detail = (c.detail ?? '').trim()
   const prefix = `connector ${c.id}:`
   const text = detail.toLowerCase().startsWith(prefix.toLowerCase()) ? detail.slice(prefix.length).trim() : detail
@@ -84,9 +95,10 @@ export function splitEntries(text: string): string[] {
  * Checks someone to allow on a channel. Telegram: a user id (digits). WhatsApp: a phone number
  * with its country code, stored as digits. Returns the value to store, or why it is refused.
  */
-export function checkPerson(channel: string, raw: string): { value: string } | { error: string } {
+export function checkPerson(channel: string, raw: string, field?: IdField | null): { value: string } | { error: string } {
   const t = raw.trim()
   if (!t) return { error: 'Type an ID first.' }
+  if (field) return checkField(t, field)
   if (channel === 'telegram') {
     if (/^\d{1,20}$/.test(t)) return { value: t }
     if (t.startsWith('@')) return { error: 'Use the numeric user ID, not the @username: message the bot and it replies with your ID.' }
@@ -97,7 +109,15 @@ export function checkPerson(channel: string, raw: string): { value: string } | {
     if (/^[\d\s()+.-]+$/.test(t) && digits.length >= 6 && digits.length <= 20) return { value: digits }
     return { error: 'A phone number with its country code, like +1 555 010 0100.' }
   }
-  // Other channels: what the relay takes, 1 to 64 printable characters.
+  return checkField(t)
+}
+
+/** An ID of a connector of the owner's own: what the relay takes, 1 to 64 printable characters. */
+function checkField(t: string, field?: IdField | null): { value: string } | { error: string } {
+  if (field?.format === 'digits') {
+    const digits = t.replace(/\D/g, '')
+    return /^[\d\s()+.-]+$/.test(t) && digits.length > 0 && digits.length <= 40 ? { value: digits } : { error: 'Digits only; spaces, + and dashes are fine.' }
+  }
   return t.length <= 64 && !/[\u0000-\u001f\u007f]/.test(t) ? { value: t } : { error: 'At most 64 printable characters.' }
 }
 
@@ -162,54 +182,105 @@ export function splitCommand(line: string): string[] {
   return out
 }
 
-/** A connector id: letters, digits, - or _, as the relay accepts. */
-export function checkId(id: string, taken: readonly { id: string }[]): string | null {
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return 'Letters, digits, - or _ (up to 64).'
-  if (taken.some((c) => c.id.toLowerCase() === id.toLowerCase())) return 'Another channel has this ID.'
+/** A channel name, as the relay accepts: what bots name in replies. */
+export function checkChannel(channel: string, taken: readonly { channel: string }[]): string | null {
+  if (!/^[a-z0-9_-]{1,40}$/.test(channel)) return 'Lowercase letters, digits, - or _ (up to 40).'
+  if (taken.some((c) => c.channel === channel)) return 'Another connector uses this channel.'
   return null
 }
 
-/** The connector's form, as the panel edits it before saving. */
+/** What can change in a connector without a new review, said before it is approved. */
+export function unwatched(review: Pick<Review, 'watched'>): { tone: 'info' | 'warn'; text: string } {
+  return review.watched?.entry
+    ? { tone: 'info', text: 'Other code in the folder and installed packages can change without a new review.' }
+    : { tone: 'warn', text: 'The command does not say which file it starts. Code in the folder and installed packages can change without a new review.' }
+}
+
+/** A command as text to read, with quotes around the parts that need them. It is never run as text. */
+export function commandText(command: readonly string[]): string {
+  return command.map((a) => (/^[^\s"']+$/.test(a) ? a : `"${a.replaceAll('"', '\\"')}"`)).join(' ')
+}
+
+/** Checks a typed setting before it is saved: the value to send (null clears it) or what is wrong. */
+export function settingValue(setting: ConnectorSetting, raw: string): { value: string | number | null } | { error: string } {
+  const t = setting.type === 'text' || setting.type === 'secret' ? raw : raw.trim()
+  if (!t.trim()) return { value: null }
+  if (setting.type !== 'number') return { value: t }
+  const n = Number(t)
+  return Number.isFinite(n) ? { value: n } : { error: 'A number.' }
+}
+
+/** A setting that must be filled in before the connector can start. */
+export function missingSetting(setting: ConnectorSetting): boolean {
+  const empty = setting.type === 'secret' ? !setting.set : (setting.value ?? setting.default ?? '') === ''
+  return !!setting.required && empty
+}
+
+/**
+ * What the owner changed and the relay has not answered yet, over the connector as the relay
+ * shows it. People and groups are kept one by one (true: added, false: taken out), so somebody
+ * let in meanwhile stays in.
+ */
 export type Draft = {
-  allowed: string[]
+  people: Record<string, boolean>
+  groups: Record<string, boolean>
+  groupMode?: GroupMode
+  anyone?: boolean
   personInput: string
   personError: string | null
-  groupMode: GroupMode
-  groups: string[]
   groupInput: string
   groupError: string | null
-  anyone: boolean
 }
 
-export function draftOf(c: Connector): Draft {
+export const emptyDraft = (): Draft => ({ people: {}, groups: {}, personInput: '', personError: null, groupInput: '', groupError: null })
+
+const overlay = (list: readonly string[], marks: Record<string, boolean>) => [
+  ...list.filter((x) => marks[x] !== false),
+  ...Object.keys(marks).filter((x) => marks[x] && !list.includes(x))
+]
+
+/** The connector's people and groups as the panel shows them: saved, with the changes on top. */
+export function shown(c: Connector, d: Draft): { allowed: string[]; groups: string[]; groupMode: GroupMode; anyone: boolean } {
   return {
-    allowed: [...c.allowed],
-    personInput: '',
-    personError: null,
-    groupMode: c.groups.mode,
-    groups: [...c.groups.allowed],
-    groupInput: '',
-    groupError: null,
-    anyone: c.groups.senders === 'anyone'
+    allowed: overlay(c.allowed, d.people),
+    groups: overlay(c.groups.allowed, d.groups),
+    groupMode: d.groupMode ?? c.groups.mode,
+    anyone: d.anyone ?? c.groups.senders === 'anyone'
   }
 }
-
-const same = (a: readonly string[], b: readonly string[]) => a.join('\n') === b.join('\n')
 
 /** The fields a save sends: only what differs from the connector. */
 export function changes(c: Connector, d: Draft): Omit<ConnectorEdit, 'botId' | 'id'> {
-  const senders = d.anyone ? 'anyone' : 'allowed'
+  const picked = (marks: Record<string, boolean>, list: readonly string[], add: boolean) =>
+    Object.keys(marks).filter((x) => marks[x] === add && list.includes(x) !== add)
+  const some = (key: string, list: string[]) => (list.length ? { [key]: list } : {})
   const groups = groupsSupported(c)
   return {
-    ...(same(d.allowed, c.allowed) ? {} : { allowed: d.allowed }),
-    ...(groups && d.groupMode !== c.groups.mode ? { groups: d.groupMode } : {}),
-    ...(groups && !same(d.groups, c.groups.allowed) ? { allowedGroups: d.groups } : {}),
-    ...(groups && senders !== c.groups.senders ? { groupSenders: senders } : {})
+    ...some('addAllowed', picked(d.people, c.allowed, true)),
+    ...some('removeAllowed', picked(d.people, c.allowed, false)),
+    ...(groups && d.groupMode !== undefined && d.groupMode !== c.groups.mode ? { groups: d.groupMode } : {}),
+    ...some('addGroups', picked(d.groups, c.groups.allowed, true)),
+    ...some('removeGroups', picked(d.groups, c.groups.allowed, false)),
+    ...(groups && d.anyone !== undefined && d.anyone !== (c.groups.senders === 'anyone') ? { groupSenders: d.anyone ? 'anyone' : 'allowed' } : {})
   }
 }
 
-export function dirty(c: Connector, d: Draft | undefined): boolean {
-  return !!d && Object.keys(changes(c, d)).length > 0
+/** Whether a draft holds any change, sent or not; typed text is none. */
+export function hasChanges(d: Draft): boolean {
+  return Object.keys(d.people).length > 0 || Object.keys(d.groups).length > 0 || d.groupMode !== undefined || d.anyone !== undefined
+}
+
+/** The draft without what `sent` already carried, unless the owner changed it again since. */
+export function without(d: Draft, sent: Draft): Draft {
+  const left = (now: Record<string, boolean>, gone: Record<string, boolean>) =>
+    Object.fromEntries(Object.entries(now).filter(([k, v]) => gone[k] !== v))
+  return {
+    ...d,
+    people: left(d.people, sent.people),
+    groups: left(d.groups, sent.groups),
+    groupMode: d.groupMode === sent.groupMode ? undefined : d.groupMode,
+    anyone: d.anyone === sent.anyone ? undefined : d.anyone
+  }
 }
 
 const GROUP_PRESETS: readonly (Preset | null)[] = ['telegram', 'whatsmeow', 'whatsapp-rust']

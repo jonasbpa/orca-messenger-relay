@@ -130,7 +130,7 @@ Orca does not sandbox the plugin's worker: it runs with your user's access. It h
 | --- | --- | --- |
 | `telegram` | Telegram Bot API | Built in |
 | [`whatsmeow`](connectors/whatsmeow/README.md) | WhatsApp, recommended | Go program in the release archives |
-| [`baileys`](connectors/baileys/README.md) | WhatsApp, example connector | Node program, source in the releases |
+| [`baileys`](connectors/baileys/README.md) | WhatsApp, the example for a connector of your own | Node program, source in the releases |
 | `whatsapp-rust` | WhatsApp, experimental | Built into the release binaries |
 
 ## Security

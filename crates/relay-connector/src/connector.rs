@@ -91,8 +91,30 @@ pub enum Event {
     /// A (re)started connector finished its handshake: identity and current capabilities.
     Ready(InitializeResult),
     Pairing(Pairing),
+    /// The relay could not run the connector (never sent by the connector itself). Cleared by
+    /// the next good start.
+    Problem(Problem),
     Log(LogLine),
     Audit(AuditEvent),
+}
+
+/// Why the relay could not run an external connector.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct Problem {
+    /// `missingRuntime`, `dependencies`, `protocol`, `crashed`, `needsReview`...
+    pub code: String,
+    /// What to do about it, in the relay's words.
+    pub message: String,
+    /// The connector's own last words (untrusted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Problem {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { code: code.into(), message: message.into(), detail: None }
+    }
 }
 
 /// An event tagged with the connector instance that sent it.
@@ -164,6 +186,10 @@ impl EventSink {
 
     pub async fn pairing(&self, pairing: Pairing) {
         let _ = self.send(Event::Pairing(pairing)).await;
+    }
+
+    pub async fn problem(&self, problem: Problem) {
+        let _ = self.send(Event::Problem(problem)).await;
     }
 
     pub async fn log(&self, level: &str, message: impl Into<String>) {

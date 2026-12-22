@@ -1,8 +1,9 @@
 // The panel's actions against a stand-in worker: what each asks and what the panel then shows.
 import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
+import { shown } from './panel/logic'
 import { Store } from './panel/store'
-import type { Connector, Setup, View } from './protocol'
+import type { Connector, CustomInfo, Job, Review, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
 const setup: Setup = { binary: '/bin/orca-relay', binaryVersion: '0.3.0', version: '0.3.0', canInstall: true, candidates: [], own: { folder: '/data/bin', path: '/home/u/.local/bin/orca-relay', installed: true } }
@@ -27,7 +28,7 @@ function store(answers: Record<string, (input: never) => unknown>, bridge: { loc
       if (!a) throw new Error(`unexpected ${name}`)
       return a(input as never)
     }
-  })
+  }, () => new Promise((done) => setImmediate(done)))
   return { s, asked }
 }
 
@@ -50,7 +51,7 @@ test('sets a relay up: install, then create in the chosen mode', async () => {
   assert.equal(s.state.busy, null)
 })
 
-test('adds WhatsApp, then people and groups in one save; a wrong number is caught before', async () => {
+test('adds WhatsApp, then people and groups save by themselves; a wrong number is caught before', async () => {
   let view = linked([])
   const { s, asked } = store({
     'relay.view': () => view,
@@ -63,19 +64,131 @@ test('adds WhatsApp, then people and groups in one save; a wrong number is caugh
   assert.ok(await s.addWhatsApp())
   assert.deepEqual(asked[1], ['relay.saveConnector', { botId: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true, autoLeave: true }])
   const c = s.connector('whatsapp')!
-  s.edit(c, { personInput: 'not a number' })
-  s.addPerson(c)
+  s.type(c, { personInput: 'not a number' })
+  assert.ok(!(await s.addPerson(c)))
   assert.ok(s.draft(c).personError)
-  s.edit(c, { personInput: '+1 555 010 0100, +44 7700 900123' })
-  s.addPerson(c)
-  assert.deepEqual(s.draft(c).allowed, ['15550100100', '447700900123'])
-  s.edit(c, { groupMode: 'mentions' })
-  s.toggleGroup(c, '1203@g.us', true)
-  assert.ok(await s.saveDraft(c))
-  assert.deepEqual(asked.at(-1), [
-    'relay.saveConnector',
-    { botId: 'bot-1', id: 'whatsapp', allowed: ['15550100100', '447700900123'], groups: 'mentions', allowedGroups: ['1203@g.us'] }
+  assert.equal(asked.length, 2)
+  s.type(c, { personInput: '+1 555 010 0100, +44 7700 900123' })
+  // Adding saves at once; what changes while it is on its way goes in one more save.
+  const first = s.addPerson(c)
+  void s.setGroupMode(c, 'mentions')
+  void s.toggleGroup(c, '1203@g.us', true)
+  assert.deepEqual(shown(c, s.draft(c)).allowed, ['15550100100', '447700900123'])
+  assert.equal(s.state.busy, null, 'the rest of the panel stays usable')
+  assert.ok(await first)
+  assert.deepEqual(asked.slice(2).filter(([n]) => n === 'relay.saveConnector').map(([, i]) => i), [
+    { botId: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100', '447700900123'] },
+    { botId: 'bot-1', id: 'whatsapp', groups: 'mentions', addGroups: ['1203@g.us'] }
   ])
+  assert.deepEqual([s.state.saves['whatsapp:people'], s.state.saves['whatsapp:groups']], ['saved', 'saved'])
+})
+
+test('a refused change goes back to what the relay has', async () => {
+  const { s } = store({
+    'relay.view': () => linked([wa({ allowed: ['1555010'] })]),
+    'relay.saveConnector': () => { throw new Error('The relay refused: no') }
+  })
+  await s.refresh()
+  const c = s.connector('whatsapp')!
+  assert.ok(!(await s.removePerson(c, '1555010')))
+  assert.deepEqual(shown(c, s.draft(c)).allowed, ['1555010'])
+  assert.equal(s.state.saves['whatsapp:people'], 'error')
+  assert.equal(s.state.toast?.text, 'The relay refused: no')
+})
+
+test('an undo made while the first save is on its way is sent, whatever refreshes overlap', async () => {
+  for (const whileSaving of [true, false]) {
+    let allowed: string[] = []
+    const views: (() => void)[] = []
+    const saves: (() => void)[] = []
+    const settle = () => new Promise((done) => setTimeout(done, 5))
+    const { s, asked } = store({
+      // A view holds what the relay had when it was asked for, and is answered when the test says.
+      'relay.view': () => {
+        const then = linked([wa({ allowed })])
+        return new Promise((done) => views.push(() => done(then)))
+      },
+      'relay.saveConnector': (edit: { addAllowed?: string[]; removeAllowed?: string[] }) => new Promise((done) => saves.push(() => {
+        allowed = [...allowed.filter((x) => !edit.removeAllowed?.includes(x)), ...(edit.addAllowed ?? [])]
+        done(linked([wa({ allowed })]))
+      }))
+    })
+    const first = s.refresh()
+    views.shift()!()
+    await first
+    const c = s.connector('whatsapp')!
+    s.type(c, { personInput: '+1 555 010 0100' })
+    const saving = s.addPerson(c)
+    // The relay announces a change: one refresh from before the save, answered before or after it.
+    s.changed()
+    const old = views.shift()!
+    void s.removePerson(c, '15550100100')
+    if (whileSaving) {
+      old()
+      await settle()
+    }
+    saves.shift()!()
+    await settle()
+    // The refresh that follows the save is overtaken by yet another one, still unanswered.
+    s.changed()
+    if (!whileSaving) old()
+    views.shift()?.()
+    await settle()
+    saves.shift()?.()
+    for (let i = 0; i < 4; i++) {
+      for (const answer of views.splice(0)) answer()
+      await settle()
+    }
+    await saving
+    const sent = asked.filter(([n]) => n === 'relay.saveConnector').map(([, i]) => i)
+    assert.deepEqual(sent, [
+      { botId: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100'] },
+      { botId: 'bot-1', id: 'whatsapp', removeAllowed: ['15550100100'] }
+    ], `refresh answered ${whileSaving ? 'during' : 'after'} the save`)
+    assert.deepEqual(allowed, [])
+    assert.deepEqual(shown(s.connector('whatsapp')!, s.draft(s.connector('whatsapp')!)).allowed, [])
+    assert.deepEqual(s.draft(c).people, {}, 'nothing is left waiting')
+    assert.match(s.state.saves['whatsapp:people'], /^(saved|idle)$/)
+  }
+})
+
+test('an undo that can no longer be sent is not shown as saved', async () => {
+  let answer = () => {}
+  const { s } = store({
+    'relay.view': () => linked([wa()]),
+    'relay.saveConnector': () => new Promise((done) => { answer = () => done({ ...linked([]), relay: null, error: 'gone' }) })
+  })
+  await s.refresh()
+  const c = s.connector('whatsapp')!
+  s.type(c, { personInput: '+1 555 010 0100' })
+  const saving = s.addPerson(c)
+  void s.removePerson(c, '15550100100')
+  answer()
+  assert.ok(!(await saving))
+  assert.equal(s.state.saves['whatsapp:people'], 'error')
+  assert.match(s.state.toast?.text ?? '', /last change was not saved/)
+})
+
+test('a change belongs to the bot it was made for', async () => {
+  let view = linked([wa()])
+  let answer = () => {}
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.saveConnector': () => new Promise((done) => { answer = () => done(linked([wa()])) })
+  })
+  await s.refresh()
+  const c = s.connector('whatsapp')!
+  const saving = s.setGroupMode(c, 'all')
+  void s.setAnyone(c, true)
+  view = { ...linked([wa()]), bot: { id: 'bot-2', name: 'Other' } } as View
+  await s.refresh()
+  assert.match(s.state.toast?.text ?? '', /last change for Nova was not saved/)
+  answer()
+  await saving
+  // Nothing of the first bot shows on, or is sent to, the second.
+  assert.equal(s.bot?.id, 'bot-2')
+  assert.deepEqual(s.state.saves, {})
+  assert.equal(asked.filter(([n]) => n === 'relay.saveConnector').length, 1)
 })
 
 const SECRET = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
@@ -122,19 +235,90 @@ test('a secret pasted as the URL moves to its own field and waits there for the 
   assert.deepEqual([s.state.urlPaste, s.state.secretPaste, s.state.replaceUrl], ['', '', false])
 })
 
-test('a connector of your own: checked, then sent with its command line split', async () => {
-  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.saveConnector': () => linked([]) })
+const review: Review = {
+  digest: 'd1', watched: { files: ['orca-connector.json', 'src/main.js'], entry: true }, folder: '/c/planes', dir: '/c/planes', manifest: { name: 'Paper Planes' },
+  command: ['/usr/bin/node', 'src/main.js'], needs: [{ name: 'Node.js', path: '/usr/bin/node' }],
+  install: { command: ['/usr/bin/npx', 'pnpm', 'install'], found: true, done: false }
+}
+const job = (over: Partial<Job>): Job => ({ id: 'job-1', kind: 'check', review: 'd1', state: 'running', output: [], failed: [], checks: 0, ...over })
+
+test('a connector of your own: reviewed, trusted, installed, checked, then connected', async () => {
+  let checks = 0
+  const { s, asked } = store({
+    'relay.view': () => linked([]),
+    'relay.pickConnectorPath': () => ({ path: '/c/planes', supported: true }),
+    'relay.reviewConnector': () => ({ review, suggest: { id: 'planes', channel: 'planes' }, returning: false }),
+    'relay.startConnectorJob': ({ kind }: { kind: Job['kind'] }) => job({ kind }),
+    'relay.connectorJob': () => (++checks === 2 ? job({ state: 'failed', problem: { code: 'crashed', message: 'It stopped.' } }) : job({ state: 'done' })),
+    'relay.saveConnector': () => linked([])
+  })
   await s.refresh()
-  s.set({ custom: { open: true, id: 'signal', channel: 'Signal', command: '', allowed: '', error: null } })
-  assert.ok(!(await s.addCustom()))
-  assert.match(s.state.custom.error ?? '', /Command/)
-  s.set({ custom: { ...s.state.custom, command: 'node "C:\\\\my bridge\\\\main.js"', allowed: '+15550100' } })
-  assert.ok(await s.addCustom())
-  assert.deepEqual(asked.at(-1), [
-    'relay.saveConnector',
-    { botId: 'bot-1', id: 'signal', custom: { channel: 'signal', command: ['node', 'C:\\\\my bridge\\\\main.js'] }, allowed: ['+15550100'], enabled: true }
-  ])
-  assert.equal(s.state.custom.open, false)
+  await s.chooseConnector('folder')
+  assert.deepEqual(asked.at(-1), ['relay.reviewConnector', { botId: 'bot-1', path: '/c/planes', args: [] }])
+  assert.equal(s.state.adding.channel, 'planes')
+  // Nothing runs before the owner trusts it.
+  assert.ok(!(await s.runJob('install')))
+  assert.ok(!(await s.connect()))
+  assert.ok(!asked.some(([n]) => n === 'relay.startConnectorJob'))
+  s.adding({ trusted: true })
+  assert.ok(await s.runJob('install'))
+  assert.equal(s.state.adding.review?.install?.done, true)
+  assert.ok(!(await s.connect()), 'a failed check connects nothing')
+  assert.equal(s.state.adding.problem?.message, 'It stopped.')
+  assert.ok(!asked.some(([n]) => n === 'relay.saveConnector'))
+  assert.ok(await s.connect())
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'planes', review: 'd1', channel: 'planes', allowed: [], enabled: true, autoLeave: true }])
+  assert.equal(s.state.adding.review, null)
+})
+
+test('closing the review stops what it started', async () => {
+  const { s, asked } = store({
+    'relay.view': () => linked([]),
+    'relay.reviewConnector': () => ({ review, suggest: { id: 'planes', channel: 'planes' }, returning: false }),
+    'relay.startConnectorJob': () => job({}),
+    'relay.connectorJob': () => job({}),
+    'relay.cancelConnectorJob': () => job({ state: 'cancelled' })
+  })
+  await s.refresh()
+  await s.review('/c/planes')
+  s.adding({ trusted: true })
+  const running = s.runJob('check')
+  await new Promise((done) => setTimeout(done, 5))
+  s.stopAdding()
+  assert.ok(!(await running))
+  assert.ok(asked.some(([n]) => n === 'relay.cancelConnectorJob'))
+  assert.equal(s.state.adding.review, null)
+})
+
+test('a folder that cannot be used says why; a changed connector is approved again', async () => {
+  let answer: unknown = { problem: { code: 'manifest', message: 'orca-connector.json: name: is empty' } }
+  const c = telegram({ id: 'planes', channel: 'planes', preset: null, custom: { command: ['/bin/x', 'a b'], folder: null } as unknown as CustomInfo })
+  const { s, asked } = store({
+    'relay.view': () => linked([c]),
+    'relay.reviewConnector': () => answer,
+    'relay.startConnectorJob': () => job({ state: 'done' }),
+    'relay.saveConnector': () => linked([c])
+  })
+  await s.refresh()
+  assert.ok(!(await s.review('/c/planes')))
+  assert.match(s.state.adding.problem?.message ?? '', /name: is empty/)
+  answer = { review: { ...review, install: null }, suggest: { id: 'planes-2', channel: 'planes-2' }, returning: true }
+  assert.ok(await s.reviewAgain(c))
+  assert.deepEqual(asked.at(-1), ['relay.reviewConnector', { botId: 'bot-1', path: '/bin/x', args: ['a b'] }])
+  s.adding({ trusted: true })
+  assert.ok(await s.connect())
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'planes', review: 'd1' }])
+})
+
+test("a connector's own setting saves by itself, checked first", async () => {
+  const c = telegram({ id: 'planes', channel: 'planes', preset: null })
+  const { s, asked } = store({ 'relay.view': () => linked([c]), 'relay.saveConnector': () => linked([c]) })
+  await s.refresh()
+  assert.equal(await s.saveSetting(c, { key: 'n', label: 'N', type: 'number' }, 'x'), 'A number.')
+  assert.equal(asked.length, 1)
+  assert.equal(await s.saveSetting(c, { key: 'n', label: 'N', type: 'number' }, '7'), null)
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'planes', settings: { n: 7 } }])
+  assert.equal(s.state.saves['planes:settings'], 'saved')
 })
 
 test('an error stays on screen; another bot starts clean', async () => {
@@ -147,7 +331,7 @@ test('an error stays on screen; another bot starts clean', async () => {
   })
   await s.refresh()
   s.set({ tab: 'whatsapp' })
-  s.edit(s.connector('whatsapp')!, { personInput: '1555' })
+  s.type(s.connector('whatsapp')!, { personInput: '1555' })
   assert.ok(!(await s.remove(s.connector('whatsapp')!)))
   assert.deepEqual([s.state.toast?.tone, s.state.toast?.text], ['danger', 'The relay refused: busy'])
   view = { ...linked([]), bot: { id: 'bot-2', name: 'Other' } } as View
@@ -232,9 +416,9 @@ test('requests: allow a person or a group, ignore; an invite shows once', async 
   })
   await s.refresh()
   assert.ok(await s.allowRequest(c, req('person', '7')))
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', allowed: ['42', '7'] }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', addAllowed: ['7'] }])
   assert.ok(await s.allowRequest(c, req('group', '-100')))
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', allowedGroups: ['-100'], groups: 'mentions' }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', addGroups: ['-100'], groups: 'mentions' }])
   assert.ok(await s.markRequest(c, req('person', '7'), 'ignore'))
   assert.deepEqual(asked.at(-1), ['relay.markRequest', { botId: 'bot-1', id: 'telegram', kind: 'person', request: '7', action: 'ignore' }])
   assert.ok(await s.makeInvite(c))
