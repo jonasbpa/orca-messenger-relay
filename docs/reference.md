@@ -154,7 +154,7 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `POST /v1/connectors/{id}/invites` | admin token only; `{ hours? }` (1 to 720, default 24) | `{ ok, code, invite, link?, qr? }`: a one-time code, a Telegram or WhatsApp link when the account is known, and the link's QR code (see [Requests and invites](#requests-and-invites)) |
 | `DELETE /v1/connectors/{id}/invites/{invite}` | admin token only | `{ ok }`: revokes an open invite by the `id` `GET /v1/connectors` lists |
 | `PUT /v1/connectors/{id}/requests` | admin token only; `{ kind, id, ignored?, forget? }` | `{ ok }`: ignores a request (`ignored: false` takes it back) or forgets it |
-| `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for the Orca plugin (see [The outbox](#the-outbox)) |
+| `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for a webhook (see [The outbox](#the-outbox)) |
 | `POST /v1/outbox/{id}/done` | admin token only | `{ ok }`; `404` when no batch has that ID |
 | `POST /v1/test` | admin token only | `{ ok, via }`: a test message through the path messages take now (`webhook` or `outbox`); `502` when the webhook refuses it |
 | `GET /v1/events` | admin token only | server-sent events: `connector`, `webhook`, `group`, `contact`, `stopping` |
@@ -263,7 +263,9 @@ An invite (`POST /v1/connectors/{id}/invites`) is a one-time code that lets its 
 
 ### The outbox
 
-A relay that serves an Orca bot (`orca_bot_id`) but has no webhook URL yet does not drop what it receives: it keeps each closed batch (its schema-1 body, as it would be POSTed) in the outbox, and its messages stay in the buffer. Once the webhook URL is set the relay restarts and delivers them through the webhook, nothing lost and nothing twice. A client on the same machine may also take a batch (`GET /v1/outbox`) and say it is done (`POST /v1/outbox/{id}/done`); a stop keeps the messages buffered, and the next start puts them back under the same `id`. `GET /v1/connectors` says which way messages go in `delivery: { mode, outbox }` (`mode`: `webhook`, `outbox`, or `none` without a webhook and an Orca bot, when messages are dropped as before), and `GET /v1/events` sends `{"type":"outbox","pending"}` when the outbox changes. Once a webhook URL is set the relay restarts and delivers by webhook, the outbox's batches included.
+A relay that serves an Orca bot (`orca_bot_id`) but has no webhook URL yet does not drop what it receives: it keeps each closed batch (its schema-1 body, as it would be POSTed) in the outbox, and its messages stay in the buffer. Once the webhook URL is set the relay restarts and delivers them through the webhook. The Orca plugin only shows how many wait. A client with the admin or session token may take a batch itself (`GET /v1/outbox`) and say it is done (`POST /v1/outbox/{id}/done`). A stop keeps the messages buffered for the next start. `GET /v1/connectors` says which way messages go in `delivery: { mode, outbox }` (`mode`: `webhook`, `outbox`, or `none` without a webhook and an Orca bot, when messages are dropped as before), and `GET /v1/events` sends `{"type":"outbox","pending"}` when the outbox changes.
+
+Delivery is at least once, not exactly once: a relay that stops after the webhook took a batch and before it recorded that sends the messages again. A replay may also group waiting messages into other batches, and a batch's `id` and `webhook-id` follow from the messages in it, so they change with the grouping. [Signed calls](#signed-calls) says how a receiver drops the repeats.
 
 ### The discovery file
 

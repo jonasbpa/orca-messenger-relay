@@ -1,7 +1,7 @@
 //! Forwards every allowed inbound message to the Orca bot through its webhook. Consecutive
 //! messages of a chat are debounced into one POST; answers to questions join the same batch with
 //! a shorter timing. A relay that serves an Orca bot but has no webhook yet keeps each batch in
-//! the outbox instead, for the Orca plugin to hand to the bot as agent mail (`outbox.rs`).
+//! the outbox instead, until the webhook is set (`outbox.rs`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -297,7 +297,7 @@ impl Core {
         let mut delivered = false;
         match &url {
             None if self.config.orca_bot_id.is_some() => {
-                // No webhook yet: the Orca plugin takes the batch from the outbox.
+                // No webhook yet: the batch waits for one, or for a client that takes it.
                 if !self
                     .wait_in_outbox(&batch_id, self.put_outbox(&batch_id, &channel, &chat, &payload, false))
                     .await
@@ -307,7 +307,7 @@ impl Core {
                 }
                 delivered = true;
                 self.audit.write("relay-outbox", json!({"channel": channel, "messages": items.len()}));
-                info!("handed {count} to the Orca plugin through the outbox");
+                info!("{count} taken from the outbox by a client");
             }
             None => warn!("RELAY_WEBHOOK_URL is not set: dropped {count}."),
             Some(url) => {
@@ -369,7 +369,7 @@ impl Core {
     }
 
     /// A test message from the owner's panel, through the path real messages take now: POSTed to
-    /// the webhook, or put in the outbox for the plugin. Nothing is recorded in the history.
+    /// the webhook, or kept in the outbox until there is one. Nothing is recorded in the history.
     pub async fn send_test(self: &Arc<Self>) -> Result<&'static str, String> {
         let at = now_ms();
         let mut random = [0; 16];
