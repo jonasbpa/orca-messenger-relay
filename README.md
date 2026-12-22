@@ -15,11 +15,33 @@ phone ◄─ Telegram / WhatsApp ◄─ orca-relay ◄─ orca-relay send (run b
 
 The bot is the brain (persona, memory, tools, tasks); the relay only moves messages. `orca-relay` is one program for Windows, Linux and macOS, on x64 and ARM64. It needs no public URL or open port: it polls Telegram, joins WhatsApp as a linked device, and its API listens only on your machine unless you change that.
 
+> **Unofficial.** This is an independent project, not affiliated with or endorsed by Orca, WhatsApp, Meta or Telegram. Telegram is reached through its official Bot API. WhatsApp is reached through its linked-device protocol without WhatsApp's approval, and **WhatsApp can restrict or ban the account**: use a secondary number you can afford to lose.
+
 ## Quick start
 
-You need an Orca bot and a Telegram account. WhatsApp can be added later.
+You need an Orca bot, and a Telegram account or a secondary WhatsApp number.
 
-**1. Install.** On Linux (Ubuntu 22.04, Debian 12 or newer; release 0.2.0 needs Ubuntu 24.04 or Debian 13) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
+### With the Orca plugin
+
+The easiest way to start: a panel in Orca installs the relay and walks you through the rest. It needs Orca 1.4.276 or newer.
+
+1. Install the plugin, then approve it with the command Orca prints:
+
+   ```sh
+   orca plugin install jonasbpa/orca-messenger-relay
+   ```
+
+2. Select your bot in Orca's left sidebar and open **Messenger Relay** in the right one. On **Home**, press **Install orca-relay**, then **Set up relay**.
+3. In **Settings**, press **Copy prompt** and paste it into the bot's chat: the bot makes its webhook. Copy the URL from the webhook's card into **Webhook URL**. Until then, messages wait in the relay.
+4. In **Telegram**, paste a token from [@BotFather](https://t.me/BotFather); or in **WhatsApp**, press **Add WhatsApp** and scan the QR code with the secondary phone. Then add who may talk to the bot.
+
+[More about the plugin](#orca-plugin)
+
+### By hand
+
+For a relay without the plugin. These steps connect Telegram; [WhatsApp](docs/orca-setup.md#whatsapp) can come first or later.
+
+**1. Install.** On Linux (glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
 
 <!-- x-release-please-start-version -->
 
@@ -59,7 +81,7 @@ orca-relay run
 
 Message your new Telegram bot. It answers with your Telegram user ID. `init` printed where it wrote `relay.toml`: put the ID there, in `allowed = ["<your id>"]`.
 
-**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Then stop the relay with Ctrl+C, check the setup and start it again:
+**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Without a webhook URL, a relay set up this way drops the messages it receives. Then stop the relay with Ctrl+C, check the setup and start it again:
 
 ```sh
 orca-relay doctor
@@ -70,18 +92,16 @@ The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp
 
 ## Orca plugin
 
-The **Messenger Relay** plugin runs and configures the relay from Orca. Like the relay, it is an independent project, not affiliated with Orca, WhatsApp, Meta or Telegram. Its panel in the right sidebar follows the bot selected in the left sidebar:
+The **Messenger Relay** plugin installs, runs and configures the relay from Orca, on Windows, macOS and Linux. Its panel follows the bot selected in the left sidebar:
 
-- **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256), and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
-- **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), the bot's webhook (pasted once from its automation's card), and relay-wide behavior. No secret is shown back after it is saved.
+- **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256) and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
+- **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), one-time invites, the bot's webhook, and optional voice transcription. No secret is shown back after it is saved.
 - **Live:** the panel and a status bar item follow the relay's events.
-- **Tools for the bot:** the Orca plugin gives the bot `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
+- **Tools for the bot:** the bot gets `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
 
-```sh
-orca plugin install jonasbpa/orca-messenger-relay
-```
+Orca does not sandbox the plugin's worker: it runs with your user's access, so approve it only if you trust this project. It has no telemetry, and it never updates the relay by itself. Installing orca-relay from the panel also puts the program on your `PATH`; the panel shows the paths first.
 
-[More about the plugin](orca-plugin/README.md): [what it may do and why](orca-plugin/README.md#what-it-may-do-and-why), [what is stored and where](orca-plugin/README.md#what-is-stored-and-where) and [how to remove it](orca-plugin/README.md#remove-it).
+[Plugin guide](orca-plugin/README.md): [what it may do and why](orca-plugin/README.md#what-it-may-do-and-why), [what is stored and where](orca-plugin/README.md#what-is-stored-and-where) and [how to remove it](orca-plugin/README.md#remove-it).
 
 ## Features
 
