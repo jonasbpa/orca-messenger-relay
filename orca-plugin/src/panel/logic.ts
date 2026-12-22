@@ -1,6 +1,6 @@
 // What the panel decides without the DOM or the worker: which connectors belong to which tab,
 // input checks, and what a pasted text is. Unit-tested in panel-logic.test.ts.
-import type { Connector, ConnectorEdit, ConnectorSetting, GroupMode, IdField, Preset, RelayInfo, TranscriptionInfo, View } from '../protocol'
+import type { Connector, ConnectorEdit, ConnectorSetting, GroupMode, IdField, Preset, RelayInfo, Review, TranscriptionInfo, View } from '../protocol'
 
 export type TabId = 'home' | 'telegram' | 'whatsapp' | 'custom' | 'service' | 'settings'
 export const TABS: { id: TabId; label: string }[] = [
@@ -187,6 +187,13 @@ export function checkChannel(channel: string, taken: readonly { channel: string 
   if (!/^[a-z0-9_-]{1,40}$/.test(channel)) return 'Lowercase letters, digits, - or _ (up to 40).'
   if (taken.some((c) => c.channel === channel)) return 'Another connector uses this channel.'
   return null
+}
+
+/** What can change in a connector without a new review, said before it is approved. */
+export function unwatched(review: Pick<Review, 'watched'>): { tone: 'info' | 'warn'; text: string } {
+  return review.watched?.entry
+    ? { tone: 'info', text: 'Other code in the folder and installed packages can change without a new review.' }
+    : { tone: 'warn', text: 'The command does not say which file it starts. Code in the folder and installed packages can change without a new review.' }
 }
 
 /** A command as text to read, with quotes around the parts that need them. It is never run as text. */

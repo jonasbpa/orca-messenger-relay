@@ -236,7 +236,7 @@ test('a secret pasted as the URL moves to its own field and waits there for the 
 })
 
 const review: Review = {
-  digest: 'd1', folder: '/c/planes', dir: '/c/planes', manifest: { name: 'Paper Planes' },
+  digest: 'd1', watched: { files: ['orca-connector.json', 'src/main.js'], entry: true }, folder: '/c/planes', dir: '/c/planes', manifest: { name: 'Paper Planes' },
   command: ['/usr/bin/node', 'src/main.js'], needs: [{ name: 'Node.js', path: '/usr/bin/node' }],
   install: { command: ['/usr/bin/npx', 'pnpm', 'install'], found: true, done: false }
 }

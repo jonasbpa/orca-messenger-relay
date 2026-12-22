@@ -91,6 +91,7 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false :
     const bot = { botId: 'e2e-bot' }
     const found = await worker.request('relay.reviewConnector', { ...bot, path: template })
     assert.ok('review' in found, JSON.stringify(found))
+    assert.deepEqual(found.review.watched, { files: ['orca-connector.json', 'package.json', 'src/main.js'], entry: true })
     let job = await worker.request('relay.startConnectorJob', { ...bot, kind: 'check', review: found.review.digest })
     while (job.state === 'running') {
       await new Promise((r) => setTimeout(r, 200))

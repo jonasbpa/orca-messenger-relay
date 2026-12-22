@@ -98,6 +98,8 @@ export type CustomInfo = {
 /** What adding a connector would run, exactly, as the relay read it. */
 export type Review = {
   digest: string
+  /** The files whose change asks for a new review; `entry` is false when none of them is code. */
+  watched?: { files: string[]; entry: boolean }
   folder: string | null
   dir: string
   manifest: {

@@ -6,7 +6,7 @@ import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { Connector, ConnectorSetting, Job, RelayInfo, Review } from '../protocol'
 import { ConnectorHead, Groups, InviteCard, Locks, Pairing, People, Problem, RemoveChannel, Requests, Said, Saves } from './channel'
-import { ago, checkChannel, commandText, connectorsOn, missingSetting, titleOf, type Linked } from './logic'
+import { ago, checkChannel, commandText, connectorsOn, missingSetting, titleOf, unwatched, type Linked } from './logic'
 import { Button, Card, Disclosure, Empty, ExternalLink, Facts, Field, Icon, Mark, Note, SecretField, Select, Spinner, Switch, TextInput, useStore } from './ui'
 
 const GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/connectors.md'
@@ -92,6 +92,7 @@ function ReviewCard({ relay, review }: { relay: RelayInfo; review: Review }) {
   const channelError = a.again ? null : checkChannel(a.channel.trim(), relay.connectors)
   const needsInstall = !!review.install && !review.install.done
   const missing = review.needs.some((n) => !n.path)
+  const open = unwatched(review)
   return (
     <Card title={a.again ? 'Review again' : 'Review before it runs'} icon="shield">
       <div class="stack">
@@ -138,11 +139,13 @@ function ReviewCard({ relay, review }: { relay: RelayInfo; review: Review }) {
           <Facts
             items={[
               { label: 'Folder', value: <span class="mono small path">{review.dir}</span> },
+              review.watched ? { label: 'Watched files', value: <span class="mono small path">{review.watched.files.join(', ')}</span> } : null,
               { label: 'Fingerprint', value: <span class="mono small path">{review.digest}</span> },
               m?.homepage ? { label: 'Website', value: <ExternalLink href={m.homepage}>{m.homepage.replace('https://', '')}</ExternalLink> } : null
             ]}
           />
         </Disclosure>
+        <Note tone={open.tone}>{open.text}</Note>
         <label class="row trust">
           <input type="checkbox" checked={a.trusted} disabled={!!running || connecting} onChange={(e) => s.adding({ trusted: e.currentTarget.checked })} />
           <span class="grow">I trust this program. It runs with my user's access to this computer.</span>

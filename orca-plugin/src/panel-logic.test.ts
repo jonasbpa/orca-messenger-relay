@@ -1,7 +1,7 @@
 // The panel's pure rules: which tab a connector is on, input checks, the webhook fields.
 import { assert, test } from 'orca/testing'
 import { telegram } from './fake-relay'
-import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkChannel, checkGroup, checkPerson, checklist, commandText, emptyDraft, health, missingSetting, newId, settingValue, shown, splitCommand, tabOf, titleOf, without } from './panel/logic'
+import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkChannel, checkGroup, checkPerson, checklist, commandText, emptyDraft, health, missingSetting, newId, settingValue, shown, splitCommand, tabOf, titleOf, unwatched, without } from './panel/logic'
 import type { Connector } from './protocol'
 
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
@@ -14,6 +14,17 @@ test('connectors land on their tab: the presets by channel, the rest under Custo
   assert.deepEqual(health(wa({ enabled: false })), { tone: 'off', label: 'Off' })
   assert.equal(health(wa({ state: 'pairing' })).tone, 'warn')
   assert.equal(health(wa({ state: 'loggedOut' })).tone, 'bad')
+})
+
+test('the review says what can change without asking, louder when no file is known', () => {
+  const known = unwatched({ watched: { files: ['orca-connector.json', 'src/main.js'], entry: true } })
+  assert.equal(known.tone, 'info')
+  const unknown = unwatched({ watched: { files: ['orca-connector.json'], entry: false } })
+  assert.equal(unknown.tone, 'warn')
+  assert.match(unknown.text, /does not say which file it starts/)
+  // A relay from before the watched files says nothing about them.
+  assert.equal(unwatched({}).tone, 'warn')
+  for (const { text } of [known, unknown]) assert.match(text, /code in the folder and installed packages can change without a new review/i)
 })
 
 test('checks people and groups the way the relay does', () => {
