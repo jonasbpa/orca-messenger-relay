@@ -182,7 +182,7 @@ What each channel supports depends on its connector (`GET /v1/status` lists the 
 | Groups: mentions or every message, allowed groups and senders, leaving | yes | yes |
 | Video in | no | no |
 
-In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors remember those of the last 2000 group messages since they started: a reply to an older one goes out without the quote, and a reaction to it fails with `400`.
+In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
 
 Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until something is sent to that chat, or for at most 2 minutes. On WhatsApp it is a single "composing" presence.
 

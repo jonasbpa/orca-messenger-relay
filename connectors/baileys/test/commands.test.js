@@ -1,6 +1,6 @@
 // The connector against the fake platform, in process: what would reach WhatsApp and the relay.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -111,4 +111,31 @@ test('only the recent authors are remembered', () => {
   for (const id of ['1', '2', '3']) authors.remember(group, id, { jid: 'x@lid', own: false });
   assert.equal(authors.of(group, '1'), undefined);
   assert.ok(authors.of(group, '3'));
+});
+
+test('a restart does not forget who wrote what, and a new login does', async () => {
+  const stateDir = await mkdtemp(join(dir, 'state-'));
+  const file = join(stateDir, 'group-authors.jsonl');
+  const restarted = async () => {
+    const c = new Connector({ notify() {} }, { fake: () => new FakePlatform() });
+    await c.handle('initialize', { protocol: '1.0', stateDir, inboxDir: dir, conformance: true });
+    return c;
+  };
+  let c = await restarted();
+  c.authors.remember(group, 'THEIRS', { jid: '99887755@lid', own: false });
+  c.authors.remember(group, 'OURS', { jid: '15550000002@s.whatsapp.net', own: true });
+  await appendFile(file, '{"chat":"1203'); // a crash in the middle of a line
+  c = await restarted();
+  assert.deepEqual(c.authors.of(group, 'THEIRS'), { jid: '99887755@lid', own: false });
+  assert.deepEqual(c.authors.of(group, 'OURS'), { jid: '15550000002@s.whatsapp.net', own: true });
+
+  for (let i = 0; i < 4050; i++) c.authors.remember(group, `N${i}`, { jid: '99887755@lid', own: false });
+  assert.ok((await readFile(file, 'utf8')).split('\n').length <= 4001, 'the file stays small');
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600);
+  c = await restarted();
+  assert.equal(c.authors.known.size, 2000);
+  assert.ok(c.authors.of(group, 'N4049'));
+
+  c.pairing('qr', 'code');
+  assert.equal((await restarted()).authors.known.size, 0);
 });

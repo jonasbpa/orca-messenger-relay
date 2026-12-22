@@ -38,7 +38,7 @@ allowed = ["15551234567"]       # who may talk to the bot (digits with country c
 | Groups | Every message or only mentions and replies, allowed groups and senders, new groups as requests, leaving groups |
 | Not supported | Buttons, polls, force reply, incoming video |
 
-In a group, WhatsApp wants the author of the message a reply or reaction is about. The connector remembers the last 2000 group messages since it started: a reply to an older one goes out without the quote, and a reaction to it fails with `notFound`.
+In a group, WhatsApp wants the author of the message a reply or reaction is about. The connector keeps those of the last 2000 group messages in its state folder (`group-authors.jsonl`: IDs only, never the text): a reply to an older one goes out without the quote, and a reaction to it fails with `notFound`.
 
 ## How it is built
 

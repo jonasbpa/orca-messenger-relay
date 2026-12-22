@@ -80,6 +80,7 @@ export class Connector {
     this.init = { ...params, settings, conformance, botName: params.botName || 'The bot' };
     this.allowed = new Set(listOf(settings.allowed).map(digitsOnly).filter(Boolean));
     this.groups = new GroupSettings(settings);
+    this.authors.open(params.stateDir);
     this.platform = conformance ? this.platforms.fake() : this.platforms.real(this.init);
     return { protocol: '1.3', connector: { kind: 'baileys', platform: 'whatsapp', version: VERSION }, capabilities };
   }
@@ -103,6 +104,7 @@ export class Connector {
 
   /** Hands the owner a QR code or a code to link the account with. */
   pairing(kind, value) {
+    this.authors.forget(); // No login: the next account may be another one.
     this.status('pairing');
     this.relay.notify('pairing', { kind, value });
   }

@@ -97,6 +97,7 @@ export class WhatsApp {
     if (code === DisconnectReason.loggedOut) {
       // The saved login is worth nothing now, and keeping it would block the next one.
       await this.forgetLogin();
+      connector.authors.forget();
       connector.status('loggedOut', 'logged out by WhatsApp; turn the channel off and on to link it again');
       return;
     }
