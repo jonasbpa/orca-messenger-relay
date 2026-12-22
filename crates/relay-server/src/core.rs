@@ -214,6 +214,8 @@ pub struct Core {
     pub(crate) edit_lock: tokio::sync::Mutex<()>,
     /// Ends the event loop once the connectors are stopped.
     closed: tokio::sync::Notify,
+    /// Wakes the batches held for rejected credentials once the webhook accepts a call.
+    pub(crate) webhook_accepted: tokio::sync::Notify,
     /// A random token made at each start, accepted for every endpoint, and written only to the
     /// private discovery file (see `discovery.rs`) so the Orca plugin on this machine and its
     /// tools pair with the relay without anyone typing a token.
@@ -364,6 +366,7 @@ impl Core {
                 restart: AtomicBool::new(false),
                 edit_lock: tokio::sync::Mutex::new(()),
                 closed: tokio::sync::Notify::new(),
+                webhook_accepted: tokio::sync::Notify::new(),
                 session_token,
                 boot_id,
                 events_out: tokio::sync::broadcast::channel(64).0,

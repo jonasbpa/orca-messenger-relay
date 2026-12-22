@@ -24,6 +24,8 @@ use crate::signing;
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
 /// One short webhook attempt per batch while stopping; what fails is replayed on the next start.
 const SHUTDOWN_POST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait between two tries of a batch whose credentials the webhook rejected.
+const REJECTED_RETRY_MAX: Duration = Duration::from_secs(600);
 const TEST_CHANNEL: &str = "relay-test";
 pub(crate) const TEST_BUFFER_CHANNEL: &str = ":relay-test";
 
@@ -323,13 +325,8 @@ impl Core {
                             let _ = self.store.buffer_reset_attempts(&item.channel, message);
                         }
                     }
-                    if !self
-                        .wait_in_outbox(
-                            &batch_id,
-                            self.put_outbox(&batch_id, &channel, &chat, &payload, true),
-                        )
-                        .await
-                    {
+                    let held = self.put_outbox(&batch_id, &channel, &chat, &payload, true);
+                    if !self.hold_rejected(url, &payload, &batch_id, held).await {
                         return Err("webhook credentials rejected; messages kept for the next start".into());
                     }
                     delivered = true;
@@ -428,11 +425,8 @@ impl Core {
                 match result {
                     Delivery::Delivered => true,
                     Delivery::CredentialsRejected => {
-                        core.wait_in_outbox(
-                            &message.id,
-                            core.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, true),
-                        )
-                        .await
+                        let held = core.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, true);
+                        core.hold_rejected(url, &payload, &message.id, held).await
                     }
                     Delivery::Failed => false,
                 }
@@ -451,10 +445,12 @@ impl Core {
             *last = Some((at, result));
         }
         self.publish(json!({"type": "webhook", "delivered": result == Delivery::Delivered, "at": at}));
+        if result == Delivery::Delivered {
+            self.webhook_accepted.notify_waiters();
+        }
     }
 
-    /// Keeps a batch in the outbox until the plugin is done with it (`true`), or until the relay
-    /// stops (`false`: the batch stays buffered for the next start).
+    /// Adds a batch to the outbox and returns what tells when it is done.
     fn put_outbox(
         &self,
         id: &str,
@@ -469,6 +465,36 @@ impl Core {
         done
     }
 
+    /// Keeps a batch the webhook refused to authenticate and tries it again: after a while, and
+    /// as soon as another call is accepted. The receiver may be fixed (a signing secret changed
+    /// or removed there) without any change here, and later messages of the chat wait behind it.
+    async fn hold_rejected(
+        &self,
+        url: &str,
+        payload: &WebhookPayload,
+        id: &str,
+        done: tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        let mut wait = self.config.webhook.rejected_retry;
+        loop {
+            tokio::select! {
+                taken = self.wait_in_outbox(id, done.clone()) => return taken,
+                () = self.webhook_accepted.notified() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+            let result = self.post(url, payload, id).await;
+            self.report_delivery(result);
+            if result == Delivery::Delivered {
+                self.outbox.done(id);
+                self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
+                return true;
+            }
+            wait = (wait * 2).min(REJECTED_RETRY_MAX);
+        }
+    }
+
+    /// Waits until the plugin is done with a batch of the outbox (`true`), or until the relay
+    /// stops (`false`: the batch stays buffered for the next start).
     async fn wait_in_outbox(&self, id: &str, mut done: tokio::sync::watch::Receiver<bool>) -> bool {
         loop {
             if *done.borrow_and_update() {

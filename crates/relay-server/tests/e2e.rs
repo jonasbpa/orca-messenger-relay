@@ -1146,7 +1146,8 @@ async fn the_discovery_file_pairs_local_tools_and_goes_away_on_stop() {
         let _ = stopped.await;
     }));
     let file = found.join(format!("relay-{port}.json"));
-    for _ in 0..100 {
+    // On Windows a helper process writes the private file: slow on a loaded machine.
+    for _ in 0..600 {
         if file.exists() {
             break;
         }
@@ -1312,6 +1313,44 @@ async fn messages_and_the_delivery_test_survive_unconfigured_restarts_and_reject
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().any(|(_, body)| body["channel"] == "relay-test"));
     assert!(calls.iter().any(|(_, body)| body["messageId"] == "waiting"));
+    relay.stop().await;
+}
+
+/// The receiver may be fixed on its own side: no restart, no change to the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_messages_are_delivered_once_the_receiver_accepts_the_credentials() {
+    let relay = start_relay_tweaked("rejected-then-accepted", &[], true, json!({"allowed": ["42"]}), |c| {
+        c.webhook.rejected_retry = Duration::from_millis(200);
+    })
+    .await;
+    *relay.hook.status.lock().unwrap() = 401;
+    assert!(relay.mock.sink().inbound(inbound("first", "held")).await.unwrap().accepted);
+    for _ in 0..100 {
+        if relay.api("GET", "/v1/status", None).await.1["webhook"]["credentialsRejected"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A later message of the same chat waits behind the held one.
+    assert!(relay.mock.sink().inbound(inbound("second", "next")).await.unwrap().accepted);
+    let status = relay.api("GET", "/v1/status", None).await.1;
+    assert_eq!(status["webhook"]["credentialsRejected"], true);
+    assert_eq!(status["pending"]["buffered"], 2);
+
+    relay.hook.calls.lock().unwrap().clear();
+    *relay.hook.status.lock().unwrap() = 200;
+    for _ in 0..100 {
+        if relay.api("GET", "/v1/status", None).await.1["pending"]["buffered"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = relay.api("GET", "/v1/status", None).await.1;
+    assert_eq!(status["pending"]["buffered"], 0);
+    assert_eq!(status["webhook"]["credentialsRejected"], false);
+    let calls = relay.hook.calls.lock().unwrap().clone();
+    let last = |id: &str| calls.iter().rposition(|(_, body)| body["messageId"] == id);
+    assert!(last("first").is_some() && last("first") < last("second"));
     relay.stop().await;
 }
 

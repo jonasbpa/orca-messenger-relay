@@ -88,6 +88,8 @@ pub struct WebhookConfig {
     pub bot_label: String,
     /// Value written for the relay's own messages in history `from` (`relay`).
     pub relay_label: String,
+    /// First wait before a batch refused with `401` or `403` is tried again (not a setting).
+    pub rejected_retry: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -675,6 +677,7 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
             signing_key,
             bot_label,
             relay_label,
+            rejected_retry: std::time::Duration::from_secs(60),
         },
         debounce,
         transcription,
