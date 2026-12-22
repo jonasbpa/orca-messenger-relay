@@ -6,7 +6,7 @@ Everyone taking part in the project follows the [Code of Conduct](CODE_OF_CONDUC
 
 - Rust through [rustup](https://rustup.rs): the toolchain pinned in `rust-toolchain.toml` (with rustfmt and clippy) installs itself on the first `cargo` command.
 - Go (the version in `connectors/whatsmeow/go.mod`) for the whatsmeow connector.
-- Node 24 with Corepack (pnpm) for the Baileys connector.
+- Node 24 for the Rust tests (they run the template connector), with Corepack (pnpm) for the Baileys connector.
 - On Windows, the MSVC build tools (Visual Studio Build Tools with "Desktop development with C++").
 
 ```sh

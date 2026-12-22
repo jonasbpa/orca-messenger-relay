@@ -54,6 +54,11 @@ jobs:
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # The tests run the template connector, which needs Node 24.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
       - name: Tests (all features)
         run: cargo test --workspace --all-features
 
@@ -250,6 +255,11 @@ jobs:
             target
           key: cargo-archive-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-archive-${{ matrix.target }}-
+
+      # The tests run the template connector, which needs Node 24.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
 
       - name: Test
         run: cargo test --workspace --all-features --target ${{ matrix.target }}
