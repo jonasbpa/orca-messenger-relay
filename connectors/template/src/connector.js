@@ -2,7 +2,7 @@
 // platform works; that is hangar.js. The whole contract is docs/connector-protocol.md.
 import { invalid, invalidRequest, log, methodNotFound, notConnected, unsupported } from './protocol.js';
 
-export const VERSION = '0.3.0'; // x-release-please-version
+export const VERSION = '0.4.0'; // x-release-please-version
 
 export class Connector {
   constructor(relay, platforms) {
