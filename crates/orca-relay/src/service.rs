@@ -353,7 +353,44 @@ async fn stop(global: &Global, n: &Names) -> anyhow::Result<bool> {
     if cfg!(target_os = "macos") {
         return mac_unload(n, false);
     }
+    if !unit_known(n)? {
+        println!("the service is not registered");
+        return Ok(true);
+    }
     run(Command::new("systemctl").args(["--user", "stop", &n.unit]), false)
+}
+
+/// What a read-only query prints; an error when it cannot say, so nothing is taken for absent.
+fn query(cmd: &mut Command) -> anyhow::Result<String> {
+    without_secrets_std(cmd);
+    let shown = format!("{:?}", cmd).replace('"', "");
+    let out = cmd.output().map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!("{shown} failed ({})", out.status);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether systemd knows the unit (its file is there, or it still runs without one).
+fn unit_known(n: &Names) -> anyhow::Result<bool> {
+    let shown = query(Command::new("systemctl").args([
+        "--user",
+        "show",
+        "--property=LoadState,ActiveState",
+        &n.unit,
+    ]))?;
+    Ok(!unit_absent(&shown))
+}
+
+fn unit_absent(shown: &str) -> bool {
+    let is = |line: &str| shown.lines().any(|l| l.trim() == line);
+    is("LoadState=not-found") && is("ActiveState=inactive")
+}
+
+/// Whether Task Scheduler lists the task (`schtasks /Query /FO CSV /NH`: the name comes first).
+fn task_listed(csv: &str, task: &str) -> bool {
+    let row = format!("\"\\{task}\",").to_lowercase();
+    csv.lines().any(|l| l.trim_start().to_lowercase().starts_with(&row))
 }
 
 /// launchd exit 113 means that the named service is absent from the GUI domain.
@@ -511,6 +548,12 @@ fn install(global: &Global, n: &Names, dry_run: bool) -> anyhow::Result<bool> {
 
 fn uninstall(n: &Names, dry_run: bool) -> anyhow::Result<bool> {
     if cfg!(windows) {
+        if !dry_run
+            && !task_listed(&query(Command::new("schtasks").args(["/Query", "/FO", "CSV", "/NH"]))?, &n.task)
+        {
+            println!("the service is not registered");
+            return Ok(true);
+        }
         return run(Command::new("schtasks").args(["/Delete", "/F", "/TN", &n.task]), dry_run);
     }
     if cfg!(target_os = "macos") {
@@ -521,7 +564,8 @@ fn uninstall(n: &Names, dry_run: bool) -> anyhow::Result<bool> {
         }
         return Ok(ok);
     }
-    let ok = run(Command::new("systemctl").args(["--user", "disable", "--now", &n.unit]), dry_run)?;
+    let ok = (!dry_run && !unit_known(n)?)
+        || run(Command::new("systemctl").args(["--user", "disable", "--now", &n.unit]), dry_run)?;
     if ok && !dry_run {
         remove_registration(&home()?.join(".config/systemd/user").join(&n.unit))?;
         return run(Command::new("systemctl").args(["--user", "daemon-reload"]), false);
@@ -669,6 +713,19 @@ token = \"0123456789abcdef0123456789abcdef\"
             assert_eq!(spelled(Path::new("relay.toml"), &cwd), cwd.join("relay.toml"));
         }
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn tells_an_absent_registration_from_one_that_is_there() {
+        assert!(unit_absent("LoadState=not-found\nActiveState=inactive\n"));
+        // Its file is gone but it still runs: it has to be stopped.
+        assert!(!unit_absent("LoadState=not-found\nActiveState=active\n"));
+        assert!(!unit_absent("LoadState=loaded\nActiveState=inactive\n"));
+        assert!(!unit_absent(""));
+        let csv = "\"\\Other\",\"N/A\",\"Ready\"\r\n\"\\Orca Messenger Relay (bot-1)\",\"N/A\",\"Ready\"\r\n";
+        assert!(task_listed(csv, "Orca Messenger Relay (bot-1)"));
+        assert!(!task_listed(csv, "Orca Messenger Relay (bot-2)"));
+        assert!(!task_listed(csv, "Orca Messenger Relay"));
     }
 
     #[test]
