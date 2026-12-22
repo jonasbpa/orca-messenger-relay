@@ -1,8 +1,11 @@
-// The real platform: a Baileys socket linked as a secondary device.
+// The WhatsApp side: a Baileys socket linked as a secondary device. This is the file to replace
+// for another messenger; fake.js shows the methods the rest of the connector needs.
+import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import makeWASocket, { DisconnectReason, downloadMediaMessage, useMultiFileAuthState } from 'baileys';
-import { digitsOnly, phoneFromJid, userOf } from './mapping.js';
-import { log } from './rpc.js';
+import { digitsOnly } from './content.js';
+import { isGroup, phoneFromJid, userOf } from './mapping.js';
+import { log } from './protocol.js';
 
 /** Baileys wants a pino-like logger; route everything worth reading to stderr. */
 function stderrLogger(level = 'warn') {
@@ -21,62 +24,77 @@ function stderrLogger(level = 'warn') {
 
 export class WhatsApp {
   constructor(init) {
+    // `stateDir` is this connector's own folder; the login lives there and nowhere else.
     this.authDir = init.settings.authDir || join(init.stateDir, 'baileys-auth');
     this.pairPhone = digitsOnly(init.settings.pairPhone);
     this.sock = undefined;
     this.open = false;
     this.stopped = false;
+    this.groupNames = new Map();
     this.logger = stderrLogger();
   }
 
+  /** @param {import('./connector.js').Connector} connector */
   async start(connector) {
     const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+    if (this.stopped) return;
     const sock = makeWASocket({ auth: state, logger: this.logger, markOnlineOnConnect: false });
     this.sock = sock;
     sock.ev.on('creds.update', saveCreds);
-    sock.ev.on('connection.update', async (update) => {
-      if (update.qr && !this.pairPhone) {
-        connector.status('pairing');
-        connector.relay.notify('pairing', { kind: 'qr', value: update.qr });
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
+      // `append` is history; only `notify` is new.
+      if (type === 'notify') for (const wa of messages) void connector.enqueue(wa);
+    });
+    sock.ev.on('groups.update', (groups) => {
+      for (const { id, subject } of groups) if (id && subject) this.groupNames.set(id, subject);
+    });
+    sock.ev.on('connection.update', ({ qr, connection, lastDisconnect }) => {
+      if (this.sock !== sock) return;
+      if (qr && !this.pairPhone) {
+        connector.pairing('qr', qr);
         log('info', 'scan the QR code from `orca-relay pair` in WhatsApp > Linked devices');
       }
-      if (update.connection === 'open') {
-        this.open = true;
-        const user = sock.user;
-        let account = phoneFromJid(user?.id) || phoneFromJid(user?.phoneNumber);
-        const lid = user?.lid || (user?.id?.endsWith('@lid') ? user.id : null);
-        if (!account && lid) {
-          const pn = await sock.signalRepository?.lidMapping?.getPNForLID(lid).catch(() => null);
-          account = phoneFromJid(pn);
-        }
-        if (this.sock === sock && this.open) connector.status('connected', undefined, account);
-      }
-      if (update.connection === 'close') {
-        this.open = false;
-        const code = update.lastDisconnect?.error?.output?.statusCode;
-        if (code === DisconnectReason.loggedOut) {
-          connector.status('loggedOut', 'logged out by WhatsApp; delete the auth folder and pair again');
-        } else if (!this.stopped) {
-          connector.status('disconnected');
-          setTimeout(() => void this.start(connector).catch((err) => log('error', err.message)), 3_000);
-        }
-      }
+      if (connection === 'open') void this.opened(connector, sock);
+      if (connection === 'close') void this.closed(connector, lastDisconnect?.error?.output?.statusCode);
     });
-    sock.ev.on('messages.upsert', ({ messages, type }) => {
-      if (type !== 'notify') return;
-      for (const wa of messages) void connector.enqueue(wa);
-    });
-    if (this.pairPhone && !state.creds.registered) {
-      connector.status('pairing');
-      setTimeout(async () => {
-        try {
-          const code = await sock.requestPairingCode(this.pairPhone);
-          connector.relay.notify('pairing', { kind: 'code', value: code });
-          log('info', 'pairing code ready: run `orca-relay pair <connector>` to see it');
-        } catch (err) {
-          connector.status('error', `pair code: ${err.message}`);
-        }
-      }, 2_000);
+    if (this.pairPhone && !state.creds.account) setTimeout(() => void this.askForCode(connector, sock), 2_000);
+  }
+
+  async askForCode(connector, sock) {
+    if (this.stopped || this.sock !== sock) return;
+    try {
+      connector.pairing('code', await sock.requestPairingCode(this.pairPhone));
+      log('info', 'pairing code ready: run `orca-relay pair <connector>` to see it');
+    } catch (err) {
+      connector.status('error', `pair code: ${err.message}`);
+    }
+  }
+
+  async opened(connector, sock) {
+    this.open = true;
+    const { id, lid, phoneNumber } = sock.user ?? {};
+    const account = phoneFromJid(id) || phoneFromJid(phoneNumber) || (await this.phoneOfLid(lid || id));
+    if (this.sock === sock && this.open) connector.status('connected', undefined, account);
+  }
+
+  async closed(connector, code) {
+    this.open = false;
+    if (this.stopped) return;
+    if (code === DisconnectReason.loggedOut) {
+      // The saved login is worth nothing now, and keeping it would block the next one.
+      await this.forgetLogin();
+      connector.status('loggedOut', 'logged out by WhatsApp; turn the channel off and on to link it again');
+      return;
+    }
+    connector.status('disconnected');
+    setTimeout(() => void this.start(connector).catch((err) => log('error', err.message)), 3_000);
+  }
+
+  /** Removes the files of the login, only ones Baileys wrote. */
+  async forgetLogin() {
+    const files = await readdir(this.authDir).catch(() => []);
+    for (const name of files.filter((f) => /^[\w.+@-]+\.json(\.bak|\.tmp)?$/.test(f))) {
+      await rm(join(this.authDir, name), { force: true }).catch(() => undefined);
     }
   }
 
@@ -90,7 +108,7 @@ export class WhatsApp {
   }
 
   loggedIn() {
-    return Boolean(this.sock?.authState?.creds?.registered);
+    return Boolean(this.sock?.authState?.creds?.account);
   }
 
   async send(chat, content) {
@@ -110,30 +128,41 @@ export class WhatsApp {
     await this.sock.sendPresenceUpdate(on ? 'composing' : 'paused', chat);
   }
 
+  /** A group's name, asked once per group; WhatsApp tells when it changes. */
   async groupName(chat) {
-    const group = await this.sock.groupMetadata(chat).catch(() => null);
-    return group?.subject;
+    if (!this.groupNames.has(chat)) {
+      const group = await this.sock.groupMetadata(chat).catch(() => undefined);
+      if (group?.subject) this.groupNames.set(chat, group.subject);
+    }
+    return this.groupNames.get(chat);
   }
 
   async leaveGroup(chat) {
     await this.sock.groupLeave(chat);
+    this.groupNames.delete(chat);
   }
 
-  /** The sender's phone number, following LID addressing. */
-  async phoneOf(wa) {
-    const key = wa.key ?? {};
-    for (const jid of [key.remoteJidAlt, key.remoteJid]) {
-      if (jid?.endsWith('@s.whatsapp.net')) return userOf(jid);
-    }
-    if (key.remoteJid?.endsWith('@lid')) {
-      const pn = await this.sock.signalRepository?.lidMapping?.getPNForLID(key.remoteJid).catch(() => null);
-      if (pn) return userOf(pn);
-    }
-    return '';
+  /** The sender's phone number: told next to the LID, or looked up, or ''. */
+  async phoneOf({ key }) {
+    const [jid, alt] = isGroup(key.remoteJid) ? [key.participant, key.participantAlt] : [key.remoteJid, key.remoteJidAlt];
+    return phoneFromJid(jid) || phoneFromJid(alt) || this.phoneOfLid(jid);
   }
 
+  async phoneOfLid(jid) {
+    if (!jid?.endsWith('@lid')) return '';
+    return phoneFromJid(await this.sock.signalRepository?.lidMapping?.getPNForLID(jid).catch(() => ''));
+  }
+
+  /** The bot's own number and LID: a mention may use either. */
   ownUsers() {
-    const user = this.sock?.user;
-    return [userOf(user?.id), userOf(user?.lid)].filter(Boolean);
+    const { id, lid, phoneNumber } = this.sock?.user ?? {};
+    return [id, lid, phoneNumber].map(userOf).filter(Boolean);
+  }
+
+  /** The bot's JID as others see it. */
+  ownJid() {
+    const { id, lid } = this.sock?.user ?? {};
+    const [, server] = String(lid || id).split('@');
+    return `${userOf(lid || id)}@${server}`;
   }
 }

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jonasbpa/orca-messenger-relay/main/schema/v1/connector-manifest.json",
+  "manifestVersion": 1,
+  "id": "baileys",
+  "name": "WhatsApp (Baileys)",
+  "description": "Links a WhatsApp number as a device. Use a spare number: WhatsApp does not allow unofficial apps.",
+  "version": "0.2.1",
+  "channel": "whatsapp",
+  "icon": { "path": "M4 4h16v12h-9l-5 4.5V16H4zM8 8.5h8M8 11.8h5", "color": "#0f766e" },
+  "homepage": "https://github.com/jonasbpa/orca-messenger-relay/tree/main/connectors/baileys",
+  "command": ["node", "src/main.js"],
+  "requires": [
+    { "name": "Node.js", "command": "node", "versionArgs": ["--version"], "min": "24", "url": "https://nodejs.org" }
+  ],
+  "install": {
+    "command": ["npx", "--yes", "pnpm@12.16.1", "install", "--frozen-lockfile", "--prod"],
+    "creates": "node_modules"
+  },
+  "loginSteps": [
+    "On the phone, open WhatsApp and go to Settings, then Linked devices.",
+    "Tap Link a device and scan the QR code. With a code, choose to link with the phone number instead."
+  ],
+  "people": {
+    "label": "Phone number",
+    "hint": "With the country code. Several at once: separate them with commas.",
+    "placeholder": "+1 555 010 0100",
+    "format": "digits"
+  },
+  "groups": {
+    "label": "Group ID",
+    "hint": "Ends in @g.us. A group shows up by itself once someone writes there.",
+    "placeholder": "120363000000000000@g.us"
+  },
+  "settings": [
+    {
+      "key": "pairPhone", "label": "Bot's phone number", "type": "text", "placeholder": "+1 555 765 4321",
+      "hint": "Only to link with a code. Empty: a QR code"
+    }
+  ],
+  "check": { "sender": "15551234567" }
+}
