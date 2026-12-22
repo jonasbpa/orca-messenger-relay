@@ -10,6 +10,7 @@
 //!
 //! [whatsapp-rust]: https://github.com/oxidezap/whatsapp-rust
 
+mod authors;
 mod mapping;
 
 use std::collections::{HashMap, HashSet};
@@ -100,6 +101,7 @@ struct Inner {
     group_names: Mutex<HashMap<String, Option<String>>>,
     /// Groups last told to the relay as requests, and when.
     groups_told: Mutex<HashMap<String, std::time::Instant>>,
+    authors: authors::Authors,
 }
 
 /// The connector. One instance per configured WhatsApp account.
@@ -155,7 +157,7 @@ impl WhatsAppConnector {
                         && r.allowed
                         && let Some(reply) = r.reply
                     {
-                        let _ = self.send(&origin.chat, text_message(&reply, None, &origin.chat)).await;
+                        let _ = self.send(&origin.chat, text_message(&reply, MessageField::none())).await;
                     }
                 }
                 return Ok(false);
@@ -174,6 +176,10 @@ impl WhatsAppConnector {
         let mut message = mapped.message;
         let in_group = message.group.is_some();
         if in_group {
+            // An admin may delete what someone else wrote.
+            if !message.deleted {
+                self.inner.authors.remember(&message.chat, &message.id, &origin.sender_jid, false);
+            }
             message.group = Some(relay_connector::Group::named(self.group_name(&message.chat).await));
         }
         // In a group, media is downloaded only for messages the relay can forward.
@@ -223,7 +229,7 @@ impl WhatsAppConnector {
             Err(e) => {
                 warn!("whatsapp-rust: the relay did not take a message: {e}");
                 let text = format!("⚠️ {} is offline right now. Try again in a moment.", ctx.params.bot_name);
-                let _ = self.send(&chat, text_message(&text, None, &chat)).await;
+                let _ = self.send(&chat, text_message(&text, MessageField::none())).await;
                 Err(e)
             }
         }
@@ -296,12 +302,37 @@ impl WhatsAppConnector {
     async fn send(&self, chat: &str, message: wa::Message) -> Result<Option<String>, ConnectorError> {
         if self.inner.fake.load(Ordering::SeqCst) {
             let n = self.inner.next_fake.fetch_add(1, Ordering::SeqCst) + 1;
-            return Ok(Some(format!("FAKE{n:04}")));
+            let id = format!("FAKE{n:04}");
+            self.inner.authors.remember(chat, &id, &format!("{FIXTURE_BOT}@s.whatsapp.net"), true);
+            return Ok(Some(id));
         }
         let client = self.client()?;
         let jid = parse_jid(chat)?;
         let sent = client.send(SendRequest::new(&jid, message)).await.map_err(failed)?;
-        Ok(Some(sent.message_id.to_string()))
+        let id = sent.message_id.to_string();
+        if let Some(own) = client.lid().or_else(|| client.pn()) {
+            self.inner.authors.remember(chat, &id, &own.to_string(), true);
+        }
+        Ok(Some(id))
+    }
+
+    /// Makes a message a reply to `reply_to`. A group message whose author is no longer known
+    /// goes out without the quote: naming someone else would put words in their mouth.
+    fn quoting(&self, reply_to: Option<&str>, chat: &str) -> MessageField<wa::ContextInfo> {
+        let Some(id) = reply_to.filter(|id| !id.is_empty()) else { return MessageField::none() };
+        let Some(author) = self.inner.authors.of(chat, id) else {
+            warn!(
+                "whatsapp-rust: a reply in a group went out without its quote: the quoted message is too old"
+            );
+            return MessageField::none();
+        };
+        let mut ci = wa::ContextInfo::default();
+        ci.stanza_id = Some(id.into());
+        ci.participant = Some(author.jid);
+        let mut quoted = wa::Message::default();
+        quoted.conversation = Some(String::new());
+        ci.quoted_message = MessageField::some(quoted);
+        MessageField::some(ci)
     }
 
     async fn upload(
@@ -352,7 +383,8 @@ impl WhatsAppConnector {
             let mut ci = wa::ContextInfo::default();
             ci.stanza_id = Some("FIXQUOTED".into());
             ci.participant = Some(format!("{FIXTURE_BOT}@s.whatsapp.net"));
-            ci.quoted_message = MessageField::some(text_message("the bot's earlier message", None, ""));
+            ci.quoted_message =
+                MessageField::some(text_message("the bot's earlier message", MessageField::none()));
             ci
         };
         match fixture {
@@ -426,7 +458,7 @@ impl WhatsAppConnector {
                 pm.key = MessageField::some(key);
                 if fixture == "edit" {
                     pm.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
-                    pm.edited_message = MessageField::some(text_message("edited text", None, ""));
+                    pm.edited_message = MessageField::some(text_message("edited text", MessageField::none()));
                 } else {
                     pm.r#type = Some(wa::message::protocol_message::Type::REVOKE);
                 }
@@ -510,6 +542,7 @@ impl WhatsAppConnector {
                         chat: src.chat.to_string(),
                         phone,
                         sender_user: src.sender.user.to_string(),
+                        sender_jid: src.sender.to_string(),
                         push_name: info.push_name.to_string(),
                         ts: info.timestamp.as_secs(),
                         from_me: src.is_from_me,
@@ -572,25 +605,8 @@ fn parse_jid(chat: &str) -> Result<Jid, ConnectorError> {
     chat.parse::<Jid>().map_err(|_| ConnectorError::invalid(format!("invalid chat {chat}")))
 }
 
-/// Reply context quoting the owner's message `reply_to` (in a direct chat the chat is the sender).
-fn quoting(reply_to: Option<&str>, chat: &str) -> MessageField<wa::ContextInfo> {
-    match reply_to {
-        Some(id) if !id.is_empty() => {
-            let mut ci = wa::ContextInfo::default();
-            ci.stanza_id = Some(id.into());
-            ci.participant = Some(chat.split(':').next().unwrap_or(chat).into());
-            let mut quoted = wa::Message::default();
-            quoted.conversation = Some(String::new());
-            ci.quoted_message = MessageField::some(quoted);
-            MessageField::some(ci)
-        }
-        _ => MessageField::none(),
-    }
-}
-
-fn text_message(text: &str, reply_to: Option<&str>, chat: &str) -> wa::Message {
+fn text_message(text: &str, ctx: MessageField<wa::ContextInfo>) -> wa::Message {
     let mut m = wa::Message::default();
-    let ctx = quoting(reply_to, chat);
     if ctx.is_set() {
         let mut ext = wa::message::ExtendedTextMessage::default();
         ext.text = Some(text.into());
@@ -625,9 +641,14 @@ fn read_file(path: &str) -> Result<Vec<u8>, ConnectorError> {
     }
 }
 
-fn message_ref<'a>(chat: &'a Jid, id: &str, from_me: bool) -> Result<MessageRef<'a>, ConnectorError> {
+fn message_ref<'a>(
+    chat: &'a Jid,
+    id: &str,
+    sender: Option<&'a Jid>,
+    from_me: bool,
+) -> Result<MessageRef<'a>, ConnectorError> {
     let id = MessageId::new(id).map_err(|e| ConnectorError::invalid(e.to_string()))?;
-    MessageRef::new(chat, id, None, from_me).map_err(|e| ConnectorError::invalid(e.to_string()))
+    MessageRef::new(chat, id, sender, from_me).map_err(|e| ConnectorError::invalid(e.to_string()))
 }
 
 #[async_trait]
@@ -689,13 +710,14 @@ impl Connector for WhatsAppConnector {
                     return Err(ConnectorError::unsupported("buttons and forceReply on whatsapp-rust"));
                 }
                 Ok(CommandResult::sent(
-                    self.send(&c.chat, text_message(&c.text, c.reply_to.as_deref(), &c.chat)).await?,
+                    self.send(&c.chat, text_message(&c.text, self.quoting(c.reply_to.as_deref(), &c.chat)))
+                        .await?,
                 ))
             }
             Command::SendFile(c) => {
                 let data = read_file(&c.path)?;
                 let caption = c.caption.filter(|s| !s.trim().is_empty());
-                let ctx_info = quoting(c.reply_to.as_deref(), &c.chat);
+                let ctx_info = self.quoting(c.reply_to.as_deref(), &c.chat);
                 let mut m = wa::Message::default();
                 if c.as_photo {
                     let up = self.upload(data, whatsapp_rust::download::MediaType::Image).await?;
@@ -745,7 +767,7 @@ impl Connector for WhatsAppConnector {
                 s.file_length = Some(up.length);
                 s.media_key_timestamp = Some(up.ts);
                 s.mimetype = Some("image/webp".into());
-                s.context_info = quoting(c.reply_to.as_deref(), &c.chat);
+                s.context_info = self.quoting(c.reply_to.as_deref(), &c.chat);
                 let mut m = wa::Message::default();
                 m.sticker_message = MessageField::some(s);
                 Ok(CommandResult::sent(self.send(&c.chat, m).await?))
@@ -756,7 +778,7 @@ impl Connector for WhatsAppConnector {
                 l.degrees_longitude = Some(c.longitude);
                 l.name = c.name;
                 l.address = c.address;
-                l.context_info = quoting(c.reply_to.as_deref(), &c.chat);
+                l.context_info = self.quoting(c.reply_to.as_deref(), &c.chat);
                 let mut m = wa::Message::default();
                 m.location_message = MessageField::some(l);
                 Ok(CommandResult::sent(self.send(&c.chat, m).await?))
@@ -765,7 +787,7 @@ impl Connector for WhatsAppConnector {
                 let mut ct = wa::message::ContactMessage::default();
                 ct.vcard = Some(c.vcard.unwrap_or_else(|| build_vcard(&c.name, &c.phone)));
                 ct.display_name = Some(c.name);
-                ct.context_info = quoting(c.reply_to.as_deref(), &c.chat);
+                ct.context_info = self.quoting(c.reply_to.as_deref(), &c.chat);
                 let mut m = wa::Message::default();
                 m.contact_message = MessageField::some(ct);
                 Ok(CommandResult::sent(self.send(&c.chat, m).await?))
@@ -779,11 +801,11 @@ impl Connector for WhatsAppConnector {
                 }
                 let client = self.client()?;
                 let jid = parse_jid(&c.chat)?;
-                let target = message_ref(&jid, &c.message_id, true)?;
+                let target = message_ref(&jid, &c.message_id, None, true)?;
                 client
                     .edit_message(whatsapp_rust::EditRequest::new(
                         target,
-                        text_message(&c.text, None, &c.chat),
+                        text_message(&c.text, MessageField::none()),
                     ))
                     .await
                     .map_err(failed)?;
@@ -795,17 +817,24 @@ impl Connector for WhatsAppConnector {
                 }
                 let client = self.client()?;
                 let jid = parse_jid(&c.chat)?;
-                client.revoke_message(&message_ref(&jid, &c.message_id, true)?).await.map_err(failed)?;
+                client
+                    .revoke_message(&message_ref(&jid, &c.message_id, None, true)?)
+                    .await
+                    .map_err(failed)?;
                 Ok(CommandResult::Empty)
             }
             Command::React(c) => {
+                let author = self.inner.authors.of(&c.chat, &c.message_id).ok_or_else(|| {
+                    ConnectorError::not_found("the message to react to is not a recent one of this group")
+                })?;
                 if fake {
                     return Ok(CommandResult::Empty);
                 }
                 let client = self.client()?;
                 let jid = parse_jid(&c.chat)?;
+                let sender = parse_jid(&author.jid)?;
                 client
-                    .send_reaction(&message_ref(&jid, &c.message_id, false)?, &c.emoji)
+                    .send_reaction(&message_ref(&jid, &c.message_id, Some(&sender), author.own)?, &c.emoji)
                     .await
                     .map_err(failed)?;
                 Ok(CommandResult::Empty)
@@ -857,5 +886,26 @@ impl Connector for WhatsAppConnector {
         }
         self.inner.connected.store(false, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_group_reply_names_who_wrote_the_message() {
+        const GROUP: &str = "120363000000000000@g.us";
+        let c = WhatsAppConnector::new();
+        c.inner.fake.store(true, Ordering::SeqCst);
+        c.inner.authors.remember(GROUP, "THEIRS", "99887755:3@lid", false);
+        let named = |id: &str| c.quoting(Some(id), GROUP).as_option().and_then(|ci| ci.participant.clone());
+        assert_eq!(named("THEIRS").as_deref(), Some("99887755@lid"));
+        assert_eq!(named("LONGGONE"), None);
+        let own = c.send(GROUP, text_message("hi", MessageField::none())).await.unwrap().unwrap();
+        assert_eq!(named(&own).as_deref(), Some("15550000002@s.whatsapp.net"));
+        let owner = "15551234567@s.whatsapp.net";
+        let direct = c.quoting(Some("X"), owner);
+        assert_eq!(direct.as_option().and_then(|ci| ci.participant.as_deref()), Some(owner));
     }
 }
