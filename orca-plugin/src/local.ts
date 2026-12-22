@@ -338,20 +338,31 @@ export async function verifyLocalBinary(sys: Sys, binary: string, sha256?: strin
   }
 }
 
-/** Makes `orca-relay` reachable as ~/.local/bin/orca-relay, unless one is there already. */
+/** Makes `orca-relay` reachable as ~/.local/bin/orca-relay, unless one that is not ours is there. */
 async function linkIntoLocalBin(sys: Sys, program: string): Promise<void> {
   const { join } = pathsOf(sys)
   const link = join(sys.home, '.local', 'bin', 'orca-relay')
-  if (await sys.exists(link)) return
+  if (await sys.exists(link)) {
+    const target = await sys.realPath(link).catch(() => '')
+    const bin = await sys.realPath(relayPaths(sys).binDir).catch(() => relayPaths(sys).binDir)
+    if (!target.startsWith(join(bin, '/'))) return
+  }
   await sys.makeDir(join(sys.home, '.local', 'bin'))
-  await sys.run('ln', ['-s', program, link], 10000)
+  await sys.run('ln', ['-sfn', program, link], 10000)
 }
 
-/** Adds a folder to the Windows user PATH (the registry value; new processes see it). */
+/**
+ * Puts a release folder on the Windows user PATH (the registry value; new processes see it), in
+ * place of the folders of earlier installs, so an older program is never found first.
+ */
 async function addToUserPath(sys: Sys, dir: string): Promise<void> {
+  const literal = (s: string) => `'${s.replace(/['\u2018-\u201b]/g, (quote) => quote.repeat(2))}'`
+  const root = relayPaths(sys).binDir
   const script =
-    `$d = '${dir.replace(/'/g, "''")}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); ` +
-    `if (-not (($p -split ';') -contains $d)) { [Environment]::SetEnvironmentVariable('Path', (@($p, $d) | Where-Object { $_ }) -join ';', 'User') }`
+    `$d = ${literal(dir)}; $root = ${literal(root)}; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); ` +
+    `if (-not (($p -split ';') -contains $d)) { ` +
+    `$keep = @($p -split ';' | Where-Object { $_ -and $_.TrimEnd('\\') -ne $root -and -not $_.StartsWith($root + '\\releases\\', 'OrdinalIgnoreCase') }); ` +
+    `[Environment]::SetEnvironmentVariable('Path', (($keep + $d) -join ';'), 'User') }`
   await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
 }
 

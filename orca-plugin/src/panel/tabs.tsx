@@ -1659,7 +1659,7 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
           </Note>
         ) : null}
         {relay.webhook.credentialsRejected ? (
-          <Note tone="warn">Webhook credentials rejected. {held} messages waiting.</Note>
+          <Note tone="warn">Webhook credentials rejected. {held} {held === 1 ? 'message' : 'messages'} waiting.</Note>
         ) : null}
         {fromEnv ? (
           <>

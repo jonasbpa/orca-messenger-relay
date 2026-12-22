@@ -3,7 +3,7 @@ import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/
 import { ADMIN, BOT_TOKEN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys, type FakeSys } from './fake-sys'
 import * as main from './worker'
-import { instanceName } from './local'
+import { installBinary, instanceName } from './local'
 
 const BOT_HOME = '/home/u/.orca/bots/nova'
 const BOT = { id: 'bot-1', name: 'Nova' }
@@ -267,6 +267,94 @@ test('a legacy path collision never adopts or removes the other bot’s state', 
   assert.equal(instanceName(BOT), instanceName({ ...BOT, name: 'Renamed bot' }))
 })
 
+test('two relays set up at the same time get their own ports and both records are kept', async () => {
+  const { sys } = setUp()
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
+  const second = { id: 'bot-2', name: 'Orion' }
+  sys.files.set('/home/u/.orca/bots/orion/bot.json', JSON.stringify(second))
+  let focused = 'folder:bot'
+  const h = host('bot', {
+    results: {
+      'workspace.readContext': () => ({ workspaceId: focused, branch: '', displayName: 'x', terminals: [] }),
+      'workspace.list': {
+        workspaces: [
+          { id: 'folder:bot', kind: 'folder', name: 'nova', path: BOT_HOME, branch: null, hostId: 'local' },
+          { id: 'folder:two', kind: 'folder', name: 'orion', path: '/home/u/.orca/bots/orion', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      }
+    }
+  })
+  sys.onStart = (child) => {
+    const config = child.args[child.args.indexOf('--config') + 1]
+    const settings = JSON.parse(sys.files.get(config) ?? '{}')
+    discover(sys, Number(settings.api.listen.split(':').at(-1)), ADMIN, settings.orcaBotId, config, child.pid)
+  }
+  // The first setup is held while it writes its relay.toml; the owner moves on to another bot.
+  const run = sys.run
+  let release = () => undefined as void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let writing = () => undefined as void
+  const started = new Promise<void>((resolve) => { writing = resolve })
+  let first = true
+  sys.run = async (program, args, timeout, env) => {
+    if (args[0] === 'init' && first) {
+      first = false
+      writing()
+      await held
+    }
+    return run(program, args, timeout, env)
+  }
+  const worker = await mount(h)
+  const one = worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  await started
+  focused = 'folder:two'
+  const two = worker.request('relay.create', { botId: second.id, mode: 'orca' })
+  release()
+  await Promise.all([one, two])
+  const managed = h.data().storage.managed as Record<string, { port: number; stopped: boolean }>
+  assert.deepEqual([managed[BOT.id].port, managed[second.id].port], [7781, 7782])
+  assert.ok(!managed[BOT.id].stopped && !managed[second.id].stopped)
+})
+
+test('an existing logon service keeps its name, files and port, and is never registered again', async () => {
+  const { sys } = setUp()
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
+  const config = '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml'
+  const paired = `${managedState('nova-bot1')}/connectors/whatsapp/whatsapp.db`
+  sys.files.set(config, managedConfig('nova-bot1', 7781))
+  sys.files.set(paired, 'paired fixture')
+  discover(sys, 7781, ADMIN, BOT.id, config)
+  // The record an earlier panel wrote.
+  const h = host('bot', { storage: { managed: { [BOT.id]: { instance: 'nova-bot1', configFile: config, port: 7781, mode: 'service' } } } })
+  const worker = await mount(h)
+  const v = await worker.request('relay.view')
+  assert.ok(v.focus === 'bot' && v.link?.mode === 'service' && v.link.running)
+  await worker.request('relay.stop', { botId: BOT.id })
+  await worker.request('relay.start', { botId: BOT.id })
+  const service = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
+  assert.deepEqual(service, [['--instance', 'nova-bot1', 'stop'], ['--instance', 'nova-bot1', 'start']])
+  assert.ok(!sys.runs.some((r) => r.args[0] === 'init'))
+  assert.equal(sys.files.get(config), managedConfig('nova-bot1', 7781))
+  assert.equal(sys.files.get(paired), 'paired fixture')
+  assert.equal((h.data().storage.managed as Record<string, { instance: string }>)[BOT.id].instance, 'nova-bot1')
+})
+
+test('a failed switch to a logon service brings the relay back inside Orca', async () => {
+  const { sys } = setUp()
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
+  startsRelays(sys, BOT.id)
+  const h = host('bot')
+  const worker = await mount(h)
+  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  sys.answers.set('service install', { code: 1, stdout: '', stderr: 'no user manager' })
+  await assert.rejects(worker.request('relay.setMode', { botId: BOT.id, mode: 'service' }), /no user manager/)
+  const record = (h.data().storage.managed as Record<string, { mode: string; stopped: boolean }>)[BOT.id]
+  assert.ok(record.mode === 'orca' && !record.stopped)
+  assert.equal(sys.children.length, 2)
+  assert.ok(!sys.children[1].inputClosed)
+})
+
 test('a stale discovery file cannot authenticate a replacement listener', async () => {
   const { sys, relay } = setUp()
   discover(sys, 7781, ADMIN, BOT.id)
@@ -354,6 +442,30 @@ test('installs orca-relay only when the download matches its SHA-256', async () 
   const dir = '/home/u/.local/share/orca-relay/bin/releases/0.3.0'
   assert.ok(sys.files.has(`${dir}/orca-relay`) && sys.files.has(`${dir}/whatsmeow-connector`))
   assert.ok(v.focus === 'bot' && v.setup.binary === `${dir}/orca-relay`)
+  const link = () => sys.runs.filter((r) => r.program === 'ln').at(-1)?.args
+  assert.deepEqual(link(), ['-sfn', `${dir}/orca-relay`, '/home/u/.local/bin/orca-relay'])
+})
+
+test('a newer install takes the place of an older one on PATH, never of a program that is not ours', async () => {
+  const { sys } = setUp()
+  const linked = '/home/u/.local/bin/orca-relay'
+  const program = '/home/u/.local/share/orca-relay/bin/releases/0.3.0/orca-relay'
+  sys.files.set(program, 'binary')
+  sys.files.set(linked, 'link')
+  const asset = {
+    name: 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
+    browser_download_url: 'https://github.com/jonasbpa/orca-messenger-relay/releases/download/v0.3.0/orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
+    digest: `sha256:${'cd'.repeat(32)}`
+  }
+  sys.http.set('https://api.github.com/', async () => new Response(JSON.stringify({ assets: [asset] })))
+  const targets: Record<string, string> = { [linked]: '/opt/relay/orca-relay' }
+  sys.realPath = async (p) => targets[p] ?? p
+  const links = () => sys.runs.filter((r) => r.program === 'ln').length
+  await installBinary(sys, '0.3.0')
+  assert.equal(links(), 0)
+  targets[linked] = '/home/u/.local/share/orca-relay/bin/orca-relay'
+  await installBinary(sys, '0.3.0')
+  assert.equal(links(), 1)
 })
 
 test('upgrades only this supervised relay after verifying the published build and reconnect', async () => {
