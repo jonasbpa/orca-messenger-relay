@@ -63,6 +63,7 @@ struct GroupSettings {
     /// `mentions` or `all`.
     on: bool,
     every: bool,
+    anyone: bool,
     allowed: HashSet<String>,
 }
 
@@ -77,7 +78,12 @@ fn group_settings(settings: &Value) -> GroupSettings {
         }
         _ => HashSet::new(),
     };
-    GroupSettings { on: matches!(mode, "mentions" | "all"), every: mode == "all", allowed }
+    GroupSettings {
+        on: matches!(mode, "mentions" | "all"),
+        every: mode == "all",
+        anyone: settings.get("groupSenders").and_then(Value::as_str) == Some("anyone"),
+        allowed,
+    }
 }
 
 #[derive(Default)]
@@ -172,7 +178,11 @@ impl WhatsAppConnector {
         }
         // In a group, media is downloaded only for messages the relay can forward.
         let wanted = !in_group
-            || groups.is_some_and(|g| g.allowed.contains(&message.chat) && (g.every || message.mentioned));
+            || groups.is_some_and(|g| {
+                g.on && g.allowed.contains(&message.chat)
+                    && (g.anyone || self.allowed().contains(&message.sender))
+                    && (g.every || message.mentioned)
+            });
         if let (true, Some(part), Some(media)) = (wanted, mapped.download, message.media.as_mut()) {
             match self.download(base(raw), part).await {
                 Ok(data) if data.len() as u64 > mapping::MAX_INBOUND_BYTES => {
@@ -815,11 +825,13 @@ impl Connector for WhatsAppConnector {
                 Ok(CommandResult::Empty)
             }
             Command::LeaveGroup(c) => {
-                if self.inner.fake.load(Ordering::SeqCst) {
-                    return Ok(CommandResult::Empty);
+                if !self.inner.fake.load(Ordering::SeqCst) {
+                    let jid = parse_jid(&c.chat)?;
+                    self.client()?.groups().leave(jid).await.map_err(failed)?;
                 }
-                let jid = parse_jid(&c.chat)?;
-                self.client()?.groups().leave(jid).await.map_err(failed)?;
+                if let Ok(mut groups) = self.inner.groups_told.lock() {
+                    groups.remove(&c.chat);
+                }
                 Ok(CommandResult::Empty)
             }
             Command::Health => Ok(CommandResult::Health(Health::new(

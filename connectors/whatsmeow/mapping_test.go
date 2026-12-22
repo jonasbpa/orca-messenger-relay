@@ -217,7 +217,7 @@ func TestMapGroups(t *testing.T) {
 }
 
 func TestGroupMediaOnlyWhenForwardable(t *testing.T) {
-	c := &connector{groups: true, allowedGroups: map[string]struct{}{"1@g.us": {}}}
+	c := &connector{groups: true, allowedGroups: map[string]struct{}{"1@g.us": {}}, allowed: map[string]struct{}{"42": {}}}
 	if !c.wantsMedia(inboundMessage{Chat: "15551234567@s.whatsapp.net"}) {
 		t.Fatal("private media must be stored")
 	}
@@ -227,10 +227,14 @@ func TestGroupMediaOnlyWhenForwardable(t *testing.T) {
 	if c.wantsMedia(inboundMessage{Chat: "1@g.us", Group: &groupInfo{}}) {
 		t.Fatal("media of an unmentioned message with groups = mentions")
 	}
-	if !c.wantsMedia(inboundMessage{Chat: "1@g.us", Group: &groupInfo{}, Mentioned: true}) {
+	if c.wantsMedia(inboundMessage{Chat: "1@g.us", Group: &groupInfo{}, Sender: "43", Mentioned: true}) {
+		t.Fatal("media from an unlisted sender in an allowed group")
+	}
+	if !c.wantsMedia(inboundMessage{Chat: "1@g.us", Group: &groupInfo{}, Sender: "42", Mentioned: true}) {
 		t.Fatal("media of a mention")
 	}
 	c.everyGroupMessage = true
+	c.anyGroupSender = true
 	if !c.wantsMedia(inboundMessage{Chat: "1@g.us", Group: &groupInfo{}}) {
 		t.Fatal("media with groups = all")
 	}

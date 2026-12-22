@@ -48,9 +48,9 @@ type connector struct {
 	init    initializeParams
 	allowed map[string]struct{}
 	groups  bool // settings.groups is mentions or all
-	// Media of group messages is downloaded only for allowedGroups (with "mentions", only
-	// when the bot is mentioned); the relay decides what to forward.
+	// The same group policy the relay applies before forwarding.
 	everyGroupMessage bool
+	anyGroupSender    bool
 	allowedGroups     map[string]struct{}
 	platform          platform
 	queue             chan *events.Message
@@ -170,7 +170,8 @@ func (c *connector) wantsMedia(m inboundMessage) bool {
 	if _, ok := c.allowedGroups[m.Chat]; !ok {
 		return false
 	}
-	return c.everyGroupMessage || m.Mentioned
+	_, senderAllowed := c.allowed[m.Sender]
+	return c.groups && (c.anyGroupSender || senderAllowed) && (c.everyGroupMessage || m.Mentioned)
 }
 
 // allowedFrom reads settings.allowed: a list or a comma-separated string of phone numbers.
@@ -346,7 +347,13 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if chat.Server != types.GroupServer {
 			return nil, errInvalid("chat: a group")
 		}
-		return struct{}{}, c.platform.leaveGroup(ctx, chat)
+		if err := c.platform.leaveGroup(ctx, chat); err != nil {
+			return nil, err
+		}
+		c.groupsToldMu.Lock()
+		delete(c.groupsTold, chat.String())
+		c.groupsToldMu.Unlock()
+		return struct{}{}, nil
 	}
 	return nil, &rpcError{Code: codeNoMethod, Message: "method not found: " + method}
 }
@@ -373,6 +380,7 @@ func (c *connector) initialize(raw json.RawMessage) (any, error) {
 		c.groups = true
 	}
 	c.allowedGroups = listFrom(c.init.Settings, "allowedGroups")
+	c.anyGroupSender = settingString(c.init.Settings, "groupSenders") == "anyone"
 	if c.init.Conformance || os.Getenv("RELAY_CONFORMANCE") == "1" {
 		c.init.Conformance = true
 		c.platform = newFakePlatform()
