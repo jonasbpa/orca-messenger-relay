@@ -1,18 +1,39 @@
-// The worker against a real orca-relay (opt-in: RELAY_PLUGIN_E2E_BIN=<path to orca-relay>): sets
-// a relay up "inside Orca" in a temporary home, edits it through the API, and stops it with the
-// worker. Nothing outside the temporary folder is touched (no service is installed).
+// The worker against a real orca-relay: sets a relay up "inside Orca" in a temporary home, edits
+// it through the API, and stops it with the worker. Nothing outside the temporary folder is
+// touched: no service is installed, Orca's CLI is a stand-in, and the ports are not the ones the
+// plugin gives real relays. Opt-in: without RELAY_PLUGIN_E2E_BIN=<path to orca-relay> the test is
+// reported as skipped, not as passed (CI's plugin job sets it).
 import { mkdtemp, mkdir, copyFile, readdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { realSys, relayPaths } from './system'
+import { realSys, relayPaths, type Sys } from './system'
 import * as main from './worker'
 
 const bin = process.env.RELAY_PLUGIN_E2E_BIN
 
-test('sets up, edits and stops a real relay inside Orca', async () => {
-  // Opt-in: runs only with RELAY_PLUGIN_E2E_BIN.
-  if (!bin) return
+/** Real relays get 7781 to 7880, so the test takes only the end of that range. */
+const FIRST_PORT = 7860
+
+/** Orca's CLI as this test sees it: a bot with no tools of its own. Records what it was asked. */
+function standInCli(sys: Sys, program: string): string[][] {
+  const calls: string[][] = []
+  const { run, exists } = sys
+  sys.env = { ...sys.env, ORCA_CLI_COMMAND: program }
+  sys.execPath = join(program, '..', 'no-orca-here')
+  sys.exists = async (path) => path === program || exists(path)
+  sys.run = async (name, args, timeoutMs, env) => {
+    if (name !== program) return run(name, args, timeoutMs, env)
+    calls.push(args)
+    return { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [], hooks: [] } }), stderr: '' }
+  }
+  return calls
+}
+
+/** `test` is Node's own, which takes options; Orca's typings only declare the short form. */
+const optIn = test as unknown as (name: string, options: { skip: string | false }, fn: () => unknown) => Promise<void>
+
+optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false : 'RELAY_PLUGIN_E2E_BIN is not set' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'relay-plugin-e2e-'))
   const sys = realSys()
   const env = {
@@ -25,6 +46,9 @@ test('sets up, edits and stops a real relay inside Orca', async () => {
   }
   sys.env = env
   sys.home = root
+  const cli = standInCli(sys, join(root, 'orca-cli'))
+  const portFree = sys.portFree
+  sys.portFree = async (port) => port >= FIRST_PORT && portFree(port)
   // The relay the worker starts reads the same discovery folder.
   process.env.ORCA_RELAY_DISCOVERY_DIR = env.ORCA_RELAY_DISCOVERY_DIR
   const exe = process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay'
@@ -54,6 +78,8 @@ test('sets up, edits and stops a real relay inside Orca', async () => {
     const v = await worker.request('relay.create', { botId: 'e2e-bot', mode: 'orca' }, { timeoutMs: 60000 } as never)
     assert.ok(v.focus === 'bot' && v.link?.kind === 'local' && v.link.mode === 'orca' && 'relay' in v, JSON.stringify(v))
     assert.equal(v.relay?.botName, 'Nova')
+    assert.ok(Number(new URL(v.link.url).port) >= FIRST_PORT, v.link.url)
+    assert.ok(cli.every((args) => args[0] === 'bot' && args[1] === 'tools'), JSON.stringify(cli))
     const edited = await worker.request('relay.saveSettings', { botId: 'e2e-bot', echo: false, quietMs: 3000 })
     assert.ok(edited.focus === 'bot' && 'relay' in edited && edited.relay?.settings.quietMs === 3000)
     assert.equal(edited.relay?.settings.echo, false)

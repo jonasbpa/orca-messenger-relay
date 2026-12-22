@@ -130,7 +130,7 @@ jobs:
   plugin:
     name: Orca plugin (validate, test, check, types)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       # The Orca CLI brings `orca plugin test/check` (with orca/testing) and the plugin typings.
       # The package is checked against its SHA-256 before it is installed.
@@ -177,6 +177,26 @@ jobs:
         env:
           ORCA: orca-ide
         run: bash scripts/typecheck-plugin.sh
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-plugin-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-plugin-${{ runner.os }}-
+
+      # The step above runs the tests without a relay; this one adds the test that needs a real one.
+      - name: The plugin sets up, edits and removes a real relay
+        run: |
+          cargo build --locked -p orca-relay
+          RELAY_PLUGIN_E2E_BIN="$PWD/target/debug/orca-relay" orca-ide plugin test orca-plugin --json | tee "$RUNNER_TEMP/e2e.txt"
+          grep -q ' skipped 0$' "$RUNNER_TEMP/e2e.txt"
 
   build:
     name: Build and test ${{ matrix.target }}
