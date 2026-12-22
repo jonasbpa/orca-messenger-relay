@@ -630,7 +630,7 @@ async fn review_custom(
 ) -> Result<Json<Value>, ApiError> {
     local(&core, &headers)?;
     let body: ReviewBody =
-        serde_json::from_slice(&body).map_err(|_| bad("expected {path, args?: [string]}"))?;
+        serde_json::from_value(parse_json(&body)?).map_err(|_| bad("expected {path, args?: [string]}"))?;
     let found = tokio::task::spawn_blocking(move || crate::custom::review(&body.path, &body.args))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -685,7 +685,8 @@ async fn start_job(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     local(&core, &headers)?;
-    let body: JobBody = serde_json::from_slice(&body).map_err(|_| bad("expected {kind, review}"))?;
+    let body: JobBody =
+        serde_json::from_value(parse_json(&body)?).map_err(|_| bad("expected {kind, review}"))?;
     let kind = match body.kind.as_str() {
         "install" => crate::jobs::Kind::Install,
         "check" => crate::jobs::Kind::Check,
