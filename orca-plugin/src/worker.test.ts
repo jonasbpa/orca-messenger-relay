@@ -3,7 +3,7 @@ import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/
 import { ADMIN, BOT_TOKEN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys, type FakeSys } from './fake-sys'
 import * as main from './worker'
-import { installBinary, instanceName } from './local'
+import { installBinary, instanceName, removePrograms } from './local'
 
 const BOT_HOME = '/home/u/.orca/bots/nova'
 const BOT = { id: 'bot-1', name: 'Nova' }
@@ -119,6 +119,7 @@ test('a bot without a relay is offered the running ones and a setup', async () =
     version: '0.3.0',
     updateAvailable: false,
     canInstall: true,
+    own: { folder: '/home/u/.local/share/orca-relay/bin', path: '/home/u/.local/bin/orca-relay', installed: false },
     candidates: [{ url: 'http://127.0.0.1:7790', botName: 'Demo', version: '0.3.0' }]
   })
 
@@ -143,6 +144,8 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   assert.equal(config, `/home/u/.config/orca-relay/bots/${INSTANCE}/relay.toml`)
   assert.deepEqual(init.args.slice(init.args.indexOf('--orca-bot-id'), init.args.indexOf('--orca-bot-id') + 2), ['--orca-bot-id', BOT.id])
   assert.ok(init.args.includes('127.0.0.1:7781'))
+  // The bot sends files only from its own outbox folder (and what it received).
+  assert.equal(init.args[init.args.indexOf('--send-dir') + 1], `${BOT_HOME}/outbox`)
   const child = sys.children[0]
   assert.deepEqual(child.args.slice(1, 5), ['--config', config, '--no-env-file', 'run'])
   assert.ok(child.args.includes('--exit-with-stdin'))
@@ -194,7 +197,12 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   await assert.rejects(remove(hookId), /did not confirm deletion/)
   assert.ok(sys.files.has(config))
   sys.answers.set('automations', { code: 0, stdout: '{"ok":true,"result":{"removed":true}}', stderr: '' })
+  sys.answers.set('bot', { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [
+    { name: 'orca-relay', detail: `/home/u/.local/share/orca-relay/bin/orca-relay mcp --bot ${BOT.id}` }
+  ] } }), stderr: '' })
+  await assert.rejects(worker.request('relay.removeProgram', { botId: BOT.id }), /Remove or stop the relays/)
   const removed = await remove(hookId)
+  assert.ok(sys.runs.some((r) => r.args.slice(0, 4).join(' ') === 'bot tools rm orca-relay'))
   assert.deepEqual(sys.runs.filter((r) => r.args[0] === 'automations').at(-1)?.args.slice(0, 4),
     ['automations', 'remove', '--id', 'bound-automation'])
   const last = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
@@ -207,6 +215,9 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   assert.ok(sys.files.has('/home/u/.local/share/orca-relay/bots/other-bot2/relay.db'))
   assert.equal((h.data().storage.managed as Record<string, unknown>)[BOT.id], undefined)
   assert.ok(removed.focus === 'bot' && removed.link === null)
+  // With no relay left the downloaded program can go too, and only then.
+  const bare = await worker.request('relay.removeProgram', { botId: BOT.id })
+  assert.ok(bare.focus === 'bot' && !bare.setup.own.installed && !sys.files.has('/home/u/.local/share/orca-relay/bin/orca-relay'))
   // Nothing left to remove for this bot.
   await assert.rejects(worker.request('relay.removeRelay', { botId: BOT.id }), /set up can be removed/)
 })
@@ -466,6 +477,28 @@ test('a newer install takes the place of an older one on PATH, never of a progra
   targets[linked] = '/home/u/.local/share/orca-relay/bin/orca-relay'
   await installBinary(sys, '0.3.0')
   assert.equal(links(), 1)
+
+  // Removing takes the link only while it is ours.
+  targets[linked] = '/opt/relay/orca-relay'
+  await removePrograms(sys)
+  assert.ok(sys.files.has(linked) && !sys.files.has(program))
+  targets[linked] = program
+  await removePrograms(sys)
+  assert.ok(!sys.files.has(linked))
+})
+
+test('a release that is missing, still uploading or unable to run here says so and installs nothing', async () => {
+  const { sys } = setUp()
+  const api = (body: unknown, status = 200) => sys.http.set('https://api.github.com/', async () => new Response(JSON.stringify(body), { status }))
+  api({}, 404)
+  await assert.rejects(installBinary(sys, '0.3.0'), /not published yet/)
+  api({ assets: [] })
+  await assert.rejects(installBinary(sys, '0.3.0'), /no checked download.*try again later/)
+  const name = 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz'
+  api({ assets: [{ name, digest: `sha256:${'ab'.repeat(32)}`, browser_download_url: `https://github.com/jonasbpa/orca-messenger-relay/releases/download/v0.3.0/${name}` }] })
+  sys.answers.set('paths', { code: 1, stdout: '', stderr: 'GLIBC_2.35 not found' })
+  await assert.rejects(installBinary(sys, '0.3.0'), /does not start on this computer.*glibc 2\.35/)
+  assert.deepEqual(await sys.list('/home/u/.local/share/orca-relay/bin'), [])
 })
 
 test('upgrades only this supervised relay after verifying the published build and reconnect', async () => {

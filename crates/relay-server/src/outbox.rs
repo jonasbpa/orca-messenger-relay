@@ -1,9 +1,10 @@
-//! The outbox: batches waiting for the Orca plugin while the bot has no webhook. A relay that
-//! serves an Orca bot (`orca_bot_id`) but has no webhook URL keeps each closed batch here; the
-//! plugin on this machine takes it (`GET /v1/outbox`), hands it to the bot as agent mail and
-//! marks it done (`POST /v1/outbox/{id}/done`). Until then the batch's messages stay in the
-//! buffer, so a stop keeps them for the next start, which puts them back here under the same id
-//! (the plugin remembers the ids it delivered, so nothing is delivered twice).
+//! The outbox: batches waiting while the bot has no webhook. A relay that serves an Orca bot
+//! (`orca_bot_id`) but has no webhook URL keeps each closed batch here until the webhook is set:
+//! the relay then restarts and delivers by webhook. The Orca plugin only shows how many wait. A
+//! client with the admin or session token may take a batch itself (`GET /v1/outbox`) and mark it
+//! done (`POST /v1/outbox/{id}/done`). Until then the batch's messages stay in the buffer, so a
+//! stop keeps them for the next start. A replay may group them into other batches, with other
+//! ids, so a client that stopped before marking a batch done can see its messages again.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

@@ -9,6 +9,17 @@ Versions follow [Conventional Commits](https://www.conventionalcommits.org/): `f
 
 The release PR updates the plugin manifest version along with the relay. Orca handles distribution and updates for the plugin according to its install source. Users who install only the relay archive or container update that program through their own service or image workflow. Publish the target archives with GitHub's SHA-256 metadata before promoting a plugin version that needs them. The panel's relay upgrade checks `orca-relay paths` for `features.transcriptionSetup` before it restarts an Inside Orca relay. `binaries.yml` and `images.yml` set `ORCA_RELAY_RELEASE` to the tag while they compile, so those programs report `build.official: true`; a program built any other way (including `scripts/build-archive.sh` run by hand) reports a local build, which the panel marks as such.
 
+## The Orca plugin catalog
+
+Orca's [community catalog](https://github.com/stablyai/orca-community-plugins) lists plugins by itself; there is no pull request to open. Its bot finds public repositories with the `orca-plugin` topic and reads the manifest at the newest `vX.Y.Z` tag, so:
+
+- **The first listing** starts when the topic is added. Add it only after a release that holds `orca-plugin.json` (0.3.0 or newer) has all its archives, since the panel installs exactly the relay release of its own version.
+- **Every later tag** is submitted as soon as it is pushed. Until `binaries.yml` has uploaded the archives, the panel says the release is not ready yet.
+- **A listed version is final**: never move or reuse a tag. Publish a new version instead.
+- The result is shown at `https://www.onorca.dev/plugins/jonasbpa/orca-messenger-relay`. A plugin with a worker can be held for review.
+
+The listing's pictures are in `orca-plugin/media/` and named in `orca-plugin.json`. They show the real panel with invented data; make them again when the panel changes visibly.
+
 ## GitHub App
 
 Release Please acts through a GitHub App, not `GITHUB_TOKEN`. GitHub does not start workflows for events made with `GITHUB_TOKEN`, so with it the release pull request never gets its CI run and the published release never builds the binaries and the image.

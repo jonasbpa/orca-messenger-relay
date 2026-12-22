@@ -980,8 +980,8 @@ async fn mark_request(
     Ok(Json(json!({"ok": true})))
 }
 
-/// How messages reach the bot now: `webhook`, `outbox` (the Orca plugin hands them over as
-/// agent mail until a webhook is set) or `none` (no webhook and no Orca bot: they are dropped).
+/// How messages reach the bot now: `webhook`, `outbox` (they wait until a webhook is set) or
+/// `none` (no webhook and no Orca bot: they are dropped).
 fn delivery(core: &Core) -> Value {
     let mode = match (&core.config.webhook.url, &core.config.orca_bot_id) {
         (Some(_), _) => "webhook",

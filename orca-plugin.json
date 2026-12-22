@@ -3,14 +3,45 @@
   "id": "messenger-relay",
   "name": "Messenger Relay",
   "version": "0.2.1",
-  "description": "Sets up, runs and configures the orca-relay of the bot selected in Orca's sidebar: Telegram and WhatsApp channels, who may talk, groups, and a relay_send tool for the bot.",
+  "description": "Talk to an Orca bot from WhatsApp and Telegram. Sets up and runs a relay on your computer and lets you choose who may talk. Unofficial: not affiliated with WhatsApp, Meta or Telegram.",
   "license": "MIT",
   "repository": "https://github.com/jonasbpa/orca-messenger-relay",
   "homepage": "https://github.com/jonasbpa/orca-messenger-relay",
   "author": {
-    "name": "orca-messenger-relay contributors",
-    "url": "https://github.com/jonasbpa/orca-messenger-relay"
+    "name": "jonasbpa",
+    "url": "https://github.com/jonasbpa"
   },
+  "icon": "orca-plugin/media/icon.png",
+  "cover": {
+    "path": "orca-plugin/media/cover.png",
+    "alt": "Messenger Relay's panel beside its name: a bot named Nova with WhatsApp and Telegram connected"
+  },
+  "screenshots": [
+    {
+      "path": "orca-plugin/media/channels-light.png",
+      "alt": "The Home, WhatsApp and Telegram tabs of the panel for an example bot, with both channels connected and one request waiting, light theme",
+      "caption": "Channels, requests and who can talk",
+      "theme": "light"
+    },
+    {
+      "path": "orca-plugin/media/setup-light.png",
+      "alt": "The three setup steps in the panel: installing orca-relay, setting up the relay, and adding WhatsApp with the unofficial connection notice, light theme",
+      "caption": "Setup from the panel",
+      "theme": "light"
+    },
+    {
+      "path": "orca-plugin/media/channels-dark.png",
+      "alt": "The Home, WhatsApp and Telegram tabs of the panel for an example bot, with both channels connected and one request waiting, dark theme",
+      "caption": "Channels, requests and who can talk",
+      "theme": "dark"
+    },
+    {
+      "path": "orca-plugin/media/setup-dark.png",
+      "alt": "The three setup steps in the panel: installing orca-relay, setting up the relay, and adding WhatsApp with the unofficial connection notice, dark theme",
+      "caption": "Setup from the panel",
+      "theme": "dark"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.276"
   },

@@ -96,6 +96,8 @@ export type State = {
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
+  /** The confirmation to delete the downloaded programs is open. */
+  confirmProgram: boolean
   keepWebhook: boolean
   removeHookId?: string | null
   confirmWebhookId: string | null
@@ -143,6 +145,7 @@ export function initial(): State {
     asked: false,
     invites: {},
     confirmRemove: false,
+    confirmProgram: false,
     keepWebhook: false,
     confirmWebhookId: null,
     replaceSecret: false,
@@ -270,6 +273,13 @@ export class Store {
       () => this.bridge.request('relay.install', { botId: bot.id }, SLOW),
       update ? 'orca-relay updated.' : 'orca-relay installed.'
     )
+  }
+
+  removeProgram(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    this.set({ confirmProgram: false })
+    return this.act('removeProgram', () => this.bridge.request('relay.removeProgram', { botId: bot.id }, SLOW), 'orca-relay removed from this computer.')
   }
 
   async checkRelayUpgrade(): Promise<void> {

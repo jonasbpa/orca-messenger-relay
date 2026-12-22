@@ -492,6 +492,35 @@ async fn a_relay_behind_a_local_proxy_restricts_files_too() {
         assert_eq!(sent.as_deref(), Some(expected.to_string_lossy().as_ref()), "{name}");
         relay.stop().await;
     }
+    // With send folders, a refusal names them, so the bot knows where to put the file; the folder
+    // may be made after the relay started.
+    let outbox =
+        std::env::temp_dir().join(format!("orca-relay-outbox-{}", std::process::id())).join("outbox");
+    let named = outbox.to_string_lossy().into_owned();
+    let relay =
+        start_relay_with("outbox", &[("RELAY_RESTRICT_FILES", "true"), ("RELAY_SEND_DIRS", &named)]).await;
+    let outside = relay.dir.join("report.txt");
+    std::fs::write(&outside, b"a report").unwrap();
+    let send = |path: &std::path::Path| {
+        let body = json!({"channel": "telegram", "chatId": "42", "files": [path.to_string_lossy()]});
+        relay.api("POST", "/v1/send", Some(body))
+    };
+    let (status, err) = send(&outside).await;
+    let text = err["error"].as_str().unwrap_or_default();
+    assert_eq!(status, 400, "{err}");
+    assert!(
+        text.starts_with("not allowed:") && text.contains(&named) && text.contains("Copy the file there"),
+        "{text}"
+    );
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::copy(&outside, outbox.join("report.txt")).unwrap();
+    let (status, body) = send(&outbox.join("report.txt")).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = send(&outbox.join("..").join("missing.txt")).await;
+    assert_eq!(status, 400);
+    relay.stop().await;
+    let _ = std::fs::remove_dir_all(outbox.parent().unwrap());
+
     // A local relay without public_url keeps accepting any path for local bots.
     let relay = start_relay("local-paths").await;
     let outside = relay.dir.join("outside.txt");
