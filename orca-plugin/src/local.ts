@@ -216,11 +216,13 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   const res = await sys.fetch(`https://api.github.com/repos/${REPO}/releases/tags/${tag}`, {
     headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(5000)
   })
-  if (!res.ok) throw new RelayError(`Could not read the release ${tag} (HTTP ${res.status}).`)
+  if (res.status === 404) throw new RelayError(`Release ${tag}, the one this plugin version needs, is not published yet. Try again later.`)
+  if (!res.ok) throw new RelayError(`Could not read the release ${tag} from GitHub (HTTP ${res.status}). Try again later.`)
   const release = await releaseMetadata(res)
   const archive = checkedArchive(sys, version, release)
   if (!archive || release.draft || release.prerelease) {
-    throw new RelayError(`The release ${tag} has no verified production archive for this computer.`)
+    throw new RelayError(`Release ${tag} has no checked download for this computer (${t.target}) yet. ` +
+      'Its files appear some minutes after the release: try again later.')
   }
   const { join } = pathsOf(sys)
   const parent = join(relayPaths(sys).binDir, 'releases')
@@ -235,7 +237,7 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
       await sys.remove(folder)
     }
   }
-  if (sys.platform === 'win32') await addToUserPath(sys, bin)
+  if (sys.platform === 'win32') await editUserPath(sys, bin)
   else await linkIntoLocalBin(sys, program)
   return program
 }
@@ -278,7 +280,11 @@ async function stageRelease(sys: Sys, archive: Archive, parent: string): Promise
   try {
     const binary = await unpackBinary(sys, archive, folder)
     const info = await binaryInfo(sys, binary)
-    if (info?.version !== archive.version || !info.transcriptionSetup) {
+    if (!info) {
+      throw new RelayError('The downloaded orca-relay does not start on this computer, so nothing was installed.' +
+        (sys.platform === 'linux' ? ' It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12).' : ''))
+    }
+    if (info.version !== archive.version || !info.transcriptionSetup) {
       throw new RelayError('The published archive does not provide the required relay compatibility API.')
     }
     const connector = await sys.run(join(folder, exe(sys, 'whatsmeow-connector')), ['--version'], 10000, managedEnv(sys))
@@ -338,31 +344,56 @@ export async function verifyLocalBinary(sys: Sys, binary: string, sha256?: strin
   }
 }
 
+/** Where Install puts orca-relay, what it changes on the PATH, and whether something is there. */
+export async function ownPrograms(sys: Sys): Promise<{ folder: string; path: string; installed: boolean }> {
+  const folder = relayPaths(sys).binDir
+  return {
+    folder,
+    path: sys.platform === 'win32' ? 'your user PATH' : localLink(sys),
+    installed: (await sys.list(folder)).length > 0
+  }
+}
+
+/** Undoes Install: the PATH entry or link, when it is ours, then the program folder. */
+export async function removePrograms(sys: Sys): Promise<void> {
+  const { folder } = await ownPrograms(sys)
+  if (sys.platform === 'win32') await editUserPath(sys, null)
+  else if (await linkIsOurs(sys)) await sys.remove(localLink(sys))
+  await sys.remove(folder)
+}
+
+const localLink = (sys: Sys) => pathsOf(sys).join(sys.home, '.local', 'bin', 'orca-relay')
+
+async function linkIsOurs(sys: Sys): Promise<boolean> {
+  const target = await sys.realPath(localLink(sys)).catch(() => '')
+  const bin = await sys.realPath(relayPaths(sys).binDir).catch(() => relayPaths(sys).binDir)
+  return target.startsWith(pathsOf(sys).join(bin, '/'))
+}
+
 /** Makes `orca-relay` reachable as ~/.local/bin/orca-relay, unless one that is not ours is there. */
 async function linkIntoLocalBin(sys: Sys, program: string): Promise<void> {
   const { join } = pathsOf(sys)
-  const link = join(sys.home, '.local', 'bin', 'orca-relay')
-  if (await sys.exists(link)) {
-    const target = await sys.realPath(link).catch(() => '')
-    const bin = await sys.realPath(relayPaths(sys).binDir).catch(() => relayPaths(sys).binDir)
-    if (!target.startsWith(join(bin, '/'))) return
-  }
+  const link = localLink(sys)
+  if ((await sys.exists(link)) && !(await linkIsOurs(sys))) return
   await sys.makeDir(join(sys.home, '.local', 'bin'))
   await sys.run('ln', ['-sfn', program, link], 10000)
 }
 
 /**
  * Puts a release folder on the Windows user PATH (the registry value; new processes see it), in
- * place of the folders of earlier installs, so an older program is never found first.
+ * place of the folders of earlier installs, so an older program is never found first. `null` only
+ * takes those folders out.
  */
-async function addToUserPath(sys: Sys, dir: string): Promise<void> {
+async function editUserPath(sys: Sys, dir: string | null): Promise<void> {
   const literal = (s: string) => `'${s.replace(/['\u2018-\u201b]/g, (quote) => quote.repeat(2))}'`
   const root = relayPaths(sys).binDir
-  const script =
-    `$d = ${literal(dir)}; $root = ${literal(root)}; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); ` +
-    `if (-not (($p -split ';') -contains $d)) { ` +
-    `$keep = @($p -split ';' | Where-Object { $_ -and $_.TrimEnd('\\') -ne $root -and -not $_.StartsWith($root + '\\releases\\', 'OrdinalIgnoreCase') }); ` +
-    `[Environment]::SetEnvironmentVariable('Path', (($keep + $d) -join ';'), 'User') }`
+  const read = `$root = ${literal(root)}; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); `
+  const keep =
+    `$keep = @($p -split ';' | Where-Object { $_ -and $_.TrimEnd('\\') -ne $root -and -not $_.StartsWith($root + '\\releases\\', 'OrdinalIgnoreCase') }); `
+  const write = (entries: string) => `[Environment]::SetEnvironmentVariable('Path', (${entries} -join ';'), 'User')`
+  const script = dir === null
+    ? `${read}if ($p) { ${keep}${write('$keep')} }`
+    : `${read}$d = ${literal(dir)}; if (-not (($p -split ';') -contains $d)) { ${keep}${write('($keep + $d)')} }`
   await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
 }
 

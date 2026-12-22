@@ -16,8 +16,10 @@ import {
   installBinary,
   installService,
   instances,
+  ownPrograms,
   relayUpgradeRelease,
   releaseTarget,
+  removePrograms,
   stageRelayUpgrade,
   stageLocalRelay,
   supportsPanelRelease,
@@ -52,7 +54,7 @@ import {
 import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
 import { deleteWebhook, listWebhooks } from './webhooks'
-import { ensureRelayTool, toolCommand } from './bot-tools'
+import { ensureRelayTool, removeRelayTool, toolCommand } from './bot-tools'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
 
@@ -237,6 +239,7 @@ class Relays {
       version,
       updateAvailable: !!found && olderVersion(found, version),
       canInstall: supportsPanelRelease(version) && releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
+      own: await ownPrograms(deps.sys),
       candidates: live.filter((i) => !i.orcaBotId).map((i) => ({ url: i.url, botName: i.botName, version: i.version }))
     }
   }
@@ -628,6 +631,16 @@ class Relays {
     }
   }
 
+  /** The bot keeps working without its relay's tool gone, so a failure is only logged. */
+  async dropTool(botId: string): Promise<void> {
+    this.toolsChecked.delete(botId)
+    try {
+      if (await removeRelayTool(deps.sys, botId)) this.orca.log(`relay tools removed from bot ${botId}`)
+    } catch (err) {
+      this.orca.log(`could not remove the relay tools of bot ${botId}: ${message(err)}`)
+    }
+  }
+
   private toolsChecking = new Set<string>()
   private toolsFailed = new Map<string, number>()
 
@@ -783,6 +796,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     await installBinary(deps.sys, version)
     relays.notify()
     return relays.viewFor(bot)
+  })
+
+  orca.panels.handle('relay.removeProgram', ({ botId }) => {
+    // In line with new relays: one must not be set up while its program goes.
+    const removal = creation.then(async () => {
+      const bot = await relays.selected(botId)
+      if (Object.keys(await relays.managed()).length || (await instances(deps.sys)).length) {
+        throw new RelayError('Remove or stop the relays on this computer first: they run this program.', 'conflict')
+      }
+      await removePrograms(deps.sys)
+      relays.notify()
+      return relays.viewFor(bot)
+    })
+    creation = removal.then(() => undefined, () => undefined)
+    return removal
   })
 
   orca.panels.handle('relay.checkUpgrade', async ({ botId }) => {
@@ -1049,6 +1077,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw err
     }
     await setRecord(orca, MANAGED, bot.id, null)
+    await relays.dropTool(bot.id)
     orca.log(`removed the relay of bot ${bot.id} (${m.instance})`)
     relays.notify()
     return relays.viewFor(bot)

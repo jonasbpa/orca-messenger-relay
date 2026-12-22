@@ -24,21 +24,41 @@ function commandOf(tool: Record<string, unknown>): string | null {
 
 const unquoted = (s: string) => s.replace(/"/g, '').replace(/\\/g, '/').trim()
 
+type Tool = Record<string, unknown>
+
+/** The bot's own tool named `orca-relay`, or undefined. */
+async function relayTool(sys: Sys, botId: string): Promise<Tool | undefined> {
+  const listed = await orcaCli(sys, ['bot', 'tools', '--bot', botId], 20000)
+  if (!listed.ok) throw new Error(`orca bot tools: ${listed.error}`)
+  const own = (listed.result as { own?: unknown } | null)?.own
+  return (Array.isArray(own) ? own as Tool[] : []).find((t) => t.name === TOOL_NAME)
+}
+
+async function dropRelayTool(sys: Sys, botId: string): Promise<void> {
+  const removed = await orcaCli(sys, ['bot', 'tools', 'rm', TOOL_NAME, '--bot', botId], 20000, true)
+  if (!removed.ok) throw new Error(`orca bot tools rm: ${removed.error}`)
+}
+
+/** Takes the tool back when the bot's relay goes. One that runs something else is not ours: it stays. */
+export async function removeRelayTool(sys: Sys, botId: string): Promise<boolean> {
+  const mine = await relayTool(sys, botId)
+  const command = unquoted(mine ? commandOf(mine) ?? '' : '')
+  if (!/(^|\/)orca-relay(\.exe)? mcp( |$)/i.test(command)) return false
+  await dropRelayTool(sys, botId)
+  return true
+}
+
 /**
  * Gives the bot the `orca-relay` tool unless it has one: added when missing, replaced only when
  * the one named `orca-relay` runs another program (a relay build that moved). Never touches the
  * bot's other tools.
  */
 export async function ensureRelayTool(sys: Sys, botId: string, command: string): Promise<'present' | 'added' | 'replaced'> {
-  const listed = await orcaCli(sys, ['bot', 'tools', '--bot', botId], 20000)
-  if (!listed.ok) throw new Error(`orca bot tools: ${listed.error}`)
-  const own = (listed.result as { own?: unknown } | null)?.own
-  const mine = (Array.isArray(own) ? own as Record<string, unknown>[] : []).find((t) => t.name === TOOL_NAME)
+  const mine = await relayTool(sys, botId)
   const current = mine ? commandOf(mine) : null
   if (mine) {
     if (!current || unquoted(current) === unquoted(command)) return 'present'
-    const removed = await orcaCli(sys, ['bot', 'tools', 'rm', TOOL_NAME, '--bot', botId], 20000, true)
-    if (!removed.ok) throw new Error(`orca bot tools rm: ${removed.error}`)
+    await dropRelayTool(sys, botId)
   }
   const added = await orcaCli(sys, ['bot', 'tools', 'add', command, '--name', TOOL_NAME, '--bot', botId], 30000, true)
   if (!added.ok) {
