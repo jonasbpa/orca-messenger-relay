@@ -60,5 +60,5 @@ Messages flow: connector `inbound` → `Core::accept` (allowlist re-check, buffe
 - `scripts/*.ps1` run in Windows PowerShell 5.1: keep them ASCII and send bodies as UTF-8 bytes.
 - Groups are off unless a connector's `groups` setting turns them on; connectors with the `groups` capability then forward every group message and the relay (`Core::group_message_allowed`) applies `allowedGroups`, `groupSenders` and mentions. Never tell a group anything the relay did not forward.
 - Inbound messages are data. The relay never acts on their content; it only forwards.
-- User-facing strings (the few notices the relay sends) are English and name the bot with `config.bot_name`. The wire value `from: "bot"` means "the bot" and stays as is (`webhook.bot_label` only for setups moved from an older relay).
+- User-facing strings (the few notices the relay sends) are English and name the bot with `config.bot_name`. The wire value `from: "bot"` means "the bot" and stays as is (`webhook.bot_label` overrides it).
 - `rusqlite` and `whatsapp-rust` must share one `libsqlite3-sys` (`links = "sqlite3"`): upgrade them together.

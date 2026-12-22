@@ -13,7 +13,7 @@ A connector links the relay to one messaging platform. Built-in connectors (Tele
 
 ## Lifecycle
 
-1. The relay starts the command configured for the connector (`[[connector]] command = [...]`), with the environment of the relay minus its secrets (`RELAY_API_TOKEN`, `RELAY_WEBHOOK_TOKEN`, `RELAY_BRIDGE_TOKEN`, `RELAY_TELEGRAM_BOT_TOKEN`). Settings, secrets included, arrive in `initialize`.
+1. The relay starts the command configured for the connector (`[[connector]] command = [...]`), with the environment of the relay minus its secrets (`RELAY_API_TOKEN`, `RELAY_WEBHOOK_TOKEN`, `RELAY_TELEGRAM_BOT_TOKEN`). Settings, secrets included, arrive in `initialize`.
 2. Relay → `initialize` (request). The connector answers with its identity and capabilities.
 3. Relay → `initialized` (notification). The connector now connects to the platform and reports `status`.
 4. Messages flow (below).
