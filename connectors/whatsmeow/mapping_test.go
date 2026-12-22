@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -153,14 +156,17 @@ func TestExtensionFor(t *testing.T) {
 
 func TestOutgoingBuilders(t *testing.T) {
 	chat := owner
-	if m := textMessage(chat, "hi", ""); m.GetConversation() != "hi" {
+	var known authors
+	if m := textMessage("hi", known.quoting(chat, "")); m.GetConversation() != "hi" {
 		t.Fatal("plain text")
 	}
-	m := textMessage(chat, "hi", "R1")
+	m := textMessage("hi", known.quoting(chat, "R1"))
 	if m.GetExtendedTextMessage().GetContextInfo().GetStanzaID() != "R1" || m.GetExtendedTextMessage().GetContextInfo().GetParticipant() != chat.String() {
 		t.Fatal("reply context")
 	}
-	if r := reactionMessage(chat, "M1", "👍"); r.GetReactionMessage().GetKey().GetID() != "M1" || r.GetReactionMessage().GetKey().GetFromMe() {
+	to, _ := known.of(chat, "M1")
+	k := reactionMessage(chat, "M1", "👍", to).GetReactionMessage().GetKey()
+	if k.GetID() != "M1" || k.GetFromMe() || k.Participant != nil {
 		t.Fatal("reaction key")
 	}
 	if e := editMessage(chat, "M2", "fixed"); e.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage().GetConversation() != "fixed" {
@@ -169,7 +175,7 @@ func TestOutgoingBuilders(t *testing.T) {
 	if d := revokeMessage(chat, "M3"); d.GetProtocolMessage().GetType() != waE2E.ProtocolMessage_REVOKE || !d.GetProtocolMessage().GetKey().GetFromMe() {
 		t.Fatal("revoke")
 	}
-	if l := locationMessage(chat, 1, 2, "", "", ""); l.GetLocationMessage().Name != nil {
+	if l := locationMessage(1, 2, "", "", nil); l.GetLocationMessage().Name != nil {
 		t.Fatal("empty name should be omitted")
 	}
 }
@@ -237,5 +243,52 @@ func TestGroupMediaOnlyWhenForwardable(t *testing.T) {
 	c.anyGroupSender = true
 	if !c.wantsMedia(inboundMessage{Chat: "1@g.us", Group: &groupInfo{}}) {
 		t.Fatal("media with groups = all")
+	}
+}
+
+// A reply or reaction in a group names who wrote the message, not the group.
+func TestGroupRepliesNameTheAuthor(t *testing.T) {
+	group := types.JID{User: "120363000000000000", Server: types.GroupServer}
+	member := types.JID{User: "99887755", Server: types.HiddenUserServer, Device: 3}
+	platform := newFakePlatform()
+	c := &connector{platform: platform}
+	c.authors.remember(group, "THEIRS", author{jid: member})
+	ctx := context.Background()
+	react := func(id string) (*waCommon.MessageKey, error) {
+		emoji := "👍"
+		_, err := c.command(ctx, "react", group, sendParams{MessageID: id, Emoji: &emoji})
+		return platform.sent[len(platform.sent)-1].GetReactionMessage().GetKey(), err
+	}
+	reply := func(id string) *waE2E.Message {
+		if _, err := c.command(ctx, "send.text", group, sendParams{Text: "yes", ReplyTo: id}); err != nil {
+			t.Fatal(err)
+		}
+		return platform.sent[len(platform.sent)-1]
+	}
+	if p := reply("THEIRS").GetExtendedTextMessage().GetContextInfo().GetParticipant(); p != "99887755@lid" {
+		t.Fatalf("a reply to a member names %q", p)
+	}
+	// FAKE0001 is the bot's own reply above.
+	if p := reply("FAKE0001").GetExtendedTextMessage().GetContextInfo().GetParticipant(); p != fixtureBot+"@s.whatsapp.net" {
+		t.Fatalf("a reply to the bot names %q", p)
+	}
+	if m := reply("LONGGONE"); m.GetConversation() != "yes" {
+		t.Fatalf("a reply to a forgotten message must not name anyone: %v", m)
+	}
+	if k, err := react("THEIRS"); err != nil || k.GetFromMe() || k.GetParticipant() != "99887755@lid" {
+		t.Fatalf("reaction to a member: %v %v", k, err)
+	}
+	if k, err := react("FAKE0001"); err != nil || !k.GetFromMe() || k.Participant != nil {
+		t.Fatalf("reaction to the bot: %v %v", k, err)
+	}
+	var re *rpcError
+	if _, err := react("LONGGONE"); !errors.As(err, &re) || re.Data["kind"] != "notFound" {
+		t.Fatalf("reaction to a forgotten message: %v", err)
+	}
+	for i := range maxAuthors + 5 {
+		c.authors.remember(group, fmt.Sprint(i), author{jid: member})
+	}
+	if len(c.authors.known) != maxAuthors || len(c.authors.order) != maxAuthors {
+		t.Fatalf("%d messages remembered", len(c.authors.known))
 	}
 }

@@ -29,7 +29,8 @@ type platform interface {
 	stop()
 	connected() bool
 	loggedIn() bool
-	send(ctx context.Context, chat types.JID, msg *waE2E.Message) (string, error)
+	// send returns the message's ID and the identity it was sent as.
+	send(ctx context.Context, chat types.JID, msg *waE2E.Message) (string, types.JID, error)
 	upload(ctx context.Context, data []byte, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
 	download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 	markRead(ctx context.Context, id string, chat, sender types.JID)
@@ -58,6 +59,7 @@ type connector struct {
 	// Groups last told to the relay as requests, and when.
 	groupsTold   map[string]time.Time
 	groupsToldMu sync.Mutex
+	authors      authors
 }
 
 func capabilities() map[string]any {
@@ -134,7 +136,7 @@ func (c *connector) stranger(ctx context.Context, evt *events.Message, phone str
 		return
 	}
 	if res.Allowed && res.Reply != "" {
-		_, _ = c.platform.send(ctx, evt.Info.Chat, textMessage(evt.Info.Chat, res.Reply, ""))
+		_, _, _ = c.platform.send(ctx, evt.Info.Chat, textMessage(res.Reply, nil))
 	}
 }
 
@@ -254,10 +256,12 @@ func (c *connector) handle(ctx context.Context, method string, raw json.RawMessa
 }
 
 func (c *connector) command(ctx context.Context, method string, chat types.JID, p sendParams) (any, error) {
-	sent := func(id string, err error) (any, error) {
+	send := func(msg *waE2E.Message) (any, error) {
+		id, as, err := c.platform.send(ctx, chat, msg)
 		if err != nil {
 			return nil, err
 		}
+		c.authors.remember(chat, id, author{jid: as, own: true})
 		return sentResult{MessageID: id}, nil
 	}
 	switch method {
@@ -271,7 +275,7 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if strings.TrimSpace(p.Text) == "" {
 			return nil, errInvalid("text is required")
 		}
-		return sent(c.platform.send(ctx, chat, textMessage(chat, p.Text, p.ReplyTo)))
+		return send(textMessage(p.Text, c.authors.quoting(chat, p.ReplyTo)))
 	case "send.file":
 		data, mimeType, err := readFile(p.Path, p.Mime)
 		if err != nil {
@@ -289,7 +293,7 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if name == "" {
 			name = filepath.Base(p.Path)
 		}
-		return sent(c.platform.send(ctx, chat, mediaMessage(chat, up, kind, mimeType, name, p.Caption, p.ReplyTo)))
+		return send(mediaMessage(up, kind, mimeType, name, p.Caption, c.authors.quoting(chat, p.ReplyTo)))
 	case "send.sticker":
 		if p.Path == "" {
 			return nil, errInvalid("a sticker needs a .webp path on WhatsApp (fileId is Telegram only)")
@@ -302,12 +306,12 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if err != nil {
 			return nil, fmt.Errorf("upload: %w", err)
 		}
-		return sent(c.platform.send(ctx, chat, mediaMessage(chat, up, "sticker", "image/webp", "", "", p.ReplyTo)))
+		return send(mediaMessage(up, "sticker", "image/webp", "", "", c.authors.quoting(chat, p.ReplyTo)))
 	case "send.location":
 		if p.Latitude == nil || p.Longitude == nil {
 			return nil, errInvalid("latitude and longitude are required")
 		}
-		return sent(c.platform.send(ctx, chat, locationMessage(chat, *p.Latitude, *p.Longitude, p.Name, p.Address, p.ReplyTo)))
+		return send(locationMessage(*p.Latitude, *p.Longitude, p.Name, p.Address, c.authors.quoting(chat, p.ReplyTo)))
 	case "send.contact":
 		if p.Name == "" || p.Phone == "" {
 			return nil, errInvalid("name and phone are required")
@@ -316,7 +320,7 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if vcard == "" {
 			vcard = buildVcard(p.Name, p.Phone)
 		}
-		return sent(c.platform.send(ctx, chat, contactMessage(chat, p.Name, vcard, p.ReplyTo)))
+		return send(contactMessage(p.Name, vcard, c.authors.quoting(chat, p.ReplyTo)))
 	case "edit":
 		if p.Buttons != nil {
 			if b, ok := p.Buttons.([]any); !ok || len(b) > 0 {
@@ -326,19 +330,23 @@ func (c *connector) command(ctx context.Context, method string, chat types.JID, 
 		if p.MessageID == "" || strings.TrimSpace(p.Text) == "" {
 			return nil, errInvalid("messageId and text are required")
 		}
-		_, err := c.platform.send(ctx, chat, editMessage(chat, p.MessageID, p.Text))
+		_, _, err := c.platform.send(ctx, chat, editMessage(chat, p.MessageID, p.Text))
 		return struct{}{}, err
 	case "delete":
 		if p.MessageID == "" {
 			return nil, errInvalid("messageId is required")
 		}
-		_, err := c.platform.send(ctx, chat, revokeMessage(chat, p.MessageID))
+		_, _, err := c.platform.send(ctx, chat, revokeMessage(chat, p.MessageID))
 		return struct{}{}, err
 	case "react":
 		if p.MessageID == "" || p.Emoji == nil {
 			return nil, errInvalid("messageId and emoji are required")
 		}
-		_, err := c.platform.send(ctx, chat, reactionMessage(chat, p.MessageID, *p.Emoji))
+		to, ok := c.authors.of(chat, p.MessageID)
+		if !ok {
+			return nil, errNotFound("the message to react to is not a recent one of this group")
+		}
+		_, _, err := c.platform.send(ctx, chat, reactionMessage(chat, p.MessageID, *p.Emoji, to))
 		return struct{}{}, err
 	case "typing":
 		_ = c.platform.presence(ctx, chat, p.On)
@@ -471,6 +479,9 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 		return false, nil
 	}
 	if m.msg.Group != nil {
+		if !m.msg.Deleted { // an admin may delete what someone else wrote
+			c.authors.remember(evt.Info.Chat, m.msg.ID, author{jid: evt.Info.Sender})
+		}
 		m.msg.Group.Name = c.platform.groupName(ctx, evt.Info.Chat)
 	}
 	if m.download != nil && c.wantsMedia(m.msg) {
@@ -493,7 +504,7 @@ func (c *connector) forward(ctx context.Context, evt *events.Message) (bool, err
 		err = errors.New("relay did not accept the message")
 	}
 	logf("error", "deliver to the relay failed: %v", err)
-	_, _ = c.platform.send(ctx, evt.Info.Chat, textMessage(evt.Info.Chat, "⚠️ "+c.init.BotName+" is offline right now. Try again in a moment.", ""))
+	_, _, _ = c.platform.send(ctx, evt.Info.Chat, textMessage("⚠️ "+c.init.BotName+" is offline right now. Try again in a moment.", nil))
 	return true, err
 }
 
