@@ -4,32 +4,48 @@ import type { Fetch } from './relay'
 
 export type RelayEvent = { type: string; [key: string]: unknown }
 
-/** Reads `data:` lines of an event stream body. */
+/** The longest event taken: the relay's are a few hundred bytes, so more is not one of them. */
+export const MAX_EVENT_CHARS = 1024 * 1024
+
+/**
+ * Reads `data:` lines of an event stream body. Lines end with LF, CRLF or CR (a proxy may rewrite
+ * them) and a blank line ends an event; an event over the limit ends the stream with an error.
+ */
 export async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (e: RelayEvent) => void): Promise<void> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) return
-    buffer += decoder.decode(value, { stream: true })
-    let end: number
-    while ((end = buffer.indexOf('\n\n')) >= 0) {
-      const block = buffer.slice(0, end)
-      buffer = buffer.slice(end + 2)
-      const data = block
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trimStart())
-        .join('\n')
-      if (!data) continue
-      try {
-        const event = JSON.parse(data) as RelayEvent
-        if (event && typeof event.type === 'string') onEvent(event)
-      } catch {
-        // Not an event this plugin knows.
-      }
+  let data: string[] = []
+  let size = 0
+  const line = (text: string) => {
+    if (text.startsWith('data:')) {
+      size += text.length
+      data.push(text.slice(5).replace(/^ /, ''))
     }
+    if (text || !data.length) return
+    const json = data.join('\n')
+    data = []
+    size = 0
+    try {
+      const event = JSON.parse(json) as RelayEvent
+      if (event && typeof event.type === 'string') onEvent(event)
+    } catch {
+      // Not an event this plugin knows.
+    }
+  }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) return
+      buffer += decoder.decode(value, { stream: true })
+      // A CR at the end may be the first half of a CRLF: it waits for the next chunk.
+      const lines = buffer.split(/\r\n|\n|\r(?!$)/)
+      buffer = lines.pop() ?? ''
+      for (const text of lines) line(text)
+      if (size + buffer.length > MAX_EVENT_CHARS) throw new Error('The relay sent an event that is too long.')
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
   }
 }
 
