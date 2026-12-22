@@ -33,11 +33,11 @@ func (f *fakePlatform) stop()           {}
 func (f *fakePlatform) connected() bool { return true }
 func (f *fakePlatform) loggedIn() bool  { return true }
 
-func (f *fakePlatform) send(_ context.Context, _ types.JID, msg *waE2E.Message) (string, error) {
+func (f *fakePlatform) send(_ context.Context, _ types.JID, msg *waE2E.Message) (string, types.JID, error) {
 	f.mu.Lock()
 	f.sent = append(f.sent, msg)
 	f.mu.Unlock()
-	return fmt.Sprintf("FAKE%04d", f.next.Add(1)), nil
+	return fmt.Sprintf("FAKE%04d", f.next.Add(1)), f.ownJIDs()[0], nil
 }
 
 func (f *fakePlatform) upload(_ context.Context, data []byte, _ whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
