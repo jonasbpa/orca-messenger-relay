@@ -236,6 +236,11 @@ async fn a_folder_becomes_a_channel_and_survives_a_restart() {
         (got["channel"].as_str(), got["text"].as_str()),
         (Some("paper-planes"), Some("hello from above"))
     );
+    // The relay gives every call its own id, whatever the connector.
+    p.land("paper-planes", "amelia--2.txt", "and again");
+    let next = tokio::time::timeout(Duration::from_secs(10), p.hook.recv()).await.unwrap().unwrap();
+    let ids = [&got, &next].map(|call| call["eventId"].as_str().expect("eventId"));
+    assert!(ids.iter().all(|id| id.starts_with("msg_")) && ids[0] != ids[1], "{ids:?}");
 
     // Someone new is a request, and the secret never comes back out.
     p.land("paper-planes", "bessie--1.txt", "may I?");
