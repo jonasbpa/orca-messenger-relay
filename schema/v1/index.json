@@ -30,7 +30,8 @@
     "group.leave.params.json",
     "health.result.json",
     "test.simulateInbound.params.json",
-    "test.simulateInbound.result.json"
+    "test.simulateInbound.result.json",
+    "connector-manifest.json"
   ],
   "protocol": "1.3"
 }

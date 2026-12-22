@@ -4,11 +4,14 @@
 
 mod connector;
 mod error;
+pub mod manifest;
 pub mod rpc;
 pub mod schema;
 mod types;
 
-pub use connector::{Connector, ConnectorContext, Event, EventSink, MemoryState, SourcedEvent, StateStore};
+pub use connector::{
+    Connector, ConnectorContext, Event, EventSink, MemoryState, Problem, SourcedEvent, StateStore,
+};
 pub use error::*;
 pub use types::*;
 

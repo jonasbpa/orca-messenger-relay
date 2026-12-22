@@ -79,6 +79,7 @@ func (w *whatsApp) start(ctx context.Context, c *connector) error {
 		case *events.Disconnected:
 			c.status("disconnected", "")
 		case *events.LoggedOut:
+			c.authors.forget()
 			c.status("loggedOut", "logged out by WhatsApp; delete the session db and pair again")
 		case *events.PairSuccess:
 			logf("info", "paired successfully")
@@ -88,6 +89,7 @@ func (w *whatsApp) start(ctx context.Context, c *connector) error {
 	if w.client.Store.ID != nil {
 		return w.client.Connect()
 	}
+	c.authors.forget()
 	c.status("pairing", "")
 	if w.pairPhone != "" {
 		if err := w.client.Connect(); err != nil {

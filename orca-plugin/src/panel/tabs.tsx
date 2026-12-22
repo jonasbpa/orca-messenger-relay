@@ -2,18 +2,20 @@
 // The panel's views: the header, the tab bar and one view per tab (Home, WhatsApp, Telegram,
 // Custom, Service, Settings). They read the store's state and call its actions.
 import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
+import { Groups, ConnectorHead, InviteCard, Locks, pending, People, Pairing, Problem, RemoveChannel, Requests } from './channel'
+import { Custom } from './custom'
 import { OptionalTranscription, Transcription } from './transcription'
 import {
   ago,
   checklist,
   connectorsOn,
-  dirty,
   groupsSupported,
   health,
   localBuild,
   maskedWebhookUrl,
   problemText,
   tabOf,
+  titleOf,
   tabHealth,
   TABS,
   type Linked,
@@ -453,10 +455,10 @@ function Home({ v }: { v: Linked }) {
       ? {
           tone: 'bad',
           title: `${problems.length} channel${problems.length > 1 ? 's need' : ' needs'} attention`,
-          text: problems.map((c) => `${c.id}: ${problemText(c)}`).join(' · ')
+          text: problems.map((c) => `${titleOf(c)}: ${problemText(c)}`).join(' · ')
         }
       : waitingForChannel
-        ? { tone: 'warn', title: 'Starting channels', text: starting.map((c) => c.id).join(', ') }
+        ? { tone: 'warn', title: 'Starting channels', text: starting.map(titleOf).join(', ') }
         : relay.webhook.lastDelivered === false
         ? { tone: 'bad', title: 'The last webhook call failed', text: 'Check the webhook URL and that its automation is on.' }
         : !relay.webhook.configured
@@ -517,8 +519,8 @@ function Home({ v }: { v: Linked }) {
         <Tile relay={relay} tab="telegram" name="Telegram" />
         {custom.map((c) => (
           <button key={c.id} type="button" class="tile" onClick={() => s.setTab('custom')}>
-            <Mark channel="custom" size={28} />
-            <span class="tile-name">{c.id}</span>
+            <Mark channel="custom" icon={c.custom?.icon} size={28} />
+            <span class="tile-name">{titleOf(c)}</span>
             <span class="tile-state">
               <Dot tone={health(c).tone} />
               {health(c).label}
@@ -622,7 +624,7 @@ function RequestsWaiting({ relay }: { relay: RelayInfo }) {
         <div class="row">
           {rows.map(({ c, n }) => (
             <Button key={c.id} small onClick={() => s.setTab(tabOf(c))}>
-              {c.id}: {n}
+              {titleOf(c)}: {n}
             </Button>
           ))}
         </div>
@@ -638,7 +640,7 @@ function ConnectChannel() {
     <section class="card card-warn">
       <header class="card-head">
         <h3>
-          <Icon name="users" />
+          <Icon name="group" />
           Connect a channel
         </h3>
         <Pill tone="warn">Required</Pill>
@@ -692,407 +694,13 @@ function Tile({ relay, tab, name }: { relay: RelayInfo | null; tab: 'telegram' |
       )}
       {list.length ? (
         <span class="tile-sub muted">
-          <Icon name="users" size={12} />
+          <Icon name="group" size={12} />
           {people === 0 ? 'Nobody allowed' : `${people} allowed`}
         </span>
       ) : null}
     </button>
   )
 }
-
-// --- A connector's settings -------------------------------------------------------------------
-
-function ConnectorHead({ relay, c, title, kind, badges }: { relay: RelayInfo; c: Connector; title: string; kind: string; badges?: Badge[] }) {
-  const s = useStore()
-  const hl = health(c)
-  const locked = c.envManaged || !relay.editable
-  return (
-    <div class="conn-head">
-      <Mark channel={c.preset === 'telegram' ? 'telegram' : c.preset ? 'whatsapp' : 'custom'} size={36} />
-      <div class="grow">
-        <div class="conn-title">
-          {title}
-          {badges?.map((b) => <Tag key={b.text} {...b} />)}
-        </div>
-        <div class="muted small">{kind}</div>
-      </div>
-      <div class="conn-side">
-        <Pill tone={hl.tone}>{hl.label}</Pill>
-        <Switch label="On" checked={c.enabled} onChange={(on) => s.setEnabled(c, on)} disabled={locked} />
-      </div>
-    </div>
-  )
-}
-
-function CopyId({ id, label, value = id }: { id: string; label: string; value?: string }) {
-  const s = useStore()
-  return (
-    <button type="button" class="link-like id-copy mono" title={`Copy ${label} ${id}`} onClick={() => s.copy(id, label)}>
-      {value}
-    </button>
-  )
-}
-
-function People({ c, locked }: { c: Connector; locked: boolean }) {
-  const s = useStore()
-  const d = s.draft(c)
-  const telegram = c.channel === 'telegram'
-  const whatsapp = c.channel === 'whatsapp'
-  return (
-    <Card title="Who can talk" icon="users" extra={d.allowed.length ? <span class="count">{d.allowed.length}</span> : null}>
-      <div class="stack">
-        {d.allowed.length === 0 ? (
-          <Note tone="warn">
-            {telegram
-              ? 'Nobody yet: the bot ignores every message until you add someone. Message the bot on Telegram: it answers with your user ID.'
-              : whatsapp
-                ? 'Nobody yet: the bot ignores every message until you add the phone numbers that may talk to it.'
-                : 'Nobody yet: add the IDs that may talk to the bot.'}
-          </Note>
-        ) : (
-          <div class="list">
-            {d.allowed.map((p) => {
-              const who = c.contacts?.[p]
-              const label = telegram ? 'User ID' : whatsapp ? 'Phone number' : 'ID'
-              const shown = whatsapp ? `+${p}` : `ID ${p}`
-              const handle = who?.username ? `@${who.username}` : null
-              const title = [who?.name, whatsapp && who?.name ? shown : handle].filter(Boolean).join(' ')
-              return (
-                <div key={p} class="list-row person" title={`${label} ${p}`}>
-                  <Icon name="users" size={16} />
-                  <span class="grow">
-                    {title ? <strong>{title}</strong> : null}
-                    {telegram && title ? null : <CopyId id={p} label={label} value={whatsapp && !title ? shown : `ID ${p}`} />}
-                    {title ? null : <span class="muted small">Name appears once they write.</span>}
-                  </span>
-                  {telegram && title ? <IconButton icon="copy" label={`Copy user ID ${p}`} onClick={() => s.copy(p, label)} /> : null}
-                  {locked ? null : (
-                    <button type="button" class="chip-x" aria-label={`Remove ${title || shown}`} title="Remove" disabled={!!s.state.busy} onClick={() => s.removePerson(c, p)}>
-                      <Icon name="x" size={12} />
-                    </button>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-        {locked ? null : (
-          <Field
-            label={telegram ? 'Add by Telegram ID' : whatsapp ? 'Add a phone number' : 'Add someone'}
-            hint={
-              telegram
-                ? 'Digits only. Several at once: separate them with commas.'
-                : whatsapp
-                  ? 'With the country code; spaces and dashes are fine. Several at once: separate them with commas.'
-                  : 'The ID the connector uses for a sender.'
-            }
-            error={d.personError}
-          >
-            <div class="input-row">
-              <TextInput
-                value={d.personInput}
-                onInput={(x) => s.edit(c, { personInput: x, personError: null })}
-                label={telegram ? 'Telegram user ID' : whatsapp ? 'Phone number' : 'ID'}
-                placeholder={telegram ? '123456789' : whatsapp ? '+1 555 010 0100' : 'ID'}
-                onEnter={() => s.addPerson(c)}
-                mono
-              />
-              <Button icon="plus" disabled={!d.personInput.trim()} onClick={() => s.addPerson(c)}>
-                Add
-              </Button>
-            </div>
-          </Field>
-        )}
-      </div>
-    </Card>
-  )
-}
-
-const GROUP_MODES: { value: GroupMode; label: string }[] = [
-  { value: 'off', label: 'Off' },
-  { value: 'mentions', label: 'When mentioned' },
-  { value: 'all', label: 'Every message' }
-]
-
-function groupChoices(c: Connector, ticked: string[]): SeenGroup[] {
-  const seen = c.seenGroups ?? []
-  const missing = [...c.groups.allowed, ...ticked]
-    .filter((id, i, all) => all.indexOf(id) === i && !seen.some((g) => g.id === id))
-    .map((id) => ({ id, lastSeen: 0 }))
-  return [...seen, ...missing]
-}
-
-/** Pending requests of a channel: who is waiting (not ignored, the bot still in the group). */
-export function pending(c: Connector): RequestItem[] {
-  return (c.requests ?? []).filter((r) => !r.ignored && !r.left)
-}
-
-function who(r: RequestItem): string {
-  if (r.kind === 'group') return r.name ?? r.id
-  return [r.name, r.username ? `@${r.username}` : null].filter(Boolean).join(' ') || r.id
-}
-
-/** People and groups that wrote to the bot without being allowed. Their text is untrusted:
- *  shown as plain text only. */
-function Requests({ c, locked }: { c: Connector; locked: boolean }) {
-  const s = useStore()
-  const all = c.requests ?? []
-  if (!c.strangersSupported && all.length === 0) return null
-  const open = pending(c)
-  const ignored = all.filter((r) => r.ignored)
-  const left = all.filter((r) => r.left && !r.ignored)
-  return (
-    <Card title="Requests" icon="bell" extra={open.length ? <span class="count count-warn">{open.length}</span> : null}>
-      <div class="stack">
-        {open.length === 0 ? (
-          <p class="muted small">Nobody is waiting. People who write to the bot without being allowed, and groups it is added to, show up here.</p>
-        ) : (
-          <div class="list">
-            {open.map((r) => (
-              <div key={`${r.kind}:${r.id}`} class="list-row request">
-                <Icon name={r.kind === 'group' ? 'group' : 'users'} size={16} />
-                <span class="grow">
-                  <strong>{who(r)}</strong>
-                  <span class="muted small mono">{r.id}</span>
-                  {r.preview ? <span class="preview small" title="What they wrote (untrusted)">“{r.preview}”</span> : null}
-                  <span class="muted small">
-                    {r.count} {r.count === 1 ? 'message' : 'messages'} · first {ago(r.firstSeen, s.state.now)}
-                  </span>
-                </span>
-                {locked ? null : (
-                  <span class="row">
-                    <Button icon="check" variant="primary" small busy={`allow:${r.id}`} onClick={() => s.allowRequest(c, r)}>
-                      Allow
-                    </Button>
-                    <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'ignore')}>
-                      Ignore
-                    </Button>
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-        {left.length ? (
-          <p class="muted small">
-            Left: {left.map(who).join(', ')} (auto-leave). To bring the bot back, allow the group and add the bot to it again.
-          </p>
-        ) : null}
-        {ignored.length ? (
-          <Disclosure icon="x" title={`Ignored (${ignored.length})`}>
-            <div class="list">
-              {ignored.map((r) => (
-                <div key={`${r.kind}:${r.id}`} class="list-row request">
-                  <Icon name={r.kind === 'group' ? 'group' : 'users'} size={16} />
-                  <span class="grow">
-                    <strong>{who(r)}</strong>
-                    <span class="muted small mono">{r.id}</span>
-                  </span>
-                  <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'unignore')}>
-                    Undo
-                  </Button>
-                </div>
-              ))}
-            </div>
-          </Disclosure>
-        ) : null}
-      </div>
-    </Card>
-  )
-}
-
-/** One-time invites: a link (Telegram, or WhatsApp once the number is known) or a code to send. */
-function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
-  const s = useStore()
-  if (!c.strangersSupported || locked) return null
-  const made = s.state.invites[c.id]
-  const open = c.invites ?? []
-  const telegram = c.channel === 'telegram'
-  const whatsapp = c.channel === 'whatsapp'
-  const whatsappLink = whatsapp && /^\d+$/.test(c.account ?? '')
-  return (
-    <Card title="Invite someone" icon="link">
-      <div class="stack">
-        <p class="muted small">
-          {telegram
-            ? 'A one-time link: whoever opens it and presses Start may talk to the bot, and gets a short welcome.'
-            : whatsappLink
-              ? 'Open the link in WhatsApp and send the prefilled message to join.'
-              : 'A one-time code: whoever sends it as their first message may talk to the bot, and gets a short welcome.'}{' '}
-          It works once and expires in 24 hours.
-        </p>
-        {made ? (
-          <div class="invite">
-            {made.qr ? <QrCode size={made.qr.size} path={made.qr.path} label="Invite link QR code" /> : null}
-            <div class="secret-out">
-              <code class="mono">{made.link ?? made.code}</code>
-              <Button icon="copy" small onClick={() => s.copy(made.link ?? made.code, made.link ? 'Invite link' : 'Invite code')}>
-                Copy
-              </Button>
-            </div>
-            {made.link || !whatsapp ? null : <p class="muted small">Ask them to send this code to the bot's WhatsApp number.</p>}
-          </div>
-        ) : null}
-        <div class="row">
-          <Button icon="plus" variant={made ? 'secondary' : 'primary'} busy={`invite:${c.id}`} onClick={() => s.makeInvite(c)}>
-            {made ? 'Make another' : telegram || whatsappLink ? 'Make an invite link' : 'Make an invite code'}
-          </Button>
-        </div>
-        {open.length ? (
-          <div class="list">
-            {open.map((i) => (
-              <div key={i.id} class="list-row request">
-                <Icon name="key" size={16} />
-                <span class="grow">
-                  <strong class="mono">…{i.hint}</strong>
-                  <span class="muted small">expires {new Date(i.expires).toLocaleString()}</span>
-                </span>
-                <Button small variant="ghost" busy={`revoke:${i.id}`} onClick={() => s.revokeInvite(c, i.id)}>
-                  Revoke
-                </Button>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </div>
-    </Card>
-  )
-}
-
-function Groups({ c, locked }: { c: Connector; locked: boolean }) {
-  const s = useStore()
-  const readsGroups = groupsSupported(c)
-  if (!readsGroups && !c.leaveGroupsSupported) return null
-  const d = s.draft(c)
-  const telegram = c.channel === 'telegram'
-  const off = readsGroups && d.groupMode === 'off'
-  const choices = groupChoices(c, d.groups).filter((g) => !off || d.groups.includes(g.id))
-  return (
-    <Card title="Groups" icon="group">
-      <div class="stack">
-        {readsGroups ? (
-          <Segmented label="When the bot reads groups" options={GROUP_MODES} value={d.groupMode} onChange={(m) => s.edit(c, { groupMode: m })} disabled={locked} />
-        ) : null}
-        {c.leaveGroupsSupported ? (
-          <Switch
-            label={`Leave groups you have not allowed after ${c.autoLeaveMinutes ?? 10} minutes`}
-            checked={c.autoLeaveMinutes != null}
-            onChange={(on) => s.setAutoLeave(c, on)}
-            disabled={locked}
-          />
-        ) : null}
-        {telegram ? (
-          <Note tone="info">
-            In @BotFather, <code>/setjoingroups</code> stops others from adding the bot to groups, and <code>/setprivacy</code> decides whether it sees
-            every group message or only those meant for it.
-          </Note>
-        ) : null}
-        {off && choices.length === 0 ? (
-          <p class="muted small">The bot stays out of group chats.</p>
-        ) : (
-          <div class="stack">
-            <p class="muted small">
-              {!readsGroups ? 'Group messages stay in WhatsApp.' : off ? 'Group messages are off.' : d.groupMode === 'mentions'
-                ? 'In the groups ticked below, the bot reads only messages that mention it or reply to it.'
-                : 'In the groups ticked below, the bot reads every message.'}
-            </p>
-            {choices.length === 0 ? (
-              <Note tone="info">Add the bot to a group and send a message there: the group shows up here to tick.</Note>
-            ) : (
-              <div class="list">
-                {choices.map((g) => (
-                  <div key={g.id} class="list-row check-row" title={`Group ID ${g.id}`}>
-                    <label class="row">
-                      <input
-                        type="checkbox"
-                        aria-label={g.name ?? `Group ID ${g.id}`}
-                        checked={d.groups.includes(g.id)}
-                        disabled={locked || !!s.state.busy}
-                        onChange={(e) => s.toggleGroup(c, g.id, e.currentTarget.checked)}
-                      />
-                      <Icon name="group" size={16} />
-                    </label>
-                    <span class="grow">
-                      {g.name ? <strong>{g.name}</strong> : null}
-                      <CopyId id={g.id} label="Group ID" value={`ID ${g.id}`} />
-                      {g.name ? null : <span class="muted small">Title appears after the bot sees a message.</span>}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-            {locked || off ? null : (
-              <Field label="Add a group by ID" error={d.groupError}>
-                <div class="input-row">
-                  <TextInput
-                    value={d.groupInput}
-                    onInput={(x) => s.edit(c, { groupInput: x, groupError: null })}
-                    label="Group ID"
-                    placeholder={telegram ? '-1001234567890' : '120363000000000000@g.us'}
-                    onEnter={() => s.addGroup(c)}
-                    mono
-                  />
-                  <Button icon="plus" disabled={!d.groupInput.trim()} onClick={() => s.addGroup(c)}>
-                    Add
-                  </Button>
-                </div>
-              </Field>
-            )}
-            {readsGroups ? <Switch label="Anyone in these groups may talk to the bot" checked={d.anyone} onChange={(on) => s.edit(c, { anyone: on })} disabled={locked} /> : null}
-            {telegram && d.groupMode === 'all' ? <Note tone="info">To read every message, turn privacy mode off with /setprivacy in @BotFather.</Note> : null}
-          </div>
-        )}
-      </div>
-    </Card>
-  )
-}
-
-function SaveBar({ c }: { c: Connector }) {
-  const s = useStore()
-  if (!dirty(c, s.state.drafts[c.id])) return null
-  return (
-    <div class="savebar" role="region" aria-label="Unsaved changes">
-      <span class="grow">
-        <Dot tone="warn" />
-        Unsaved changes
-      </span>
-      <Button variant="ghost" small onClick={() => s.discard(c)}>
-        Discard
-      </Button>
-      <Button icon="check" variant="primary" small busy={`save:${c.id}`} onClick={() => s.saveDraft(c)}>
-        Save
-      </Button>
-    </div>
-  )
-}
-
-function RemoveChannel({ c, locked }: { c: Connector; locked: boolean }) {
-  const s = useStore()
-  if (locked) return null
-  return (
-    <Disclosure icon="trash" title={`Remove ${c.id}`}>
-      <p class="muted small">
-        {c.channel === 'whatsapp'
-          ? 'The channel leaves the relay. Its WhatsApp session stays on disk, so adding it again may not need a new QR code.'
-          : 'The channel leaves the relay; you can add it again later.'}
-      </p>
-      <div class="row">
-        <Button icon="trash" variant="danger" busy={`remove:${c.id}`} onClick={() => s.remove(c)}>
-          Remove {c.id}
-        </Button>
-      </div>
-    </Disclosure>
-  )
-}
-
-function Locks({ c, relay }: { c: Connector; relay: RelayInfo }) {
-  if (c.envManaged) return <Note tone="info">Set by RELAY_* variables on the relay's machine: change it there.</Note>
-  if (!relay.editable) return <Note tone="info">Read only: {relay.readOnly ?? 'the relay cannot change its settings'}.</Note>
-  return null
-}
-
-const Problem = ({ c, skip }: { c: Connector; skip?: string }) =>
-  c.enabled && c.detail && c.state !== 'connected' && c.state !== skip ? <Note tone="danger">{problemText(c)}</Note> : null
 
 // --- WhatsApp ---------------------------------------------------------------------------------
 
@@ -1157,39 +765,6 @@ function WhatsApp({ v }: { v: Linked }) {
   )
 }
 
-function Pairing({ c }: { c: Connector }) {
-  const s = useStore()
-  if (!c.enabled || c.state !== 'pairing') return null
-  const p = s.state.pairing[c.id]
-  const byCode = p?.kind === 'code'
-  return (
-    <Card title="Link the phone" icon="qr">
-      <div class="pair">
-        {p?.qr ? (
-          <QrCode size={p.qr.size} path={p.qr.path} label="WhatsApp pairing QR code" />
-        ) : byCode && p.value ? (
-          <div class="pair-code mono" aria-label="Pairing code">
-            {p.value}
-          </div>
-        ) : (
-          <div class="qr qr-wait">
-            <Spinner />
-            <span class="muted small">Waiting for the code...</span>
-          </div>
-        )}
-        <ol class="howto">
-          <li>Open WhatsApp on the phone.</li>
-          <li>
-            <strong>Settings › Linked devices › Link a device</strong>
-            {byCode ? ', then Link with phone number instead.' : '.'}
-          </li>
-          <li>{byCode ? 'Type the code above.' : 'Point the phone at this code. It renews by itself.'}</li>
-        </ol>
-      </div>
-    </Card>
-  )
-}
-
 function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
   const locked = c.envManaged || !relay.editable
   return (
@@ -1197,12 +772,15 @@ function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
       <ConnectorHead
         relay={relay}
         c={c}
-        title="WhatsApp"
         kind={c.preset === 'whatsmeow' ? 'whatsmeow connector' : 'whatsapp-rust connector'}
         badges={WA_BADGES[c.preset ?? '']}
       />
       <Locks c={c} relay={relay} />
-      <Pairing c={c} />
+      <Pairing c={c} steps={(byCode) => [
+        'Open WhatsApp on the phone.',
+        <><strong>Settings › Linked devices › Link a device</strong>{byCode ? ', then Link with phone number instead.' : '.'}</>,
+        byCode ? 'Type the code above.' : 'Point the phone at this code. It renews by itself.'
+      ]} />
       <Problem c={c} skip="pairing" />
       {c.state === 'loggedOut' ? (
         <Note tone="danger">The phone unlinked this device. Turn the channel off and on again to get a new QR code.</Note>
@@ -1213,7 +791,6 @@ function WhatsAppConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
       <Groups c={c} locked={locked} />
       {c.lastInbound ? <p class="muted small">Last message {ago(Date.parse(c.lastInbound), Date.now())}.</p> : null}
       <RemoveChannel c={c} locked={locked} />
-      <SaveBar c={c} />
     </div>
   )
 }
@@ -1291,7 +868,7 @@ function TelegramConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
   const reset = { tgReplace: null, tgToken: '', tgCheck: { status: 'idle' as const, text: '' } }
   return (
     <div class="stack-lg">
-      <ConnectorHead relay={relay} c={c} title="Telegram" kind="Built-in connector" />
+      <ConnectorHead relay={relay} c={c} kind="Built-in connector" />
       <Locks c={c} relay={relay} />
       <Problem c={c} />
       <Requests c={c} locked={locked} />
@@ -1333,94 +910,6 @@ function TelegramConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
         )}
       </Card>
       <RemoveChannel c={c} locked={locked} />
-      <SaveBar c={c} />
-    </div>
-  )
-}
-
-// --- Custom connectors ------------------------------------------------------------------------
-
-function Custom({ v }: { v: Linked }) {
-  const s = useStore()
-  const relay = v.relay
-  if (!relay) return <RelayDown v={v} />
-  const list = connectorsOn(relay, 'custom')
-  const f = s.state.custom
-  const local = v.link.kind === 'local'
-  const setF = (patch: Partial<typeof f>) => s.set({ custom: { ...f, error: null, ...patch } })
-  const open = (
-    <Button icon="plus" variant={list.length ? 'secondary' : 'primary'} disabled={!relay.editable} onClick={() => setF({ open: true })}>
-      Add a connector
-    </Button>
-  )
-  return (
-    <div class="stack-lg">
-      {list.length === 0 && !f.open ? (
-        <Empty
-          art={<Mark channel="custom" size={44} />}
-          title="Your own connectors"
-          text="Bring another messenger (Signal, Matrix, Slack...) with a connector program of your own. It speaks the orca-relay connector protocol on stdin and stdout."
-        >
-          {local ? open : null}
-        </Empty>
-      ) : null}
-      {list.length ? <WebhookMissing v={v} /> : null}
-      {list.map((c) => (
-        <CustomConnector key={c.id} relay={relay} c={c} />
-      ))}
-      {!local ? (
-        <Note tone="info">Connectors of your own are added on the relay's machine: a relay on another machine never runs a program it is sent.</Note>
-      ) : f.open ? (
-        <Card title="Add a connector" icon="plus">
-          <div class="stack">
-            <div class="grid2">
-              <Field label="ID" hint="Names it in relay.toml.">
-                <TextInput value={f.id} onInput={(x) => setF({ id: x })} label="Connector ID" placeholder="signal" mono />
-              </Field>
-              <Field label="Channel" hint="What bots name in replies.">
-                <TextInput value={f.channel} onInput={(x) => setF({ channel: x })} label="Channel" placeholder="signal" mono />
-              </Field>
-            </div>
-            <Field label="Command" hint="The program and its arguments. Quote a path with spaces.">
-              <TextInput value={f.command} onInput={(x) => setF({ command: x })} label="Command" placeholder="node C:\bridges\signal\main.js" mono />
-            </Field>
-            <Field label="Who may talk" hint="Optional now: one ID per line, or later on this tab.">
-              <textarea class="input mono" rows={2} aria-label="Who may talk" value={f.allowed} onInput={(e) => setF({ allowed: e.currentTarget.value })} />
-            </Field>
-            {f.error ? <Note tone="danger">{f.error}</Note> : null}
-            <div class="row">
-              <Button icon="plus" variant="primary" busy="add:custom" onClick={() => s.addCustom()}>
-                Add connector
-              </Button>
-              <Button variant="ghost" onClick={() => setF({ open: false })}>
-                Cancel
-              </Button>
-            </div>
-            <p class="muted small">
-              Test it first with <code>orca-relay conformance -- &lt;command&gt;</code>.
-            </p>
-          </div>
-        </Card>
-      ) : list.length ? (
-        <div class="row">{open}</div>
-      ) : null}
-    </div>
-  )
-}
-
-function CustomConnector({ relay, c }: { relay: RelayInfo; c: Connector }) {
-  const locked = c.envManaged || !relay.editable
-  return (
-    <div class="stack-lg">
-      <ConnectorHead relay={relay} c={c} title={c.id} kind={`${c.kind} connector · channel ${c.channel}`} />
-      <Locks c={c} relay={relay} />
-      <Problem c={c} />
-      <Requests c={c} locked={locked} />
-      <People c={c} locked={locked} />
-      <InviteCard c={c} locked={locked} />
-      <Groups c={c} locked={locked} />
-      <RemoveChannel c={c} locked={locked} />
-      <SaveBar c={c} />
     </div>
   )
 }
@@ -1996,7 +1485,7 @@ function Body() {
       ) : tab === 'telegram' ? (
         <Telegram v={lv} />
       ) : tab === 'custom' ? (
-        <Custom v={lv} />
+        <Custom v={lv} down={<RelayDown v={lv} />} missing={<WebhookMissing v={lv} />} />
       ) : tab === 'service' ? (
         <Service v={lv} />
       ) : (

@@ -1,62 +1,28 @@
-// Pure mapping between Baileys messages and the protocol's neutral types (test/mapping.test.js).
-import { extname } from 'node:path';
-
-/** Media bigger than this is not stored; the message arrives with an error. */
-export const MAX_INBOUND_BYTES = 25 << 20;
-/** Files the bot sends are capped here (anything bigger should go as a link). */
-export const MAX_FILE_BYTES = 64 << 20;
+// Turns a Baileys message into the protocol's neutral `inbound` message. Pure, so it is easy to
+// test (test/mapping.test.js); what the relay gets to hear of it is inbound.js.
+import { contactFrom, extractText, mediaPlan, unwrap } from './content.js';
 
 // proto.Message.ProtocolMessage.Type values.
 const REVOKE = 0;
 const MESSAGE_EDIT = 14;
 
-export const digitsOnly = (s) => String(s ?? '').replace(/\D/g, '');
-
-/** The user part of a JID (`15551234567@s.whatsapp.net` → `15551234567`). */
+/** The user part of a JID (`15551234567:3@s.whatsapp.net` is `15551234567`). */
 export const userOf = (jid) => String(jid ?? '').split('@')[0].split(':')[0];
 
 const server = (jid) => String(jid ?? '').split('@')[1] ?? '';
 
-/** A phone JID can include a device suffix. A LID is not a phone number. */
+export const isGroup = (jid) => server(jid) === 'g.us';
+
+/**
+ * The phone number of a JID, or ''. WhatsApp names people in two ways: by phone number
+ * (`…@s.whatsapp.net`) and, more and more, by a LID (`…@lid`), which is not a phone number.
+ */
 export function phoneFromJid(jid) {
   const user = userOf(jid);
   return server(jid) === 's.whatsapp.net' && /^\d+$/.test(user) ? user : '';
 }
 
-/** Unwraps ephemeral, view-once, edited and document-with-caption wrappers. */
-export function unwrap(message) {
-  let m = message;
-  for (let i = 0; i < 6 && m; i++) {
-    const inner =
-      m.ephemeralMessage?.message ??
-      m.viewOnceMessage?.message ??
-      m.viewOnceMessageV2?.message ??
-      m.viewOnceMessageV2Extension?.message ??
-      m.documentWithCaptionMessage?.message ??
-      m.editedMessage?.message ??
-      m.deviceSentMessage?.message;
-    if (!inner) break;
-    m = inner;
-  }
-  return m;
-}
-
-/** Text or caption of a message, and its kind. */
-export function extractText(m) {
-  if (!m) return { text: '', kind: 'unknown' };
-  if (m.conversation) return { text: m.conversation, kind: 'text' };
-  if (m.extendedTextMessage) return { text: m.extendedTextMessage.text ?? '', kind: 'text' };
-  if (m.imageMessage) return { text: m.imageMessage.caption ?? '', kind: 'image' };
-  if (m.audioMessage) return { text: '', kind: 'audio' };
-  if (m.documentMessage) return { text: m.documentMessage.caption ?? '', kind: 'document' };
-  if (m.stickerMessage) return { text: '', kind: 'sticker' };
-  if (m.locationMessage) return { text: m.locationMessage.comment ?? '', kind: 'location' };
-  if (m.liveLocationMessage) return { text: m.liveLocationMessage.caption ?? '', kind: 'location' };
-  if (m.contactMessage || m.contactsArrayMessage) return { text: '', kind: 'contact' };
-  if (m.videoMessage) return { text: m.videoMessage.caption ?? '', kind: 'unknown' };
-  return { text: '', kind: 'unknown' };
-}
-
+/** Where WhatsApp puts a message's context: what it quotes and whom it mentions. */
 const CONTEXT_KEYS = [
   'extendedTextMessage',
   'imageMessage',
@@ -67,148 +33,77 @@ const CONTEXT_KEYS = [
   'locationMessage',
   'contactMessage',
 ];
+const contexts = (m) => CONTEXT_KEYS.map((key) => m?.[key]?.contextInfo).filter(Boolean);
 
-export function quotedContext(m) {
-  for (const key of CONTEXT_KEYS) {
-    const ci = m?.[key]?.contextInfo;
-    if (ci?.stanzaId) return ci;
-  }
-  return undefined;
+/** Whether a group message is meant for the bot: it mentions it (by phone or LID) or replies to it. */
+export function mentionsBot(m, ownUsers) {
+  const own = (jid) => ownUsers.includes(userOf(jid));
+  return contexts(m).some((ci) => (ci.mentionedJid ?? []).some(own) || Boolean(ci.stanzaId && own(ci.participant)));
 }
 
-/** "bot" when the quoted participant is this linked number (phone or LID), else "owner". */
-export function quotedFrom(ci, ownUsers) {
-  const user = userOf(ci?.participant);
-  return user && ownUsers.includes(user) ? 'bot' : 'owner';
+/** Who wrote a quoted message. In a group it need not be the one who quotes it. */
+function quotedFrom(ci, ownUsers, inGroup) {
+  if (ownUsers.includes(userOf(ci.participant))) return 'bot';
+  return inGroup ? 'unknown' : 'owner';
 }
-
-/** Media of a message: what to store and whether there is something to download. */
-export function mediaPlan(m) {
-  const size = (n) => (n === undefined || n === null ? undefined : Number(n));
-  let media;
-  if (m.audioMessage) {
-    const a = m.audioMessage;
-    media = { mime: a.mimetype, seconds: a.seconds ?? undefined, voice: Boolean(a.ptt), size: size(a.fileLength) };
-  } else if (m.imageMessage) {
-    media = { mime: m.imageMessage.mimetype, size: size(m.imageMessage.fileLength) };
-  } else if (m.documentMessage) {
-    const d = m.documentMessage;
-    media = { mime: d.mimetype, fileName: d.fileName ?? undefined, size: size(d.fileLength) };
-  } else if (m.stickerMessage) {
-    media = { mime: m.stickerMessage.mimetype ?? 'image/webp', size: size(m.stickerMessage.fileLength) };
-  } else if (m.videoMessage) {
-    return { media: { mime: m.videoMessage.mimetype ?? 'video/mp4', error: 'video is not supported' }, download: false };
-  } else {
-    return { media: undefined, download: false };
-  }
-  media.mime ||= 'application/octet-stream';
-  for (const k of Object.keys(media)) if (media[k] === undefined || media[k] === false) delete media[k];
-  if (media.size > MAX_INBOUND_BYTES) return { media: { ...media, error: 'file is too large' }, download: false };
-  return { media, download: true };
-}
-
-export function vcardPhones(vcard) {
-  return String(vcard ?? '')
-    .split(/\r?\n/)
-    .map((line) => {
-      const colon = line.indexOf(':');
-      if (colon < 0) return '';
-      const name = line.slice(0, colon).split(';')[0].toUpperCase();
-      return name.endsWith('TEL') ? line.slice(colon + 1).trim() : '';
-    })
-    .filter(Boolean);
-}
-
-export function buildVcard(name, phone) {
-  return `BEGIN:VCARD\nVERSION:3.0\nFN:${name}\nTEL;type=CELL;waid=${digitsOnly(phone)}:${phone}\nEND:VCARD`;
-}
-
-const contactFrom = (c) => ({ name: c.displayName ?? '', phones: vcardPhones(c.vcard), ...(c.vcard ? { vcard: c.vcard } : {}) });
 
 /**
  * Turns a Baileys message into an inbound message, or `{ drop }` with the reason.
- * `phone` is the sender's resolved phone number.
+ * `phone` is the sender's phone number, '' when WhatsApp only tells their LID. With `groups` on,
+ * group messages come through whoever wrote them, with `group` and `mentioned`: the relay applies
+ * the owner's group settings.
  */
-export function mapMessage(wa, { phone, allowed, ownUsers }) {
+export function mapMessage(wa, { phone, allowed, ownUsers, groups = false }) {
   const key = wa.key ?? {};
   const chat = key.remoteJid ?? '';
+  const inGroup = isGroup(chat);
   if (key.fromMe) return { drop: 'own' };
-  if (server(chat) === 'g.us') return { drop: 'group' };
+  if (inGroup && !groups) return { drop: 'group' };
   if (server(chat) === 'broadcast' || server(chat) === 'newsletter') return { drop: 'broadcast' };
-  if (!phone || !allowed.has(phone)) return { drop: 'not-allowed' };
+  if (!inGroup && (!phone || !allowed.has(phone))) return { drop: 'not-allowed' };
 
+  const m = unwrap(wa.message);
+  const pm = m?.protocolMessage;
+  const edited = pm?.type === MESSAGE_EDIT ? unwrap(pm.editedMessage) : undefined;
   const msg = {
     id: key.id,
     chat,
-    sender: phone,
+    // `lid:` keeps a LID from ever matching a phone number in the allowlist.
+    sender: phone || `lid:${userOf(key.participant)}`,
     ...(wa.pushName ? { senderName: wa.pushName } : {}),
     ts: Number(wa.messageTimestamp ?? 0),
+    ...(inGroup ? { group: {}, mentioned: mentionsBot(edited ?? m, ownUsers) } : {}),
   };
-  const m = unwrap(wa.message);
-  const pm = m?.protocolMessage;
+
+  // Edits and deletes are about an earlier message: they carry its ID, not their own.
   if (pm) {
-    if (pm.type === MESSAGE_EDIT) {
-      const { text, kind } = extractText(unwrap(pm.editedMessage));
-      return { msg: { ...msg, id: pm.key?.id ?? msg.id, text, kind, edited: true }, download: false };
-    }
-    if (pm.type === REVOKE) {
-      return { msg: { ...msg, id: pm.key?.id ?? msg.id, text: '', kind: 'text', deleted: true }, download: false };
-    }
+    msg.id = pm.key?.id ?? msg.id;
+    if (edited) return { msg: { ...msg, ...extractText(edited), edited: true }, download: false };
+    if (pm.type === REVOKE) return { msg: { ...msg, text: '', kind: 'text', deleted: true }, download: false };
     return { drop: 'empty' };
   }
   if (!m || m.reactionMessage || m.pollUpdateMessage) return { drop: 'empty' };
 
-  const { text, kind } = extractText(m);
-  Object.assign(msg, { text, kind });
+  Object.assign(msg, extractText(m));
   if (wa.message?.editedMessage) msg.edited = true;
-  const ci = quotedContext(m);
-  if (ci) {
-    const quoted = extractText(unwrap(ci.quotedMessage)).text;
-    msg.quoted = { id: ci.stanzaId, ...(quoted ? { text: quoted } : {}), from: quotedFrom(ci, ownUsers) };
+  const quote = contexts(m).find((ci) => ci.stanzaId);
+  if (quote) {
+    const { text } = extractText(unwrap(quote.quotedMessage));
+    msg.quoted = { id: quote.stanzaId, ...(text ? { text } : {}), from: quotedFrom(quote, ownUsers, inGroup) };
   }
-  if (m.locationMessage || m.liveLocationMessage) {
-    const l = m.locationMessage ?? m.liveLocationMessage;
+  const place = m.locationMessage ?? m.liveLocationMessage;
+  if (place) {
     msg.location = {
-      latitude: Number(l.degreesLatitude ?? 0),
-      longitude: Number(l.degreesLongitude ?? 0),
-      ...(l.name ? { name: l.name } : {}),
-      ...(l.address ? { address: l.address } : {}),
+      latitude: Number(place.degreesLatitude ?? 0),
+      longitude: Number(place.degreesLongitude ?? 0),
+      ...(place.name ? { name: place.name } : {}),
+      ...(place.address ? { address: place.address } : {}),
     };
   }
   if (m.contactMessage) msg.contacts = [contactFrom(m.contactMessage)];
   if (m.contactsArrayMessage) msg.contacts = (m.contactsArrayMessage.contacts ?? []).map(contactFrom);
-  if (m.stickerMessage) msg.sticker = { ...(m.stickerMessage.isAnimated ? { animated: true } : {}) };
+  if (m.stickerMessage) msg.sticker = m.stickerMessage.isAnimated ? { animated: true } : {};
   const { media, download } = mediaPlan(m);
   if (media) msg.media = media;
   return { msg, download };
 }
-
-const EXT_BY_MIME = {
-  'audio/ogg': '.ogg',
-  'audio/mpeg': '.mp3',
-  'audio/mp4': '.m4a',
-  'image/jpeg': '.jpg',
-  'image/png': '.png',
-  'image/webp': '.webp',
-  'application/pdf': '.pdf',
-};
-
-export function extensionFor(mime, fileName) {
-  const ext = extname(fileName ?? '');
-  if (ext && ext.length <= 8) return ext.toLowerCase();
-  return EXT_BY_MIME[String(mime ?? '').split(';')[0].trim()] ?? '.bin';
-}
-
-export function safeName(id) {
-  const name = String(id ?? '').replace(/[^A-Za-z0-9]/g, '');
-  return name || `media-${Date.now()}`;
-}
-
-/** Reply context quoting the owner's message `replyTo` (in a direct chat the chat is the sender). */
-export function quoting(chat, replyTo) {
-  if (!replyTo) return undefined;
-  return { stanzaId: replyTo, participant: chat, quotedMessage: { conversation: '' } };
-}
-
-/** Key of a message in a direct chat: fromMe for the bot's own messages, else the owner's. */
-export const messageKey = (chat, id, fromMe) => ({ remoteJid: chat, id, fromMe });

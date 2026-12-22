@@ -30,6 +30,10 @@ struct Mock {
     file_error: Mutex<Option<(String, ConnectorError)>>,
     sink: Mutex<Option<EventSink>>,
     next: Mutex<u64>,
+    starts: Mutex<usize>,
+    stops: Mutex<usize>,
+    /// The settings of the last start.
+    settings: Mutex<Value>,
 }
 
 #[async_trait]
@@ -53,7 +57,10 @@ impl Connector for Mock {
         q.force_reply = Some(true);
         caps.questions = Some(q);
         caps.leave_groups = Some(true);
-        Ok(InitializeResult::new(ConnectorInfo::new("mock", "telegram", "0"), caps))
+        *self.starts.lock().unwrap() += 1;
+        *self.settings.lock().unwrap() = ctx.params.settings.clone();
+        let platform = if ctx.params.instance == "whatsapp" { "whatsapp" } else { "telegram" };
+        Ok(InitializeResult::new(ConnectorInfo::new("mock", platform, "0"), caps))
     }
 
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
@@ -75,11 +82,23 @@ impl Connector for Mock {
     }
 
     async fn shutdown(&self) -> Result<(), ConnectorError> {
+        *self.stops.lock().unwrap() += 1;
         Ok(())
     }
 }
 
 impl Mock {
+    /// Waits until it was started `n` times in all.
+    async fn started(&self, n: usize) {
+        for _ in 0..200 {
+            if *self.starts.lock().unwrap() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("started {} time(s), not {n}", self.starts.lock().unwrap());
+    }
+
     fn sink(&self) -> EventSink {
         self.sink.lock().unwrap().clone().expect("started")
     }
@@ -215,6 +234,7 @@ async fn start_relay_tweaked(
         command: vec![],
         settings,
         enabled: true,
+        ..Default::default()
     });
     tweak(&mut config);
     let mock = Arc::new(Mock::default());
@@ -1031,7 +1051,7 @@ async fn a_shutdown_request_stops_the_relay_like_ctrl_c() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts() {
+async fn the_admin_token_edits_connectors_in_relay_toml_and_only_they_restart() {
     const ADMIN: &str = "fedcba9876543210fedcba9876543210";
     const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
     let port = free_port();
@@ -1139,21 +1159,35 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
         .await
         .unwrap();
     assert_eq!(res.status().as_u16(), 200);
-    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
-    assert_eq!(exit, relay_server::Exit::Restart);
+    assert_eq!(res.json::<Value>().await.unwrap()["restarting"], false);
+    mock.started(2).await;
+    assert_eq!(*mock.stops.lock().unwrap(), 1, "the old one stopped first");
+    assert_eq!(mock.settings.lock().unwrap()["allowed"], json!(["42", "7"]));
+    // The new sender gets through, and the relay itself never went away.
+    let mut m = inbound("new-1", "hello");
+    (m.sender, m.chat) = ("7".into(), "7".into());
+    assert!(mock.sink().inbound(m).await.unwrap().accepted);
     let after = std::fs::read_to_string(&file).unwrap();
     assert!(after.starts_with("# kept comment"));
     assert!(after.contains(BOT_TOKEN));
     let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "7"]);
 
+    // What the relay does by itself needs no new connection.
+    let res = client
+        .put(format!("{base}/v1/connectors/telegram"))
+        .bearer_auth(ADMIN)
+        .json(&json!({"autoLeave": true, "autoLeaveMinutes": 5}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let res = client.get(format!("{base}/v1/connectors")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.json::<Value>().await.unwrap()["connectors"][0]["autoLeaveMinutes"], 5);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*mock.starts.lock().unwrap(), 2);
+
     // Removing a connector: refused with the bot's token, then done with the admin token.
-    let done = tokio::spawn(relay_server::run(
-        reloaded,
-        RunOptions { factory: factory_of(&mock), legacy_telegram: None, discovery: None },
-        std::future::pending(),
-    ));
-    wait_healthy(&base).await;
     let res =
         client.delete(format!("{base}/v1/connectors/telegram")).bearer_auth(TOKEN).send().await.unwrap();
     assert_eq!(res.status().as_u16(), 403);
@@ -1162,26 +1196,27 @@ async fn the_admin_token_edits_connectors_in_relay_toml_and_the_relay_restarts()
     let res =
         client.delete(format!("{base}/v1/connectors/telegram")).bearer_auth(ADMIN).send().await.unwrap();
     assert_eq!(res.status().as_u16(), 200);
-    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
-    assert_eq!(exit, relay_server::Exit::Restart);
+    for _ in 0..100 {
+        if *mock.stops.lock().unwrap() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(*mock.stops.lock().unwrap(), 2);
+    assert!(!done.is_finished());
     let after = std::fs::read_to_string(&file).unwrap();
     assert!(after.starts_with("# kept comment"));
     assert!(!after.contains("[[connector]]"), "{after}");
+    let res = client.post(format!("{base}/v1/shutdown")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
+    assert_eq!(exit, relay_server::Exit::Stopped);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn factory_of(mock: &Arc<Mock>) -> ConnectorFactory {
     let m = mock.clone();
     Arc::new(move |_c| Some(m.clone() as Arc<dyn Connector>))
-}
-
-async fn wait_healthy(base: &str) {
-    for _ in 0..100 {
-        if reqwest::get(format!("{base}/healthz")).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 async fn discovered_relay(dir: &std::path::Path) -> String {
@@ -1596,7 +1631,7 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     let invites = list().await["invites"].clone();
     assert_eq!(invites.as_array().unwrap().len(), 1);
     assert!(!invites.to_string().contains(&code));
-    // A wrong code does nothing; the right one lets the sender in and restarts the relay.
+    // A wrong code does nothing; the right one lets the sender in.
     let mut wrong = relay_connector::Stranger::new("8", "8");
     wrong.start = Some("WRONGCODE123".into());
     assert!(!sink.stranger(wrong).await.unwrap().allowed);
@@ -1607,8 +1642,16 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     let r = sink.stranger(right).await.unwrap();
     assert!(r.allowed);
     assert_eq!(r.reply.as_deref(), Some("Welcome! You can now write to Nova."));
+    // The one connector restarts with the new allowlist; the relay stays up.
+    mock.started(2).await;
+    let c = list().await;
+    assert_eq!(c["allowed"], json!(["42", "8"]));
+    assert_eq!(c["requests"].as_array().unwrap().len(), 2, "the other requests are still there");
+    assert_eq!(c["invites"], json!([]));
+    let res = client.post(format!("{base}/v1/shutdown")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
     let exit = tokio::time::timeout(Duration::from_secs(20), done).await.unwrap().unwrap().unwrap();
-    assert_eq!(exit, relay_server::Exit::Restart);
+    assert_eq!(exit, relay_server::Exit::Stopped);
     let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     assert_eq!(reloaded.connectors[0].allowed(), vec!["42", "8"]);
     // Names seen are kept apart from relay.toml, by sender.
@@ -1695,10 +1738,10 @@ async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected
     let mut stranger = relay_connector::Stranger::new("15550000003@s.whatsapp.net", "15550000003");
     stranger.preview = Some(link.query_pairs().find(|(key, _)| key == "text").unwrap().1.into_owned());
     assert!(sink.stranger(stranger).await.unwrap().allowed);
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap().unwrap(),
-        relay_server::Exit::Restart
-    );
+    mock.started(2).await;
+    let res = client.post(format!("{base}/v1/shutdown")).bearer_auth(ADMIN).send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap().unwrap();
     let reloaded = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
     assert_eq!(reloaded.connectors[0].allowed(), vec!["15550000003"]);
     let _ = std::fs::remove_dir_all(&dir);

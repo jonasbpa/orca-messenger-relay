@@ -25,9 +25,10 @@ A message is acknowledged to the platform only after it is in the buffer, and it
 | `connectors/telegram` | Built-in Telegram connector (Rust) |
 | `connectors/whatsapp-rust` | Built-in WhatsApp connector (Rust, experimental) |
 | `connectors/whatsmeow` | External WhatsApp connector (Go) |
-| `connectors/baileys` | External WhatsApp connector (Node) |
+| `connectors/baileys` | External WhatsApp connector (Node), the example to read |
+| `connectors/template` | The smallest connector, for an invented channel: a starting point to copy |
 | `orca-plugin`, `orca-plugin.json` | Orca plugin (manifest at the root so Orca installs it from the repository): a sidebar panel per bot that shows and edits the relay's channels through the admin API (worker in TypeScript with no build step; the panel in Preact, bundled into `orca-plugin/panel/panel.js`) |
-| `schema/v1` | Generated JSON Schema of the protocol (checked in CI) |
+| `schema/v1` | Generated JSON Schema of the protocol and of a connector's manifest (checked in CI) |
 | `scripts` | Windows helpers kept from the first release (send, history, Orca terminal), the release lockfile sync, and the build and Linux check of the release archives |
 | `docs` | Setup guide, reference, protocol, connectors, migration, releasing |
 

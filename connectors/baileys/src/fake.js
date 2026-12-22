@@ -1,10 +1,12 @@
 // Conformance mode: a platform with no network, and platform-native fixtures for
 // test.simulateInbound (docs/connector-protocol.md).
-import { buildVcard, userOf } from './mapping.js';
-import { unsupported, invalid } from './rpc.js';
+import { buildVcard } from './content.js';
+import { phoneFromJid } from './mapping.js';
+import { unsupported, invalid } from './protocol.js';
 
 const BOT = '15550000002';
 const STRANGER = '15559999999';
+const GROUP = '120363000000000000@g.us';
 
 export class FakePlatform {
   constructor() {
@@ -35,9 +37,11 @@ export class FakePlatform {
   async presence() {}
   async groupName() { return 'Fixture group'; }
   async leaveGroup() {}
-  async phoneOf(wa) {
-    const jid = wa.key?.remoteJid ?? '';
-    return jid.endsWith('@s.whatsapp.net') ? userOf(jid) : '';
+  async phoneOf({ key }) {
+    return phoneFromJid(key.participant ?? key.remoteJid);
+  }
+  ownJid() {
+    return `${BOT}@s.whatsapp.net`;
   }
   ownUsers() {
     return [BOT];
@@ -75,7 +79,12 @@ export function fixture(name, owner) {
     case 'notAllowed':
       return base({ conversation: 'let me in' }, { remoteJid: `${STRANGER}@s.whatsapp.net` });
     case 'group':
-      return base({ conversation: 'group chatter' }, { remoteJid: '120363000000000000@g.us', participant: chat });
+      return base({ conversation: 'group chatter' }, { remoteJid: GROUP, participant: chat });
+    case 'groupMention':
+      return base(
+        { extendedTextMessage: { text: '@bot, a question', contextInfo: { mentionedJid: [`${BOT}@s.whatsapp.net`] } } },
+        { remoteJid: GROUP, participant: chat },
+      );
     case 'sticker':
       return base({ stickerMessage: { mimetype: 'image/webp', fileLength: 23 } });
     case 'location':

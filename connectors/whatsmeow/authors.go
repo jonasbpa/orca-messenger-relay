@@ -27,22 +27,34 @@ type authors struct {
 	mu    sync.Mutex
 	known map[messageRef]author
 	order []messageRef // oldest first
+	// The file they are kept in ("" for none), and how many lines it has.
+	path   string
+	lines  int
+	warned bool
 }
 
 func (a *authors) remember(chat types.JID, id string, who author) {
-	if chat.Server != types.GroupServer || id == "" || who.jid.IsEmpty() {
+	if chat.Server != types.GroupServer || id == "" || len(id) > 128 || who.jid.IsEmpty() {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	ref := messageRef{chat, id}
+	who.jid = who.jid.ToNonAD()
+	if known, ok := a.known[ref]; ok && known == who {
+		return
+	}
+	a.add(ref, who)
+	a.save(ref, who)
+}
+
+func (a *authors) add(ref messageRef, who author) {
 	if a.known == nil {
 		a.known = map[messageRef]author{}
 	}
-	ref := messageRef{chat, id}
 	if _, ok := a.known[ref]; !ok {
 		a.order = append(a.order, ref)
 	}
-	who.jid = who.jid.ToNonAD()
 	a.known[ref] = who
 	if len(a.order) > maxAuthors {
 		delete(a.known, a.order[0])

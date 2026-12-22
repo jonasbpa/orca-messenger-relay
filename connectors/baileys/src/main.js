@@ -1,30 +1,24 @@
 #!/usr/bin/env node
-// Example external connector for orca-relay: links a secondary WhatsApp number through Baileys.
-// The relay starts it and talks JSON-RPC 2.0 over stdio (docs/connector-protocol.md).
+// Entry point. The relay starts this program and talks to it in JSON-RPC over stdin and stdout.
 import { Connector, VERSION } from './connector.js';
 import { FakePlatform } from './fake.js';
-import { Peer } from './rpc.js';
+import { Peer } from './protocol.js';
 
 if (process.argv.includes('--version')) {
   process.stdout.write(`orca-relay-connector-baileys ${VERSION}\n`);
   process.exit(0);
 }
 
+// Conformance runs without the network, so without Baileys too.
+const { WhatsApp } = process.env.RELAY_CONFORMANCE === '1' ? {} : await import('./whatsapp.js');
+
 const relay = new Peer(process.stdout);
 const connector = new Connector(relay, {
-  // Loaded lazily so conformance runs never touch the network stack.
-  real: (init) => new (lazy.WhatsApp ?? missing())(init),
+  real: (init) => new WhatsApp(init),
   fake: () => new FakePlatform(),
 });
-const lazy = {};
-function missing() {
-  throw new Error('internal: WhatsApp platform not loaded');
-}
-if (process.env.RELAY_CONFORMANCE !== '1') {
-  ({ WhatsApp: lazy.WhatsApp } = await import('./whatsapp.js'));
-}
 
 await relay.serve(process.stdin, (method, params) => connector.handle(method, params));
-// EOF on stdin: the relay is gone (or asked us to shut down).
+// The relay closed stdin: it stopped, or it is gone. Never outlive it.
 await connector.platform?.stop();
 process.exit(0);

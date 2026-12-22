@@ -427,10 +427,16 @@ impl WhatsAppConnector {
                 origin.chat = "15559999999@s.whatsapp.net".into();
                 m.conversation = Some("let me in".into());
             }
-            "group" => {
+            "group" | "groupMention" => {
                 origin.group = true;
                 origin.chat = "120363000000000000@g.us".into();
-                m.conversation = Some("group chatter".into());
+                if fixture == "groupMention" {
+                    let mut ci = wa::ContextInfo::default();
+                    ci.mentioned_jid = vec![format!("{FIXTURE_BOT}@s.whatsapp.net")];
+                    m = text_message("@bot, a question", MessageField::some(ci));
+                } else {
+                    m.conversation = Some("group chatter".into());
+                }
             }
             "sticker" => {
                 let mut s = wa::message::StickerMessage::default();
@@ -492,10 +498,13 @@ impl WhatsAppConnector {
         let me_conn = self.clone();
         let me_out = self.clone();
         let me_msg = self.clone();
+        // Waiting for a login: the next account may be another one.
+        let (me_qr, me_code) = (self.clone(), self.clone());
         let mut builder = Bot::builder()
             .with_backend(store)
             .on_qr_code(move |code, timeout| {
                 let ctx = qr_ctx.clone();
+                me_qr.inner.authors.forget();
                 async move {
                     let mut p = Pairing::new("qr", code);
                     p.expires_at = Some(format!("in {}s", timeout.as_secs()));
@@ -505,6 +514,7 @@ impl WhatsAppConnector {
             })
             .on_pair_code(move |code, _timeout| {
                 let ctx = code_ctx.clone();
+                me_code.inner.authors.forget();
                 async move {
                     ctx.events.status(Status::new(ConnectorState::Pairing, None)).await;
                     ctx.events.pairing(Pairing::new("code", code)).await;
@@ -523,6 +533,7 @@ impl WhatsAppConnector {
                 let (ctx, me) = (out_ctx.clone(), me_out.clone());
                 async move {
                     me.inner.connected.store(false, Ordering::SeqCst);
+                    me.inner.authors.forget();
                     ctx.events
                         .status(Status::new(
                             ConnectorState::LoggedOut,
@@ -681,6 +692,7 @@ impl Connector for WhatsAppConnector {
         let _ = self.inner.allowed.set(allowed);
         let _ = self.inner.groups.set(group_settings(&ctx.params.settings));
         let _ = self.inner.ctx.set(ctx.clone());
+        self.inner.authors.open(Path::new(&ctx.params.state_dir));
         if ctx.params.conformance {
             self.inner.fake.store(true, Ordering::SeqCst);
             self.inner.connected.store(true, Ordering::SeqCst);
@@ -907,5 +919,28 @@ mod tests {
         let owner = "15551234567@s.whatsapp.net";
         let direct = c.quoting(Some("X"), owner);
         assert_eq!(direct.as_option().and_then(|ci| ci.participant.as_deref()), Some(owner));
+    }
+
+    #[tokio::test]
+    async fn a_restarted_connector_still_knows_the_authors() {
+        const GROUP: &str = "120363000000000000@g.us";
+        let dir = std::env::temp_dir().join(format!("relay-authors-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = async || {
+            let (events, _rx) = relay_connector::EventSink::channel("wa", 16);
+            let mut params = relay_connector::InitializeParams::default();
+            params.conformance = true;
+            params.state_dir = dir.to_string_lossy().into_owned();
+            params.settings = serde_json::json!({"allowed": ["15551234567"]});
+            let state = Arc::new(relay_connector::MemoryState::default());
+            let c = WhatsAppConnector::new();
+            c.start(ConnectorContext { params, events, state }).await.unwrap();
+            c
+        };
+        start().await.inner.authors.remember(GROUP, "THEIRS", "99887755@lid", false);
+        let quote = start().await.quoting(Some("THEIRS"), GROUP);
+        let named = quote.as_option().and_then(|ci| ci.participant.clone());
+        assert_eq!(named.as_deref(), Some("99887755@lid"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

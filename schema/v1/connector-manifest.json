@@ -1,0 +1,360 @@
+{
+  "$defs": {
+    "CheckInfo": {
+      "properties": {
+        "sender": {
+          "description": "The invented sender the connector's fixtures use, for the conformance suite.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sender"
+      ],
+      "type": "object"
+    },
+    "Icon": {
+      "description": "One icon: SVG path data drawn in a single colour.",
+      "properties": {
+        "color": {
+          "description": "`#rrggbb`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filled": {
+          "description": "Fill the path instead of drawing its outline.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "SVG path data on a 24 by 24 grid.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "IdField": {
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/IdFormat",
+          "default": "text"
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "`Phone number`, `User ID`.",
+          "type": "string"
+        },
+        "placeholder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "IdFormat": {
+      "oneOf": [
+        {
+          "enum": [
+            "text"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "digits",
+          "description": "Digits only: spaces, `+`, `-`, `.` and brackets are dropped.",
+          "type": "string"
+        }
+      ]
+    },
+    "Install": {
+      "properties": {
+        "command": {
+          "description": "The program and its arguments, run in the connector's folder.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "creates": {
+          "description": "A file or folder the install makes (`node_modules`): while it is missing, the\ndependencies are not installed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command",
+        "creates"
+      ],
+      "type": "object"
+    },
+    "Requirement": {
+      "description": "A program the connector needs, such as Node.js.",
+      "properties": {
+        "command": {
+          "description": "The program, found on PATH (`node`).",
+          "type": "string"
+        },
+        "min": {
+          "description": "The oldest version that works (`24`, `24.1`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Its name for people (`Node.js`).",
+          "type": "string"
+        },
+        "url": {
+          "description": "Where to get it (https).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "versionArgs": {
+          "description": "Arguments that print its version.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "command"
+      ],
+      "type": "object"
+    },
+    "Setting": {
+      "properties": {
+        "default": {
+          "description": "The value used while the owner chose none (never for a secret)."
+        },
+        "hint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "The key in `initialize`'s `settings`.",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "options": {
+          "description": "The options of a `choice`.",
+          "items": {
+            "$ref": "#/$defs/SettingOption"
+          },
+          "type": "array"
+        },
+        "placeholder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "description": "The connector cannot run without it.",
+          "type": "boolean"
+        },
+        "type": {
+          "$ref": "#/$defs/SettingKind"
+        }
+      },
+      "required": [
+        "key",
+        "label",
+        "type"
+      ],
+      "type": "object"
+    },
+    "SettingKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "text",
+            "number",
+            "switch",
+            "choice"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Write-only: kept by the relay, never shown again.",
+          "type": "string"
+        },
+        {
+          "const": "file",
+          "description": "A file on the relay's computer.",
+          "type": "string"
+        },
+        {
+          "const": "folder",
+          "description": "A folder on the relay's computer.",
+          "type": "string"
+        }
+      ]
+    },
+    "SettingOption": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "label"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "channel": {
+      "description": "Suggested channel, the name bots use: lowercase letters, digits, `-` or `_`.",
+      "type": "string"
+    },
+    "check": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CheckInfo"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "command": {
+      "description": "The program and its arguments, one item each (never a shell line). It runs in the\nconnector's folder. The program is a name found on PATH (`node`) or a path inside the\nfolder (`./my-connector`; on Windows `.exe` is added when needed).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "groups": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IdField"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How this platform names a group."
+    },
+    "homepage": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "icon": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Icon"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "id": {
+      "description": "Suggested connector ID: letters, digits, `-` or `_`.",
+      "type": "string"
+    },
+    "install": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Install"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How to install the connector's dependencies, if it has any."
+    },
+    "loginSteps": {
+      "description": "Steps the owner reads while the connector waits to be linked (a QR code or a code).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "manifestVersion": {
+      "description": "Always 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "name": {
+      "description": "The name the owner sees.",
+      "type": "string"
+    },
+    "people": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IdField"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "How this platform names a person."
+    },
+    "requires": {
+      "description": "Programs that must be installed.",
+      "items": {
+        "$ref": "#/$defs/Requirement"
+      },
+      "type": "array"
+    },
+    "settings": {
+      "description": "The connector's own settings, passed to it in `initialize`.",
+      "items": {
+        "$ref": "#/$defs/Setting"
+      },
+      "type": "array"
+    },
+    "version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "manifestVersion",
+    "id",
+    "name",
+    "channel",
+    "command"
+  ],
+  "title": "Manifest",
+  "type": "object"
+}

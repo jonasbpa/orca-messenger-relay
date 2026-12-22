@@ -64,7 +64,7 @@ export type Sys = {
   pickFile(kind: PickKind, signal?: AbortSignal): Promise<string | null | undefined>
 }
 
-export type PickKind = 'ffmpeg' | 'whisper' | 'model' | 'relay' | 'folder'
+export type PickKind = 'ffmpeg' | 'whisper' | 'model' | 'relay' | 'folder' | 'connector' | 'program'
 
 export const numericLoopback = (host: string) => /^127(\.\d{1,3}){3}$/.test(host) || host === '[::1]'
 
@@ -147,7 +147,9 @@ const PICK_TITLES: Record<PickKind, string> = {
   whisper: 'Choose whisper-cli (Whisper.cpp)',
   model: 'Choose a Whisper model (ggml-*.bin)',
   relay: 'Choose an orca-relay build',
-  folder: 'Choose the folder for Whisper models'
+  folder: 'Choose the folder for Whisper models',
+  connector: 'Choose a folder',
+  program: 'Choose a file'
 }
 
 const WINDOWS_FILTERS: Record<PickKind, string> = {
@@ -155,7 +157,9 @@ const WINDOWS_FILTERS: Record<PickKind, string> = {
   whisper: 'whisper-cli.exe|whisper-cli.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
   model: 'Whisper models (ggml-*.bin)|ggml-*.bin|All files (*.*)|*.*',
   relay: 'orca-relay.exe|orca-relay.exe|Programs (*.exe)|*.exe|All files (*.*)|*.*',
-  folder: ''
+  folder: '',
+  connector: '',
+  program: 'All files (*.*)|*.*'
 }
 
 /** C# for Windows' common item dialog in folder mode (vtable order of IFileDialog / IFileOpenDialog). */
@@ -223,6 +227,7 @@ export const FOLDER_PICKER = [
 export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Record<string, string | undefined>,
   has: (name: string) => boolean): { program: string; args: string[] } | undefined {
   const title = PICK_TITLES[kind]
+  const folder = kind === 'folder' || kind === 'connector'
   if (platform === 'win32') {
     const script = [
       '$ErrorActionPreference = "Stop"',
@@ -231,7 +236,7 @@ export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Reco
       '$owner = New-Object System.Windows.Forms.Form',
       '$owner.TopMost = $true',
       '$owner.ShowInTaskbar = $false',
-      ...(kind === 'folder'
+      ...(folder
         ? [
             // The same modern Explorer dialog as the file pickers, in folder mode (IFileOpenDialog
             // with FOS_PICKFOLDERS), not the old folder tree.
@@ -255,10 +260,10 @@ export function pickCommand(platform: NodeJS.Platform, kind: PickKind, env: Reco
     }
   }
   if (platform === 'darwin') {
-    return { program: '/usr/bin/osascript', args: ['-e', `POSIX path of (choose ${kind === 'folder' ? 'folder' : 'file'} with prompt "${title}")`] }
+    return { program: '/usr/bin/osascript', args: ['-e', `POSIX path of (choose ${folder ? 'folder' : 'file'} with prompt "${title}")`] }
   }
-  if (has('zenity')) return { program: 'zenity', args: ['--file-selection', ...(kind === 'folder' ? ['--directory'] : []), `--title=${title}`] }
-  if (has('kdialog')) return { program: 'kdialog', args: [kind === 'folder' ? '--getexistingdirectory' : '--getopenfilename', env.HOME ?? '.', '--title', title] }
+  if (has('zenity')) return { program: 'zenity', args: ['--file-selection', ...(folder ? ['--directory'] : []), `--title=${title}`] }
+  if (has('kdialog')) return { program: 'kdialog', args: [folder ? '--getexistingdirectory' : '--getopenfilename', env.HOME ?? '.', '--title', title] }
   return undefined
 }
 

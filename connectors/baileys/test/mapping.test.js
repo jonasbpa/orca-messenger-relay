@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildVcard, extensionFor, mapMessage, MAX_INBOUND_BYTES, phoneFromJid, vcardPhones } from '../src/mapping.js';
+import { buildVcard, extensionFor, MAX_INBOUND_BYTES, vcardPhones } from '../src/content.js';
+import { mapMessage, phoneFromJid } from '../src/mapping.js';
 
 const chat = '15551234567@s.whatsapp.net';
 const opts = { phone: '15551234567', allowed: new Set(['15551234567']), ownUsers: ['15559876543'] };
@@ -79,4 +80,30 @@ test('helpers', () => {
   assert.equal(extensionFor('x/y', 'a.PDF'), '.pdf');
   assert.equal(extensionFor('x/y'), '.bin');
   assert.deepEqual(vcardPhones('BEGIN:VCARD\r\nTEL;type=CELL:+1 2\r\nitem1.TEL:+3\r\nEND:VCARD'), ['+1 2', '+3']);
+});
+
+const group = '120363000000000000@g.us';
+const inGroup = { ...opts, groups: true, ownUsers: ['15559876543', '99887766'] };
+const said = (text, contextInfo) => ({ extendedTextMessage: { text, contextInfo } });
+
+test('group messages come through whoever wrote them, for the relay to decide', () => {
+  const plain = wa({ conversation: 'hello all' }, { remoteJid: group, participant: '15550000077@s.whatsapp.net' });
+  const { msg } = mapMessage(plain, { ...inGroup, phone: '15550000077' });
+  assert.deepEqual([msg.chat, msg.sender, msg.group, msg.mentioned], [group, '15550000077', {}, false]);
+  // Only a LID is known: it can never pass for a phone number.
+  const lid = wa({ conversation: 'hi' }, { remoteJid: group, participant: '15551234567:4@lid' });
+  assert.equal(mapMessage(lid, { ...inGroup, phone: '' }).msg.sender, 'lid:15551234567');
+});
+
+test('a mention by phone or LID and a reply to the bot are for the bot', () => {
+  const at = (message) => mapMessage(wa(message, { remoteJid: group, participant: chat }), inGroup).msg;
+  assert.equal(at(said('@bot look', { mentionedJid: ['99887766@lid'] })).mentioned, true);
+  assert.equal(at(said('@bot look', { mentionedJid: ['15559876543@s.whatsapp.net'] })).mentioned, true);
+  assert.equal(at({ imageMessage: { caption: '@bot', contextInfo: { mentionedJid: ['99887766@lid'] } } }).mentioned, true);
+  const reply = at(said('yes', { stanzaId: 'Q', participant: '99887766:2@lid' }));
+  assert.deepEqual([reply.mentioned, reply.quoted.from], [true, 'bot']);
+  const other = at(said('me too', { stanzaId: 'Q', participant: '5550001@lid' }));
+  assert.deepEqual([other.mentioned, other.quoted.from], [false, 'unknown']);
+  const edit = at({ protocolMessage: { type: 14, key: { id: 'ORIG' }, editedMessage: said('@bot', { mentionedJid: ['99887766@lid'] }) } });
+  assert.deepEqual([edit.id, edit.mentioned, edit.text], ['ORIG', true, '@bot']);
 });

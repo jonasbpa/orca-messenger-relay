@@ -54,6 +54,11 @@ jobs:
       - name: Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      # The tests run the template connector, which needs Node 24.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
       - name: Tests (all features)
         run: cargo test --workspace --all-features
 
@@ -109,16 +114,21 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm test
 
+      - name: Template connector (test)
+        working-directory: connectors/template
+        run: node --test test/*.test.js
+
       - name: Build orca-relay
         run: cargo build -p orca-relay --features whatsapp-rust
 
-      - name: Conformance (built-in telegram, built-in whatsapp-rust, whatsmeow, baileys)
+      - name: Conformance (built-in telegram, built-in whatsapp-rust, whatsmeow, baileys, template)
         run: |
           relay=target/debug/orca-relay
           "$relay" conformance --builtin telegram --allowed 100001
           "$relay" conformance --builtin whatsapp-rust --allowed 15551234567
           "$relay" conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
-          "$relay" conformance --allowed 15551234567 -- node connectors/baileys/src/main.js
+          "$relay" conformance --folder connectors/baileys
+          "$relay" conformance --folder connectors/template
 
       - name: Relay with external connectors over stdio
         env:
@@ -245,6 +255,11 @@ jobs:
             target
           key: cargo-archive-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-archive-${{ matrix.target }}-
+
+      # The tests run the template connector, which needs Node 24.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
 
       - name: Test
         run: cargo test --workspace --all-features --target ${{ matrix.target }}

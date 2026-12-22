@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, copyFile, readdir, writeFile, rm } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { Connector } from './protocol'
 import { realSys, relayPaths, type Sys } from './system'
 import * as main from './worker'
 
@@ -84,20 +85,34 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false :
     assert.ok(edited.focus === 'bot' && 'relay' in edited && edited.relay?.settings.quietMs === 3000)
     assert.equal(edited.relay?.settings.echo, false)
     assert.ok((await readdir(env.ORCA_RELAY_DISCOVERY_DIR)).some((f) => f.startsWith('relay-')))
-    // A connector of your own, through the session token, then removed again.
-    const custom = await worker.request('relay.saveConnector', {
-      botId: 'e2e-bot',
-      id: 'signal',
-      custom: { channel: 'signal', command: ['node', '-e', 'process.exit(1)'] },
-      allowed: ['+15550100'],
-      enabled: false
-    })
-    const added = custom.focus === 'bot' && 'relay' in custom ? custom.relay?.connectors.find((c) => c.id === 'signal') : undefined
-    assert.equal(added?.preset, null)
-    assert.equal(added?.channel, 'signal')
-    assert.deepEqual(added?.allowed, ['+15550100'])
-    const removed = await worker.request('relay.removeConnector', { botId: 'e2e-bot', id: 'signal' })
-    assert.ok(removed.focus === 'bot' && 'relay' in removed && !removed.relay?.connectors.some((c) => c.id === 'signal'))
+    // A connector of your own (the template): reviewed, checked, connected, set up, removed. The
+    // relay stays up all along.
+    const template = join(import.meta.dirname, '..', '..', 'connectors', 'template')
+    const bot = { botId: 'e2e-bot' }
+    const found = await worker.request('relay.reviewConnector', { ...bot, path: template })
+    assert.ok('review' in found, JSON.stringify(found))
+    assert.deepEqual(found.review.watched, { files: ['orca-connector.json', 'package.json', 'src/main.js'], entry: true })
+    let job = await worker.request('relay.startConnectorJob', { ...bot, kind: 'check', review: found.review.digest })
+    while (job.state === 'running') {
+      await new Promise((r) => setTimeout(r, 200))
+      job = await worker.request('relay.connectorJob', { ...bot, id: job.id })
+    }
+    assert.equal(job.state, 'done', JSON.stringify(job))
+    const id = found.suggest.id
+    const planes = (view: unknown) => (view as { relay?: { connectors: Connector[] } }).relay?.connectors.find((c) => c.id === id)
+    const added = planes(await worker.request('relay.saveConnector', { ...bot, id, review: found.review.digest, channel: found.suggest.channel, enabled: true }))
+    assert.equal(added?.name, 'Paper Planes')
+    assert.deepEqual(added?.custom?.settings.map((x) => x.key), ['passphrase', 'folder', 'paper'])
+    await worker.request('relay.saveConnector', { ...bot, id, settings: { passphrase: 'invented' }, addAllowed: ['amelia'] })
+    let now = planes(await worker.request('relay.view'))
+    for (let i = 0; i < 40 && now?.state !== 'connected'; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      now = planes(await worker.request('relay.view'))
+    }
+    assert.equal(now?.state, 'connected', JSON.stringify(now))
+    assert.deepEqual(now?.allowed, ['amelia'])
+    assert.ok(!JSON.stringify(now).includes('invented'))
+    assert.equal(planes(await worker.request('relay.removeConnector', { ...bot, id })), undefined)
     // Removing the relay from the bot: it stops, its folders go, the bot is back to no relay.
     const gone = await worker.request('relay.removeRelay', { botId: 'e2e-bot', keepWebhook: true }, { timeoutMs: 60000 } as never)
     assert.ok(gone.focus === 'bot' && gone.link === null, JSON.stringify(gone))
