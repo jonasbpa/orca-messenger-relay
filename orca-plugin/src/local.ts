@@ -36,6 +36,8 @@ export type Managed = {
   stopped?: boolean
   /** What a removal that stopped halfway already settled (`deleted`: also when there was no webhook). */
   removal?: { serviceRemoved?: boolean; webhook?: { deleted: true } | { notice: string } }
+  /** Run inside Orca, with a logon service that a failed switch may have left registered. */
+  serviceLeft?: boolean
   /** Service setup was interrupted and must complete before Start can use it. */
   needsServiceInstall?: boolean
 }
@@ -139,7 +141,7 @@ export async function findBinary(sys: Sys): Promise<string | null> {
   for (const version of (await sys.list(releases)).filter((name) => /^\d+\.\d+\.\d+$/.test(name))
     .sort((a, b) => olderVersion(a, b) ? 1 : olderVersion(b, a) ? -1 : 0)) {
     const folder = join(releases, version)
-    if (await sys.exists(join(folder, exe(sys, 'whatsmeow-connector')))) {
+    if (await findRelease(sys, folder)) {
       candidates.push(join(folder, exe(sys, 'orca-relay')))
     }
   }
@@ -155,6 +157,12 @@ export async function findBinary(sys: Sys): Promise<string | null> {
     if (await binaryVersion(sys, c)) return c
   }
   return candidates[0] ?? null
+}
+
+/** Whether the program a relay is pinned to is still on disk (its folder is listed: nothing is read). */
+export async function programThere(sys: Sys, program: string): Promise<boolean> {
+  const { basename, dirname } = pathsOf(sys)
+  return (await sys.list(dirname(program))).includes(basename(program))
 }
 
 /** The release archive's target for this machine, or null when there is none. */
@@ -248,11 +256,19 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   const parent = join(relayPaths(sys).binDir, 'releases')
   const bin = join(parent, version)
   const program = join(bin, exe(sys, 'orca-relay'))
-  if (!(await sys.exists(program))) {
+  if (!(await findRelease(sys, bin))) {
     const staged = await stageRelease(sys, archive, parent)
     const folder = pathsOf(sys).dirname(staged)
     try {
-      await sys.rename(folder, bin)
+      const there = await sys.list(bin)
+      if (there.length === 0) {
+        await sys.rename(folder, bin)
+      } else {
+        // Some of it is still there, perhaps running: only what is missing is put next to it.
+        for (const name of ['whatsmeow-connector', 'orca-relay'].map((n) => exe(sys, n))) {
+          if (!there.includes(name)) await sys.rename(join(folder, name), join(bin, name))
+        }
+      }
     } finally {
       await sys.remove(folder)
     }
@@ -260,6 +276,12 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   if (sys.platform === 'win32') await editUserPath(sys, bin)
   else await linkIntoLocalBin(sys, program)
   return program
+}
+
+/** Whether a release folder holds both programs. */
+async function findRelease(sys: Sys, folder: string): Promise<boolean> {
+  const files = await sys.list(folder)
+  return ['whatsmeow-connector', 'orca-relay'].every((name) => files.includes(exe(sys, name)))
 }
 
 async function unpackBinary(sys: Sys, archive: Archive, bin: string): Promise<string> {

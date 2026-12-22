@@ -480,7 +480,7 @@ test('a missing program is found before anything is removed, with where to put i
     const s = await scene({ record })
     s.sys.files.delete(SHARED)
     const before = JSON.stringify(s.left())
-    await assert.rejects(s.run({ expectedHookId: HOOK }), /program is missing.*\/home\/u\/\.local\/share\/orca-relay\/bin.*Nothing was removed/)
+    await assert.rejects(s.run({ expectedHookId: HOOK }), /program is missing.*Press Install orca-relay in the Service tab.*Nothing was removed/)
     assert.ok(s.bound() && s.state.service && s.sys.files.has(CONFIG) && s.sys.files.has('/disc/relay-7790.json'))
     assert.equal(JSON.stringify(s.left()), before)
     s.sys.files.set(SHARED, 'program')
@@ -574,4 +574,177 @@ test('a webhook deletion Orca refuses keeps the saved URL; one whose answer got 
   assert.ok((await clearHook(s)).deleted)
   assert.ok(!s.bound())
   assert.deepEqual(cleared(s), [{ clearOrcaHook: HOOK }])
+})
+
+// --- Service: How it runs ---
+
+/** A relay run inside Orca, whose child starts unless `fails.child`; the service commands as `fails` says. */
+async function switching(mode: 'orca' | 'service') {
+  const s = await scene({ mode, running: mode === 'service' })
+  const fails = { child: false, install: false, start: false, uninstall: false }
+  /** What the record said when the service was registered. */
+  let atInstall: Record<string, unknown> | undefined
+  s.sys.onStart = (child) => {
+    if (fails.child) return
+    discover(s.sys, 7790, ADMIN, BOT.id, CONFIG, child.pid)
+    const close = child.closeInput
+    child.closeInput = () => {
+      s.sys.files.delete('/disc/relay-7790.json')
+      close()
+    }
+  }
+  const run = s.sys.run
+  const no = (why: string) => ({ code: 1, stdout: '', stderr: why })
+  s.sys.run = async (program, args, ...rest) => {
+    const service = args.includes('service') ? args.at(-1) : undefined
+    if (args.includes('install') && args.includes('service')) {
+      atInstall = s.left()
+      s.state.service = true
+      if (fails.install) return no('the task did not start')
+      discover(s.sys, 7790, ADMIN, BOT.id, CONFIG, 99)
+    }
+    if (service === 'start') {
+      if (fails.start) return no('the task is disabled')
+      discover(s.sys, 7790, ADMIN, BOT.id, CONFIG, 99)
+    }
+    if (service === 'uninstall' && fails.uninstall) return no('access is denied')
+    return run(program, args, ...rest)
+  }
+  if (mode === 'orca') await s.worker.request('relay.start', { botId: BOT.id })
+  const to = (next: 'orca' | 'service') => s.worker.request('relay.setMode', { botId: BOT.id, mode: next })
+  const link = async () => {
+    const v = await s.worker.request('relay.view')
+    return v.focus === 'bot' ? v.link : null
+  }
+  return { ...s, fails, to, link, atInstall: () => atInstall }
+}
+
+for (const then of ['remove', 'clean up', 'switch again'] as const) {
+  test(`a switch to a logon service that fails, as going back does, says what is there; then: ${then}`, async () => {
+    const s = await switching('orca')
+    Object.assign(s.fails, { install: true, uninstall: true, child: true })
+    await assert.rejects(s.to('service'), /It is stopped now: Start runs it inside Orca again\. Its logon service may still be registered.*did not start.*Going back did not fully work: .*access is denied/)
+    assert.ok(s.atInstall()?.serviceLeft, 'known before it is registered')
+    // The panel hears of it once the record says how things are.
+    const heard = s.worker.posts.length
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    assert.ok(s.worker.posts.slice(heard).some((post) => post.event === 'relay.changed'))
+    const now = await s.link()
+    assert.ok(now?.mode === 'orca' && !now.running && now.serviceLeft && s.state.service)
+    Object.assign(s.fails, { install: false, uninstall: false, child: false })
+    if (then === 'clean up') {
+      await s.to('orca')
+      assert.ok(!s.state.service && !(await s.link())?.serviceLeft)
+    }
+    if (then === 'switch again') {
+      await s.to('service')
+      const at = await s.link()
+      assert.ok(at?.mode === 'service' && at.running && !at.serviceLeft && s.state.service)
+    }
+    await s.run()
+    s.gone()
+  })
+}
+
+test('a relay the left service still runs is shown as run at logon', async () => {
+  const s = await switching('orca')
+  Object.assign(s.fails, { uninstall: true })
+  // It answers late, after the switch gave up, and it does not stop.
+  s.sys.portFree = async () => !s.sys.files.has('/disc/relay-7790.json')
+  const run = s.sys.run
+  s.sys.run = async (program, args, ...rest) => {
+    if (args.includes('install') && args.includes('service')) {
+      await run(program, args, ...rest)
+      return { code: 1, stdout: '', stderr: 'no answer in time' }
+    }
+    return args.at(-1) === 'stop' ? { code: 1, stdout: '', stderr: 'no' } : run(program, args, ...rest)
+  }
+  s.sys.http.set('http://127.0.0.1:7790/v1/shutdown', async () => new Response('{}', { status: 500 }))
+  await assert.rejects(s.to('service'), /It runs at logon now.*no answer in time/)
+  const now = await s.link()
+  assert.ok(now?.mode === 'service' && now.running && !now.serviceLeft)
+})
+
+test('a switch into Orca that fails, as going back does, says it is stopped and Start works again', async () => {
+  const s = await switching('service')
+  Object.assign(s.fails, { child: true, start: true })
+  await assert.rejects(s.to('orca'), /It is stopped now: Start runs it at logon again.*Going back did not fully work: .*task is disabled/)
+  const now = await s.link()
+  assert.ok(now?.mode === 'service' && !now.running && now.stopped)
+  Object.assign(s.fails, { child: false, start: false })
+  await s.worker.request('relay.start', { botId: BOT.id })
+  assert.ok((await s.link())?.running)
+})
+
+test('a logon service an earlier version left behind without a record goes with the relay', async () => {
+  const s = await scene({ mode: 'orca' })
+  s.state.service = true
+  await s.run({ expectedHookId: HOOK })
+  s.gone()
+})
+
+// --- Service: Install orca-relay with a relay set up ---
+
+const RELEASE = '/home/u/.local/share/orca-relay/bin/releases/0.3.0'
+
+/** The release on GitHub, and another bot's relay that runs meanwhile. */
+function release(s: Scene) {
+  const name = 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz'
+  const digest = 'ab'.repeat(32)
+  s.sys.http.set('https://api.github.com/', async () => new Response(JSON.stringify({ assets: [{
+    name, digest: `sha256:${digest}`, browser_download_url: `https://github.com/jonasbpa/orca-messenger-relay/releases/download/v0.3.0/${name}`
+  }] })))
+  discover(s.sys, 7999, ADMIN, 'other-bot', '/home/u/.config/orca-relay/bots/other/relay.toml', 77)
+  return () => s.worker.request('relay.install', { botId: BOT.id })
+}
+
+test('a relay whose program is missing gets it back with Install, and works or can be removed', async () => {
+  for (const then of ['start', 'remove'] as const) {
+    const s = await scene({ running: false })
+    s.sys.files.delete(SHARED)
+    const install = release(s)
+    const before = await s.worker.request('relay.view')
+    assert.ok(before.focus === 'bot' && before.link?.programMissing)
+    await assert.rejects(s.run(), /Press Install orca-relay/)
+    const v = await install()
+    assert.ok(v.focus === 'bot' && v.setup.binary === `${RELEASE}/orca-relay` && !v.link?.programMissing)
+    assert.ok(s.sys.files.has('/disc/relay-7999.json') && !s.state.steps.includes('stop'), 'the running relay stays')
+    if (then === 'start') {
+      const run = s.sys.run
+      s.sys.run = async (program, args, ...rest) => {
+        if (args.at(-1) === 'start') discover(s.sys, 7790, ADMIN, BOT.id, CONFIG)
+        return run(program, args, ...rest)
+      }
+      const started = await s.worker.request('relay.start', { botId: BOT.id })
+      assert.ok(started.focus === 'bot' && started.link?.running)
+    } else {
+      s.sys.files.delete('/disc/relay-7999.json')
+      await s.run()
+      s.gone()
+    }
+    await stop?.()
+  }
+})
+
+test('a relay pinned to a program that is gone runs the installed one from then on', async () => {
+  const s = await scene({ running: false, record: { binary: `${DATA}/programs/0.3.0-x/orca-relay`, binaryVersion: '0.3.0', binarySha256: 'cd'.repeat(32) } })
+  const before = await s.worker.request('relay.view')
+  assert.ok(before.focus === 'bot' && before.link?.programMissing && before.setup.binary === null)
+  await assert.rejects(s.worker.request('relay.start', { botId: BOT.id }), /press Install orca-relay/)
+  const v = await release(s)()
+  assert.ok(v.focus === 'bot' && v.setup.binary === SHARED)
+  assert.ok(!('binary' in s.left()) && !('binarySha256' in s.left()))
+  assert.equal(s.sys.files.get(SHARED), 'program', 'nothing was downloaded over it')
+})
+
+test('Install never replaces a program that is there', async () => {
+  const s = await scene({ running: false })
+  const install = release(s)
+  await assert.rejects(install(), /Use Update relay/)
+  // Half of a release is left, and the other half may be running.
+  s.sys.files.delete(SHARED)
+  s.sys.files.set(`${RELEASE}/whatsmeow-connector`, 'running')
+  await install()
+  assert.equal(s.sys.files.get(`${RELEASE}/whatsmeow-connector`), 'running')
+  assert.ok(s.sys.files.has(`${RELEASE}/orca-relay`))
 })

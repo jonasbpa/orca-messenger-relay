@@ -216,6 +216,10 @@ export type LinkInfo = {
   /** The worker owns this running process and can restart it by itself. */
   canUpgrade?: boolean
   upgradeNeeded?: boolean
+  /** The orca-relay program this relay runs is not on this computer any more. */
+  programMissing?: boolean
+  /** Run inside Orca, with a logon service a failed switch may have left registered. */
+  serviceLeft?: boolean
 }
 
 /** What the panel needs to set a relay up for a bot. */

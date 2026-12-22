@@ -149,12 +149,13 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
   const { setup } = v
   const missing = !setup.binary
   const update = (!!setup.binary && !setup.binaryVersion) || !!setup.updateAvailable
-  if (v.link) return null
-  if (!missing && !update) return null
+  // A linked relay is updated in its own card: here only for a program that is gone.
+  if (v.link ? !v.link.programMissing : !missing && !update) return null
   return (
     <Card title={missing ? 'Install orca-relay' : 'Update orca-relay'} icon="download">
       <div class="stack">
         <p class="muted">
+          {v.link ? `The program ${v.bot.name}’s relay runs is missing on this computer. ` : ''}
           {missing
             ? `One click downloads release ${setup.version} from GitHub, checks its SHA-256 and installs it for your user.`
             : `The plugin requires orca-relay v${setup.version} or newer${setup.binaryVersion ? ` (found v${setup.binaryVersion})` : ''}.`}
@@ -163,7 +164,7 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
           <p class="muted small">
             Goes in <span class="mono" style={{ overflowWrap: 'anywhere' }}>{setup.own.folder}</span>
             {setup.own.path.includes('PATH') ? ', which is added to your user PATH.' : <> with a link at <span class="mono">{setup.own.path}</span>.</>}{' '}
-            The Service tab can remove it again.
+            {v.link ? 'Relays that run now are not touched.' : 'The Service tab can remove it again.'}
           </p>
         ) : null}
         {setup.canInstall ? (
@@ -408,6 +409,7 @@ function logHint(v: Linked): string {
 }
 
 function RelayDown({ v }: { v: Linked }) {
+  if (v.link.programMissing && !v.link.running) return <InstallCard v={v} />
   if (v.link.upgradeNeeded) return <RelayUpgradeCard v={v} />
   const s = useStore()
   const down = relayTone(v)
@@ -483,12 +485,13 @@ function Home({ v }: { v: Linked }) {
           <h2>{summary.title}</h2>
           <p>{summary.text}</p>
         </div>
-        {!relay && v.link.mode && !v.link.upgradeNeeded ? (
+        {!relay && v.link.mode && !v.link.upgradeNeeded && !v.link.programMissing ? (
           <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
             Start
           </Button>
         ) : null}
       </div>
+      <InstallCard v={v} />
       <RelayUpgradeCard v={v} />
       {relay && !relay.webhook.configured && !waitingForChannel ? <FinishWebhook v={v} /> : null}
       {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
@@ -962,12 +965,25 @@ function Service({ v }: { v: Linked | Unlinked }) {
           {lv.error ? <Note tone="danger">{lv.error}</Note> : null}
         </div>
       </Card>
+      <InstallCard v={lv} />
       <RelayUpgradeCard v={lv} />
       {link.mode ? (
         <Card title="How it runs" icon="power">
           <div class="stack">
             <Choices label="How the relay runs" options={MODES} value={link.mode} onChange={(m) => s.setMode(m)} busyPrefix="mode:" />
             <p class="muted small">Switching moves the same relay: same channels, same settings.</p>
+            {link.serviceLeft ? (
+              <>
+                <Note tone="warn">
+                  A switch did not finish, and this relay’s logon service may still be registered. It would start the relay at logon too.
+                </Note>
+                <div class="row">
+                  <Button icon="trash" variant="danger" busy="leftService" onClick={() => s.removeLeftService()}>
+                    Remove logon service
+                  </Button>
+                </div>
+              </>
+            ) : null}
           </div>
         </Card>
       ) : (

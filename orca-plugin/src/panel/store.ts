@@ -421,6 +421,13 @@ export class Store {
     )
   }
 
+  /** Removes the logon service a failed switch left behind. */
+  removeLeftService(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('leftService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'orca' }, SLOW), 'The logon service was removed.')
+  }
+
   // --- Channels -----------------------------------------------------------------------------
 
   private save(key: string, edit: Omit<ConnectorEdit, 'botId'>, done: string): Promise<boolean> {

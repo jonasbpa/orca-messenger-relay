@@ -23,6 +23,8 @@ export type Removal = {
   webhookOf(relay: Instance): Promise<BoundWebhook | null>
   /** The settings files of the other relays the panel set up. */
   otherConfigs: string[]
+  /** What to do about a missing orca-relay program. */
+  installHint: string
   /** Stops the relay when it runs inside Orca. */
   stopChild(): Promise<void>
   save(managed: Managed): Promise<void>
@@ -153,9 +155,11 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   const running = await instances(sys)
   const live = running.find((i) => i.configFile !== null && comparablePath(sys, i.configFile) === comparablePath(sys, m.configFile))
   if (live && live.orcaBotId !== botId) throw new RelayError('This relay is now linked to another bot.', 'conflict')
-  if (m.mode === 'service' && !bin && !m.removal?.serviceRemoved) {
+  // A switch of how it runs that failed can leave a service with a relay run inside Orca.
+  const service = m.mode === 'service' || !!m.serviceLeft
+  if (service && !bin && !m.removal?.serviceRemoved) {
     throw new RelayError('The orca-relay program is missing, and removing the logon service needs it. ' +
-      `Download it from the project’s releases on GitHub, put it in ${relayPaths(sys).binDir}, then remove the relay again. Nothing was removed.`, 'conflict')
+      `${r.installHint} Then remove the relay again. Nothing was removed.`, 'conflict')
   }
 
   let notice: string | null = null
@@ -163,7 +167,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   let hookId: string | null = null
 
   const left = ['webhook automation', 'logon service', 'relay tool', 'data', 'settings'].filter((part) =>
-    !(part === 'webhook automation' && r.keepWebhook) && !(part === 'logon service' && m.mode !== 'service'))
+    !(part === 'webhook automation' && r.keepWebhook) && !(part === 'logon service' && !service))
   const done = (part: string) => {
     const at = left.indexOf(part)
     if (at >= 0) left.splice(at, 1)
@@ -229,17 +233,25 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
     await r.save(m)
   }
 
-  if (m.mode === 'service') {
+  if (service) {
     try {
       // Without the program an earlier attempt removed it (checked above).
       if (bin) await uninstallService(sys, bin, m)
       // Start registers it again, should the owner go back to this relay.
-      m = { ...m, needsServiceInstall: true, removal: { ...m.removal, serviceRemoved: true } }
+      const { serviceLeft: _gone, ...rest } = m
+      m = { ...rest, needsServiceInstall: m.mode === 'service', removal: { ...m.removal, serviceRemoved: true } }
       await r.save(m)
     } catch (err) {
       throw failed('remove the logon service', err)
     }
     done('logon service')
+  } else if (bin) {
+    // An earlier version of the panel did not record a service a failed switch left behind. Nothing
+    // says that there is one, so a system that cannot look for it does not hold the removal back.
+    await uninstallService(sys, bin, m).catch((err) => {
+      // Linux without a systemd user manager has no logon services at all.
+      if (sys.platform !== 'linux') notice = `${notice ? `${notice} ` : ''}Could not check whether it left a logon service named ${m.instance}: ${message(err)}`
+    })
   }
 
   // Before the data: a chat that opens now must not start a program from that folder again. The

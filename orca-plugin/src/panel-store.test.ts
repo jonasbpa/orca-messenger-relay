@@ -578,3 +578,10 @@ test('clearing a webhook says what happened to its automation, and a reason to k
     assert.equal(s.state.confirmWebhookId, null)
   }
 })
+
+test('a logon service left by a failed switch can be removed on its own', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
+  await s.refresh()
+  assert.ok(await s.removeLeftService())
+  assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'orca' }])
+})

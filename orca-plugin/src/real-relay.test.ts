@@ -25,6 +25,8 @@ function standInCli(sys: Sys, program: string): string[][] {
   sys.execPath = join(program, '..', 'no-orca-here')
   sys.exists = async (path) => path === program || exists(path)
   sys.run = async (name, args, timeoutMs, env) => {
+    // A removal looks for a logon service: never in this computer's own Task Scheduler or systemd.
+    if (args.includes('service')) return { code: 0, stdout: 'the service is not registered', stderr: '' }
     if (name !== program) return run(name, args, timeoutMs, env)
     calls.push(args)
     if (args[1] === 'show') return { code: 1, stdout: '{"ok":false,"error":{"message":"webhook_not_found"}}', stderr: '' }

@@ -106,6 +106,11 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       sys.files.set(norm(to), `copy of ${from}`)
     },
     rename: async (from, to) => {
+      const file = sys.files.get(norm(from))
+      if (file !== undefined) {
+        sys.files.set(norm(to), file)
+        sys.files.delete(norm(from))
+      }
       const prefix = `${norm(from)}/`
       for (const [path, contents] of [...sys.files]) {
         if (path.startsWith(prefix)) {

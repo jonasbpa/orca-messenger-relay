@@ -462,6 +462,7 @@ test('a newer install takes the place of an older one on PATH, never of a progra
   const linked = '/home/u/.local/bin/orca-relay'
   const program = '/home/u/.local/share/orca-relay/bin/releases/0.3.0/orca-relay'
   sys.files.set(program, 'binary')
+  sys.files.set(program.replace(/orca-relay$/, 'whatsmeow-connector'), 'connector')
   sys.files.set(linked, 'link')
   const asset = {
     name: 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',

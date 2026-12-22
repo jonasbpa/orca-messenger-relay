@@ -29,6 +29,7 @@ import {
   Supervisor,
   uninstallService,
   verifyLocalBinary,
+  programThere,
   verifyManagedRelay,
   type Instance,
   type Managed
@@ -236,8 +237,9 @@ class Relays {
   }
 
   async setup(live: Instance[], managed?: Managed): Promise<Setup> {
-    const binary = managed?.binary ?? await findBinary(deps.sys)
-    const found = managed?.binaryVersion ?? (binary ? await binaryVersion(deps.sys, binary) : null)
+    const pinned = managed?.binary
+    const binary = pinned ? ((await programThere(deps.sys, pinned)) ? pinned : null) : await findBinary(deps.sys)
+    const found = (binary && managed?.binaryVersion) || (binary ? await binaryVersion(deps.sys, binary) : null)
     const version = await pluginVersion()
     const own = await ownPrograms(deps.sys)
     return {
@@ -262,7 +264,8 @@ class Relays {
       // Set up by the plugin, not running now.
       const link: LinkInfo = {
         url: `http://127.0.0.1:${mine.port}`, kind: 'local', mode: mine.mode, running: false, stopped: !!mine.stopped,
-        ...(setup.updateAvailable || !setup.binaryVersion ? { upgradeNeeded: true } : {})
+        ...(!setup.binary ? { programMissing: true } : setup.updateAvailable || !setup.binaryVersion ? { upgradeNeeded: true } : {}),
+        ...(mine.serviceLeft ? { serviceLeft: true } : {})
       }
       return { focus: 'bot', bot, link, relay: null, error: null, setup }
     }
@@ -270,6 +273,8 @@ class Relays {
       url: reach.url, kind: reach.kind, mode: ours ? mine.mode : null, running: true,
       canUpgrade: ours && mine.mode === 'orca' && !!releaseTarget(deps.sys.platform, deps.sys.arch) &&
         !!this.supervisor.binaryFor(bot.id, reach.instance?.pid ?? 0),
+      ...(ours && !setup.binary ? { programMissing: true } : {}),
+      ...(ours && mine.serviceLeft ? { serviceLeft: true } : {})
     }
     this.follow(bot.id, reach)
     if (ours) void this.ensureTool(bot.id, reach.instance).catch((err) => this.orca.log(`could not give bot ${bot.id} its relay tools: ${message(err)}`))
@@ -306,6 +311,9 @@ class Relays {
   async binary(managed?: Managed): Promise<string> {
     const bin = managed?.binary ?? await findBinary(deps.sys)
     if (!bin) throw new RelayError('orca-relay is not installed: install it first.', 'conflict')
+    if (managed?.binary && !(await programThere(deps.sys, bin))) {
+      throw new RelayError('The orca-relay program of this relay is missing: press Install orca-relay first.', 'conflict')
+    }
     if (managed?.binarySha256) {
       await verifyLocalBinary(deps.sys, bin, managed.binarySha256)
       return bin
@@ -370,6 +378,18 @@ class Relays {
       return
     }
     await this.supervisor.stop(botId)
+    // A service left behind can be what runs it.
+    const live = m.serviceLeft ? await this.runningAs(m) : undefined
+    if (live && !(await stopRunning(deps.sys, live, m.port))) throw new RelayError('The relay did not stop. Try again in a moment.', 'conflict')
+  }
+
+  async runningAs(m: Managed): Promise<Instance | undefined> {
+    return (await instances(deps.sys)).find((i) => samePath(i.configFile, m.configFile))
+  }
+
+  /** Whether this running relay is the child of this worker, not one its logon service runs. */
+  supervised(botId: string, live: Instance | undefined): boolean {
+    return !!live && this.supervisor.binaryFor(botId, live.pid) !== null
   }
 
   /** The other relays the panel set up. */
@@ -381,6 +401,18 @@ class Relays {
   private webhookOf(relay: Instance) {
     return connectors(deps.sys.fetch, relay.url, relay.token).then(
       ({ webhook }) => webhook.configured && webhook.orcaHookId === undefined ? null : webhook, () => null)
+  }
+
+  /** What to do when the orca-relay program is missing. */
+  private async installHint(): Promise<string> {
+    return supportsPanelRelease(await pluginVersion()) && releaseTarget(deps.sys.platform, deps.sys.arch)
+      ? 'Press Install orca-relay in the Service tab.'
+      : `Download it from the project’s releases on GitHub and put it in ${(await ownPrograms(deps.sys)).folder}.`
+  }
+
+  /** Whether the program this bot's relay runs, or would run, is not on this computer. */
+  async programMissing(m: Managed | undefined): Promise<boolean> {
+    return m?.binary ? !(await programThere(deps.sys, m.binary)) : (await findBinary(deps.sys)) === null
   }
 
   /** Relays the plugin runs inside Orca start with the worker. */
@@ -429,6 +461,7 @@ class Relays {
         program: () => removalProgram(deps.sys, () => this.binary(m), async (bin) => !!(await binaryVersion(deps.sys, bin))),
         webhookOf: (relay) => this.webhookOf(relay),
         otherConfigs: await this.otherConfigs(botId),
+        installHint: await this.installHint(),
         stopChild: () => this.supervisor.stop(botId, 5000),
         save: (next) => setRecord(this.orca, MANAGED, botId, next)
       })
@@ -816,20 +849,40 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.view', () => relays.view())
 
-  orca.panels.handle('relay.install', async ({ botId }) => {
-    const bot = await relays.selected(botId)
-    const live = await instances(deps.sys)
-    if (live.length || await relays.reach(bot, live) || Object.keys(await relays.managed()).length) {
-      throw new RelayError('Use Update relay on the linked bot, or update the shared program from its installer.', 'conflict')
-    }
-    const version = await pluginVersion()
-    if (!supportsPanelRelease(version)) {
-      throw new RelayError('No matching production release is published for this panel build.')
-    }
-    await installBinary(deps.sys, version)
-    relays.notify()
-    return relays.viewFor(bot)
-  })
+  // In line with new relays and with removing the program.
+  orca.panels.handle('relay.install', ({ botId }) => oneRelayEdit(botId, () => {
+    const install = creation.then(async () => {
+      const bot = await relays.selected(botId)
+      const live = await instances(deps.sys)
+      const managed = await relays.managed()
+      const m = managed[botId]
+      const missing = await relays.programMissing(m)
+      // With its program there, a relay is updated, not installed over. A missing one takes the
+      // place of nothing: a release goes into a folder of its own, next to those of other relays.
+      if (!missing && (live.length || await relays.reach(bot, live) || Object.keys(managed).length)) {
+        throw new RelayError('Use Update relay on the linked bot, or update the shared program from its installer.', 'conflict')
+      }
+      const version = await pluginVersion()
+      const shared = missing && m?.binary ? await findBinary(deps.sys) : null
+      const found = shared ? await binaryVersion(deps.sys, shared) : null
+      if (!found || olderVersion(found, version)) {
+        if (!supportsPanelRelease(version)) {
+          throw new RelayError('No matching production release is published for this panel build.')
+        }
+        await installBinary(deps.sys, version)
+      }
+      await orca.storage.set(REMOVING_PROGRAM, false)
+      if (missing && m?.binary) {
+        // Its own program is gone: from now on it runs the installed one.
+        const { binary: _binary, binaryVersion: _version, binarySha256: _digest, ...rest } = m
+        await setRecord(orca, MANAGED, botId, rest)
+      }
+      relays.notify()
+      return relays.viewFor(bot)
+    })
+    creation = install.then(() => undefined, () => undefined)
+    return install
+  }))
 
   orca.panels.handle('relay.removeProgram', ({ botId }) => {
     // In line with new relays: one must not be set up while its program goes.
@@ -962,33 +1015,82 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('relay.setMode', ({ botId, mode }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'switched')
-    if (m.mode === mode) return relays.viewFor(bot)
+    const { serviceLeft, ...plain } = m
+    if (m.mode === mode && !(mode === 'orca' && serviceLeft)) return relays.viewFor(bot)
+    const save = (next: Managed) => setRecord(orca, MANAGED, bot.id, next)
     const bin = await relays.binary(m)
     await verifyManagedRelay(deps.sys, bin, botId, m)
+    if (m.mode === mode) {
+      // The service an earlier switch left behind goes, with what it runs.
+      await uninstallService(deps.sys, bin, m)
+      if (!relays.supervised(botId, await relays.runningAs(m))) {
+        await relays.stop(bot.id, m)
+        if (!m.stopped) {
+          await relays.start(bot.id, plain)
+          await relays.waitForManaged(bot.id, plain)
+        }
+      }
+      await save(plain)
+      relays.notify()
+      return relays.viewFor(bot)
+    }
     await relays.stop(bot.id, m)
-    const next: Managed = { ...m, mode, botName: bot.name, stopped: false, needsServiceInstall: mode === 'service' }
+    const next: Managed = { ...plain, mode, botName: bot.name, stopped: false, needsServiceInstall: mode === 'service' }
     let removedPreviousService = false
     try {
+      if (mode === 'service') {
+        // Known before it is registered, should Orca close in the middle.
+        await save({ ...m, serviceLeft: true })
+        if (serviceLeft) await uninstallService(deps.sys, bin, m).catch(() => undefined)
+      }
       await relays.start(bot.id, next)
       await relays.waitForManaged(bot.id, next)
       if (m.mode === 'service') {
         await uninstallService(deps.sys, bin, m)
         removedPreviousService = true
       }
-      await setRecord(orca, MANAGED, bot.id, { ...next, needsServiceInstall: false })
+      await save({ ...next, needsServiceInstall: false })
     } catch (err) {
-      try {
-        await relays.stop(bot.id, next)
-        if (next.mode === 'service') await uninstallService(deps.sys, bin, next)
-        if (!m.stopped) {
-          await relays.start(bot.id, { ...m, needsServiceInstall: m.needsServiceInstall || removedPreviousService })
-          await relays.waitForManaged(bot.id, m)
-        }
-      } catch {
-        await setRecord(orca, MANAGED, bot.id, { ...m, stopped: true, needsServiceInstall: m.mode === 'service' })
-        throw new RelayError('The relay mode change and automatic recovery failed. Use Start to retry the previous mode.', 'conflict')
+      // Back to how it ran, as far as each step goes.
+      const failures: unknown[] = []
+      let left = false
+      await relays.stop(bot.id, next).catch(() => undefined)
+      if (mode === 'service') {
+        await uninstallService(deps.sys, bin, next).catch((e) => {
+          left = true
+          failures.push(e)
+        })
       }
-      throw err
+      if (!m.stopped) {
+        const previous = { ...plain, needsServiceInstall: m.needsServiceInstall || removedPreviousService }
+        try {
+          await relays.start(bot.id, previous)
+          await relays.waitForManaged(bot.id, previous)
+        } catch (e) {
+          failures.push(e)
+          // Not left half started: Start then begins from nothing.
+          await relays.stop(bot.id, previous).catch(() => undefined)
+        }
+      }
+      const live = await relays.runningAs(m)
+      if (!failures.length && !(m.stopped && live)) {
+        await save({ ...plain, ...(removedPreviousService && m.stopped ? { needsServiceInstall: true } : {}) })
+        relays.notify()
+        throw err
+      }
+      // What is really there now, not what was asked for or was there before.
+      const byService = !!live && !relays.supervised(botId, live)
+      const now: Managed = byService
+        ? { ...plain, mode: 'service', stopped: false, needsServiceInstall: false }
+        : { ...plain, stopped: !live, needsServiceInstall: m.mode === 'service', ...(left ? { serviceLeft: true } : {}) }
+      await save(now)
+      relays.notify()
+      const sentence = (e: unknown) => message(e).trim().replace(/[.!]?$/, '.')
+      const state = byService ? 'It runs at logon now.'
+        : (live ? 'It runs inside Orca now.' : `It is stopped now: Start runs it ${now.mode === 'service' ? 'at logon' : 'inside Orca'} again.`) +
+          (left ? ' Its logon service may still be registered: remove it under How it runs.' : '')
+      throw new RelayError(`Could not switch how the relay runs. ${state} Reason: ${sentence(err)}` +
+        (failures.length ? ` Going back did not fully work: ${failures.map(sentence).join(' ')}` : ''), 'conflict')
     }
     relays.notify()
     return relays.viewFor(bot)
