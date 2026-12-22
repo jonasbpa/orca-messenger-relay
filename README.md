@@ -114,14 +114,13 @@ Orca does not sandbox the plugin's worker: it runs with your user's access. It h
 - **Quotes:** the webhook says what you replied to, from the platform or from the relay's own history.
 - **Voice notes:** optional transcription on the relay's own machine, echoed back to you. You install FFmpeg and whisper.cpp; the plugin's panel can download a speech model. Without it, the bot still gets the audio file. [Setting it up](docs/orca-setup.md#local-voice-transcription)
 - **Durable:** every accepted message waits in SQLite until its batch is done and is replayed after a crash. Webhook delivery retries with backoff, and you are told when the bot did not get a message. A crash right after a delivery can send it twice, and a button tap or poll vote can be lost in one.
-- **Pluggable:** another messenger is a small program in any language that speaks JSON-RPC on stdio. After 0.3.0, you choose its folder in the Orca panel, see what it runs, and connect; the panel of 0.3.0 takes its command line. [Write your own connector](docs/connectors.md)
+- **Pluggable:** another messenger is a small program in any language that speaks JSON-RPC on stdio. Choose its folder in the Orca panel, see what it runs, and connect (from 0.4.0). [Write your own connector](docs/connectors.md)
 
 ### Known limits
 
 - WhatsApp has no buttons, polls or forced replies here; the bot asks in plain text.
-- In WhatsApp groups, the connector remembers who wrote only the latest 2,000 messages. A reply to an older one goes out without the quote, and a reaction to one fails. Up to 0.3.0, a restart also clears that list.
+- In WhatsApp groups, the connector remembers who wrote only the latest 2,000 messages. A reply to an older one goes out without the quote, and a reaction to one fails.
 - A Telegram bot sees every message of a group only with its privacy mode off (`/setprivacy` in [@BotFather](https://t.me/BotFather)).
-- The Baileys connector passes group messages on only after 0.3.0.
 - Files received on Telegram are limited to 20 MB, a Bot API limit.
 
 ## Connectors

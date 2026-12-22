@@ -87,7 +87,7 @@ Use a **secondary number** (WhatsApp may ban numbers it sees automated; this is 
 | --- | --- | --- |
 | `whatsmeow` (external) | The Go connector shipped in the release archives, on [whatsmeow](https://github.com/tulir/whatsmeow) | Recommended on every system |
 | `whatsapp-rust` (built in) | Inside `orca-relay`, on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) | Experimental on Windows and macOS until verified there |
-| `baileys` (external) | Example Node connector on [Baileys](https://github.com/WhiskeySockets/Baileys), source in the releases | If you prefer Node. In the Orca panel (after 0.3.0), choose its folder under **Custom** |
+| `baileys` (external) | Example Node connector on [Baileys](https://github.com/WhiskeySockets/Baileys), source in the releases | If you prefer Node. In the Orca panel, choose its folder under **Custom** |
 
 ```toml
 [[connector]]

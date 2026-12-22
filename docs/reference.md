@@ -50,7 +50,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 }
 ```
 
-**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors; Baileys after 0.3.0):
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors; Baileys from 0.4.0):
 
 | Setting | Values | Meaning |
 | --- | --- | --- |
@@ -186,7 +186,7 @@ What each channel supports depends on its connector (`GET /v1/status` lists the 
 | Groups: mentions or every message, allowed groups and senders, leaving | yes | yes |
 | Video in | no | no |
 
-In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty; up to 0.3.0 the list is only in memory and a restart empties it too. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
+In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty. Before 0.4.0 the list is only in memory and a restart empties it too. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
 
 Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until something is sent to that chat, or for at most 2 minutes. On WhatsApp it is a single "composing" presence.
 
@@ -266,7 +266,7 @@ The built-in Telegram connector also tries to look up an existing allowed privat
 
 ### Connectors of your own
 
-After 0.3.0. A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
+From 0.4.0. A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
 
 | Endpoint | What it does |
 | --- | --- |
