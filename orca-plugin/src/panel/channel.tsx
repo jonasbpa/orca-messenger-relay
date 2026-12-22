@@ -65,12 +65,13 @@ export function People({ c, locked }: { c: Connector; locked: boolean }) {
               const label = own?.label ?? (telegram ? 'User ID' : whatsapp ? 'Phone number' : 'ID')
               const text = whatsapp ? `+${p}` : own ? p : `ID ${p}`
               const handle = who?.username ? `@${who.username}` : null
-              const title = [who?.name, (whatsapp || own) && who?.name ? text : handle].filter(Boolean).join(' ')
+              const title = [who?.name, whatsapp && who?.name ? text : handle].filter(Boolean).join(' ')
               return (
                 <div key={p} class="list-row person" title={`${label} ${p}`}>
                   <Icon name="person" size={16} />
                   <span class="grow">
                     {title ? <strong>{title}</strong> : null}
+                    {own && title ? <CopyId id={p} label={label} value={p} /> : null}
                     {(telegram || own) && title ? null : <CopyId id={p} label={label} value={whatsapp && !title ? text : own ? p : `ID ${p}`} />}
                     {title ? null : <span class="muted small">Name appears once they write.</span>}
                   </span>
