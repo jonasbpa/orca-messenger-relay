@@ -626,7 +626,7 @@ function ConnectChannel() {
     <section class="card card-warn">
       <header class="card-head">
         <h3>
-          <Icon name="users" />
+          <Icon name="group" />
           Connect a channel
         </h3>
         <Pill tone="warn">Required</Pill>
@@ -680,7 +680,7 @@ function Tile({ relay, tab, name }: { relay: RelayInfo | null; tab: 'telegram' |
       )}
       {list.length ? (
         <span class="tile-sub muted">
-          <Icon name="users" size={12} />
+          <Icon name="group" size={12} />
           {people === 0 ? 'Nobody allowed' : `${people} allowed`}
         </span>
       ) : null}

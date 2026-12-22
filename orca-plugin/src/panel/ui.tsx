@@ -42,8 +42,8 @@ export function Icon({ name, size = 16, label, class: cls }: { name: string; siz
   )
 }
 
-/** A channel's mark: a round badge in its colour; `custom` for a connector of your own, or the
- *  icon that connector declares. */
+/** A channel's mark: a round badge in its colour (`custom` for a connector of your own). An icon
+ *  a connector declares goes on a square, so none passes for a built-in channel. */
 export function Mark({ channel, icon, size = 20 }: { channel: string; icon?: ManifestIcon | null; size?: number }) {
   const own = icon ? { color: icon.color ?? MARKS.custom.color, glyph: icon.path, filled: !!icon.filled } : null
   const m = own ?? MARKS[channel] ?? MARKS.custom
@@ -51,7 +51,7 @@ export function Mark({ channel, icon, size = 20 }: { channel: string; icon?: Man
   const fit = own ? 'translate(12 12) scale(.6) translate(-12 -12)' : undefined
   return (
     <svg class="mark" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx={12} cy={12} r={12} fill={m.color} />
+      {own ? <rect width={24} height={24} rx={6} fill={m.color} /> : <circle cx={12} cy={12} r={12} fill={m.color} />}
       {m.filled ? (
         <path d={m.glyph} transform={fit} fill="#fff" />
       ) : (

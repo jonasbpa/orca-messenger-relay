@@ -148,7 +148,7 @@ h2, h3, h4, p { margin: 0; }
 .dot-ok { background: var(--ok); }
 .dot-warn { background: var(--warn); }
 .dot-bad { background: var(--bad); }
-.pill {
+.pill { white-space: nowrap;
   display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 7px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
   background: color-mix(in srgb, var(--off) var(--tint), transparent);
 }
@@ -392,7 +392,7 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .request .grow { gap: 2px; }
 .preview { color: var(--fg); font-style: italic; overflow-wrap: anywhere; }
 .count-warn { background: color-mix(in srgb, var(--warn) var(--tint), transparent); color: var(--warn); }
-.tab-count { position: absolute; right: -9px; top: -6px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px; background: var(--warn); color: #fff; font-size: 9.5px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 0 0 2px var(--muted); }
+.tab-count { position: absolute; left: calc(100% - 3px); top: -6px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px; background: var(--warn); color: #fff; font-size: 9.5px; font-weight: 700; display: grid; place-items: center; box-shadow: 0 0 0 2px var(--muted); }
 .tab.is-on .tab-count { box-shadow: 0 0 0 2px var(--card); }
 .invite { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .invite .secret-out { align-self: stretch; }

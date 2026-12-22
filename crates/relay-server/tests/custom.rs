@@ -272,6 +272,26 @@ async fn a_folder_becomes_a_channel_and_survives_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_missing_required_setting_is_asked_for_by_its_label() {
+    if !node() {
+        return;
+    }
+    let mut p = start("unset").await;
+    let digest = p.review().await["review"]["digest"].clone();
+    let body = json!({"review": digest, "channel": "paper-planes"});
+    let (status, v) = p.call("PUT", "/v1/connectors/paper-planes", body).await;
+    assert_eq!(status, 200, "{v}");
+    let c = p.until("paper-planes", "waiting", |c| c["problem"]["code"] == "settings").await;
+    assert!(c["problem"]["message"].as_str().unwrap().contains("Passphrase"));
+    let body = json!({"settings": {"passphrase": PASSPHRASE}});
+    assert_eq!(p.call("PUT", "/v1/connectors/paper-planes", body).await.0, 200);
+    let c = p.until("paper-planes", "connected", |c| c["state"] == "connected").await;
+    assert!(c["problem"].is_null(), "{c}");
+    p.stop().await;
+    let _ = std::fs::remove_dir_all(&p.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_changed_connector_waits_for_a_new_review() {
     if !node() {
         return;

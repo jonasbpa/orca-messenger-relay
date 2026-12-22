@@ -6,7 +6,7 @@
   "description": "A made-up channel: messages are text files in a folder. Copy it to start your own connector.",
   "version": "0.2.1",
   "channel": "paper-planes",
-  "icon": { "path": "M3 11.5 21 4l-5.5 16-4-6.5zM21 4l-9.5 9.5v6l3-4", "color": "#2f7fd0" },
+  "icon": { "path": "M12 2.5 21 20.5 12 16.5 3 20.5zM12 2.5v14", "color": "#c2571a" },
   "command": ["node", "src/main.js"],
   "requires": [
     { "name": "Node.js", "command": "node", "versionArgs": ["--version"], "min": "24", "url": "https://nodejs.org" }

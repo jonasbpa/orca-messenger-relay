@@ -48,7 +48,7 @@ export function People({ c, locked }: { c: Connector; locked: boolean }) {
   const telegram = !own && c.channel === 'telegram'
   const whatsapp = !own && c.channel === 'whatsapp'
   return (
-    <Card title="Who can talk" icon="users" extra={<Saves c={c} part="people">{allowed.length ? <span class="count">{allowed.length}</span> : null}</Saves>}>
+    <Card title="Who can talk" icon="person" extra={<Saves c={c} part="people">{allowed.length ? <span class="count">{allowed.length}</span> : null}</Saves>}>
       <div class="stack">
         {allowed.length === 0 ? (
           <Note tone="warn">
@@ -68,7 +68,7 @@ export function People({ c, locked }: { c: Connector; locked: boolean }) {
               const title = [who?.name, (whatsapp || own) && who?.name ? text : handle].filter(Boolean).join(' ')
               return (
                 <div key={p} class="list-row person" title={`${label} ${p}`}>
-                  <Icon name="users" size={16} />
+                  <Icon name="person" size={16} />
                   <span class="grow">
                     {title ? <strong>{title}</strong> : null}
                     {(telegram || own) && title ? null : <CopyId id={p} label={label} value={whatsapp && !title ? text : own ? p : `ID ${p}`} />}
@@ -161,10 +161,9 @@ export function Requests({ c, locked }: { c: Connector; locked: boolean }) {
           <div class="list">
             {open.map((r) => (
               <div key={`${r.kind}:${r.id}`} class="list-row request">
-                <Icon name={r.kind === 'group' ? 'group' : 'users'} size={16} />
+                <Icon name={r.kind === 'group' ? 'group' : 'person'} size={16} />
                 <span class="grow">
-                  <strong>{who(r)}</strong>
-                  <span class="muted small mono">{r.id}</span>
+                  <strong title={`ID ${r.id}`}>{who(r)}</strong>
                   {r.preview ? <span class="preview small" title="What they wrote (untrusted)">“{r.preview}”</span> : null}
                   <span class="muted small">
                     {r.count} {r.count === 1 ? 'message' : 'messages'} · first {ago(r.firstSeen, s.state.now)}
@@ -194,10 +193,9 @@ export function Requests({ c, locked }: { c: Connector; locked: boolean }) {
             <div class="list">
               {ignored.map((r) => (
                 <div key={`${r.kind}:${r.id}`} class="list-row request">
-                  <Icon name={r.kind === 'group' ? 'group' : 'users'} size={16} />
+                  <Icon name={r.kind === 'group' ? 'group' : 'person'} size={16} />
                   <span class="grow">
-                    <strong>{who(r)}</strong>
-                    <span class="muted small mono">{r.id}</span>
+                    <strong title={`ID ${r.id}`}>{who(r)}</strong>
                   </span>
                   <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'unignore')}>
                     Undo
