@@ -196,7 +196,8 @@ jobs:
         run: |
           cargo build --locked -p orca-relay
           RELAY_PLUGIN_E2E_BIN="$PWD/target/debug/orca-relay" orca-ide plugin test orca-plugin --json | tee "$RUNNER_TEMP/e2e.txt"
-          grep -q ' skipped 0$' "$RUNNER_TEMP/e2e.txt"
+          # Colour codes may follow the number.
+          grep -qE ' skipped 0([^0-9]|$)' "$RUNNER_TEMP/e2e.txt"
 
   build:
     name: Build and test ${{ matrix.target }}
