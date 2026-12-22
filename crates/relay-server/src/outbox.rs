@@ -19,6 +19,7 @@ struct Entry {
     at: i64,
     /// The schema-1 webhook body the batch would have been POSTed as.
     payload: Value,
+    credentials_rejected: bool,
     done: watch::Sender<bool>,
 }
 
@@ -30,14 +31,24 @@ pub struct Outbox {
 impl Outbox {
     /// Adds a batch (or finds the one already waiting under this id) and returns what tells
     /// when the plugin is done with it.
-    pub fn put(&self, id: &str, channel: &str, chat: &str, at: i64, payload: Value) -> watch::Receiver<bool> {
+    pub fn put(
+        &self,
+        id: &str,
+        channel: &str,
+        chat: &str,
+        at: i64,
+        payload: Value,
+        credentials_rejected: bool,
+    ) -> watch::Receiver<bool> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = entries.get(id) {
             return e.done.subscribe();
         }
         let (done, rx) = watch::channel(false);
-        entries
-            .insert(id.to_string(), Entry { channel: channel.into(), chat: chat.into(), at, payload, done });
+        entries.insert(
+            id.to_string(),
+            Entry { channel: channel.into(), chat: chat.into(), at, payload, done, credentials_rejected },
+        );
         rx
     }
 
@@ -66,6 +77,14 @@ impl Outbox {
         self.len() == 0
     }
 
+    pub fn has_credential_failures(&self) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|entry| entry.credentials_rejected)
+    }
+
     /// The waiting batches, oldest first, as `GET /v1/outbox` lists them.
     pub fn list(&self) -> Vec<Value> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -92,15 +111,17 @@ mod tests {
     #[test]
     fn keeps_a_batch_until_it_is_done_once() {
         let o = Outbox::default();
-        let mut rx = o.put("b1", "whatsapp", "1555", 2, json!({"text": "hi"}));
-        let _again = o.put("b1", "whatsapp", "1555", 3, json!({"text": "other"}));
-        o.put("b0", "telegram", "42", 1, json!({}));
+        let mut rx = o.put("b1", "whatsapp", "1555", 2, json!({"text": "hi"}), true);
+        let _again = o.put("b1", "whatsapp", "1555", 3, json!({"text": "other"}), false);
+        o.put("b0", "telegram", "42", 1, json!({}), false);
+        assert!(o.has_credential_failures());
         let list = o.list();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["id"], "b0");
         assert_eq!(list[1]["payload"]["text"], "hi");
         assert!(!*rx.borrow_and_update());
         assert!(o.done("b1"));
+        assert!(!o.has_credential_failures());
         assert!(*rx.borrow_and_update());
         assert!(!o.done("b1"));
         o.drop_entry("b0");

@@ -195,7 +195,7 @@ pub struct Core {
     pub(crate) debouncer: Debouncer<Item>,
     seen: Mutex<(VecDeque<String>, HashSet<String>)>,
     pub(crate) stopping: AtomicBool,
-    pub(crate) last_webhook: Mutex<Option<(i64, bool)>>,
+    pub(crate) last_webhook: Mutex<Option<(i64, crate::forward::Delivery)>>,
     /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
     pub outbox: crate::outbox::Outbox,
     pub(crate) uploads_dir: PathBuf,
@@ -221,6 +221,7 @@ pub struct Core {
     pub(crate) boot_id: String,
     /// What `GET /v1/events` streams: connector states, webhook results, new groups, stops.
     pub events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
+    pub(crate) stream_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Core {
@@ -366,6 +367,7 @@ impl Core {
                 session_token,
                 boot_id,
                 events_out: tokio::sync::broadcast::channel(64).0,
+                stream_stop: tokio::sync::watch::channel(false).0,
             }
         }))
     }
@@ -557,8 +559,11 @@ impl Core {
                 let _ = reply.send(result);
             }
             Event::Stranger { stranger, reply } => {
-                let result = self.stranger(&handle, stranger);
-                let _ = reply.send(Ok(result));
+                let core = self.clone();
+                tokio::spawn(async move {
+                    let result = core.stranger(&handle, stranger).await;
+                    let _ = reply.send(Ok(result));
+                });
             }
             Event::Answer { answer, reply } => {
                 let result = self.answer(&handle, answer);
@@ -731,7 +736,13 @@ impl Core {
 
     /// Counts an attempt and processes a buffered message (or gives up on it).
     pub(crate) fn start_processing(self: &Arc<Self>, channel: String, message: Inbound) {
-        let attempts = self.store.buffer_attempt(&channel, &message).unwrap_or(1);
+        let awaiting_webhook = self.config.webhook.url.is_none() && self.config.orca_bot_id.is_some();
+        let attempts = if awaiting_webhook {
+            let _ = self.store.buffer_reset_attempts(&channel, &message);
+            0
+        } else {
+            self.store.buffer_attempt(&channel, &message).unwrap_or(1)
+        };
         if attempts > MAX_ATTEMPTS {
             let core = self.clone();
             tokio::spawn(async move { core.give_up(&channel, message).await });
@@ -773,6 +784,10 @@ impl Core {
             warn!("replaying {} buffered message(s)", left.len());
         }
         for b in left {
+            if b.channel == crate::forward::TEST_BUFFER_CHANNEL {
+                self.replay_test(b.message);
+                continue;
+            }
             if self.by_channel(&b.channel).is_none() {
                 warn!("kept a buffered {} message: that channel is not configured", b.channel);
                 continue;
@@ -815,13 +830,10 @@ impl Core {
 }
 
 /// How long a group the owner has not allowed may keep the bot before it leaves, if at all:
-/// `autoLeave` in the connector's settings (on by default for Telegram and WhatsApp) and
+/// `autoLeave` in the connector's settings (off by default for existing configurations) and
 /// `autoLeaveMinutes` (10 by default).
 pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
-    let on = c.settings.get("autoLeave").and_then(serde_json::Value::as_bool).unwrap_or(
-        matches!(c.kind.as_str(), "telegram" | "whatsapp-rust")
-            || matches!(c.channel.as_str(), "telegram" | "whatsapp"),
-    );
+    let on = c.settings.get("autoLeave").and_then(serde_json::Value::as_bool) == Some(true);
     let minutes = c
         .settings
         .get("autoLeaveMinutes")
@@ -833,14 +845,13 @@ pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
 
 impl Core {
     /// Someone a connector does not forward: an invite code lets them in, else a request.
-    pub(crate) fn stranger(
+    pub(crate) async fn stranger(
         self: &Arc<Self>,
         handle: &Arc<Handle>,
         s: relay_connector::Stranger,
     ) -> relay_connector::StrangerResult {
-        use crate::requests::{Seen, preview, redeem};
+        use crate::requests::{Seen, preview};
         let mut result = relay_connector::StrangerResult::default();
-        let now = relay_core::time::now_ms();
         if let Some(group) = &s.group {
             self.remember_group(handle, &s.chat, group.name.clone());
             if handle.groups.allowed.contains(&s.chat) {
@@ -857,16 +868,13 @@ impl Core {
                     text
                 }
             });
-            if let Some(code) = code.filter(|c| (8..=64).contains(&c.len()) && !c.contains(' ')) {
-                let redeemed = handle.invites.lock().map(|mut i| redeem(&mut i, code, now)).unwrap_or(false);
-                if redeemed {
-                    self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
-                    self.save_invites(handle);
-                    self.let_in(handle, s.sender.clone());
-                    result.allowed = true;
-                    result.reply = Some(format!("Welcome! You can now write to {}.", self.config.bot_name));
-                    return result;
-                }
+            if let Some(code) = code.filter(|c| (8..=64).contains(&c.len()) && !c.contains(' '))
+                && self.redeem_invite(handle, code, &s.sender).await
+            {
+                self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
+                result.allowed = true;
+                result.reply = Some(format!("Welcome! You can now write to {}.", self.config.bot_name));
+                return result;
             }
         }
         let seen = match &s.group {
@@ -980,31 +988,52 @@ impl Core {
         }
     }
 
-    /// Adds an invited sender to the connector's allowlist in relay.toml, then restarts (in a
-    /// moment, so the connector can send its welcome first).
-    fn let_in(self: &Arc<Self>, handle: &Arc<Handle>, sender: String) {
+    async fn redeem_invite(self: &Arc<Self>, handle: &Arc<Handle>, code: &str, sender: &str) -> bool {
+        let _edit = self.edit_lock.lock().await;
+        if self.stopping() || self.restart_requested() || *self.stream_stop.borrow() {
+            return false;
+        }
+        let Ok(mut invites) = handle.invites.lock() else { return false };
+        let Some(at) = crate::requests::redemption(&invites, code, sender, relay_core::time::now_ms()) else {
+            return false;
+        };
+        let key = invites_key(&handle.config.id);
+        let store = |invites: &[crate::requests::Invite]| {
+            serde_json::to_string(invites).ok().is_some_and(|value| self.store.set_kv(&key, &value).is_ok())
+        };
+        let mut reserved = invites.clone();
+        reserved[at].redeeming = Some(sender.to_string());
+        if !store(&reserved) {
+            return false;
+        }
+        if let Err(err) = crate::manage::allow_invited_sender(&self.config, &handle.config.id, sender) {
+            if !store(&invites) {
+                *invites = reserved;
+            }
+            warn!("connector {}: could not add an invited sender: {}", handle.config.id, err.message());
+            return false;
+        }
+        *invites = reserved;
+        let mut consumed = invites.clone();
+        consumed.remove(at);
+        if store(&consumed) {
+            *invites = consumed;
+        }
+        drop(invites);
         if let Ok(mut list) = handle.requests.lock() {
             list.retain(|r| !(r.kind == "person" && r.id == sender));
         }
         self.save_requests(handle);
         self.audit.write("relay-invite-used", json!({"connector": handle.config.id}));
         let core = self.clone();
-        let handle = handle.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let _one = core.edit_lock.lock().await;
-            let mut allowed = handle.allowed.clone();
-            if !allowed.contains(&sender) {
-                allowed.push(sender);
-            }
-            let edit = crate::manage::Edit { allowed: Some(allowed), ..Default::default() };
-            match crate::manage::write(&core.config, &handle.config.id, &edit) {
-                Ok(()) => core.request_restart(),
-                Err(e) => {
-                    warn!("connector {}: could not add an invited sender: {}", handle.config.id, e.message())
-                }
+            let _edit = core.edit_lock.lock().await;
+            if !core.stopping() && !*core.stream_stop.borrow() {
+                core.request_restart();
             }
         });
+        true
     }
 
     /// After the grace time, leaves a group the owner has not allowed (if the connector can).
@@ -1039,6 +1068,10 @@ impl Core {
                 }
                 // An overdue request can be restored while the connector is still reconnecting.
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            let _edit = core.edit_lock.lock().await;
+            if core.stopping() || core.restart_requested() || *core.stream_stop.borrow() {
+                return;
             }
             match handle.call(Command::LeaveGroup(relay_connector::LeaveGroup::new(chat.clone()))).await {
                 Ok(_) => {
@@ -1111,12 +1144,16 @@ mod leave_tests {
     }
 
     #[test]
-    fn auto_leave_defaults_to_on_for_telegram_and_whatsapp_and_respects_overrides() {
+    fn auto_leave_requires_explicit_opt_in() {
         for (kind, channel) in
             [("telegram", "telegram"), ("whatsapp-rust", "whatsapp"), ("external", "whatsapp")]
         {
-            assert_eq!(auto_leave(&conn(kind, channel, json!({}))), Some(Duration::from_secs(600)));
+            assert_eq!(auto_leave(&conn(kind, channel, json!({}))), None);
             assert_eq!(auto_leave(&conn(kind, channel, json!({"autoLeave": false}))), None);
+            assert_eq!(
+                auto_leave(&conn(kind, channel, json!({"autoLeave": true}))),
+                Some(Duration::from_secs(600))
+            );
         }
         assert_eq!(auto_leave(&conn("external", "custom", json!({}))), None);
         assert_eq!(

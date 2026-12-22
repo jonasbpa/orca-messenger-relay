@@ -24,6 +24,15 @@ use crate::signing;
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
 /// One short webhook attempt per batch while stopping; what fails is replayed on the next start.
 const SHUTDOWN_POST_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_CHANNEL: &str = "relay-test";
+pub(crate) const TEST_BUFFER_CHANNEL: &str = ":relay-test";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    Delivered,
+    CredentialsRejected,
+    Failed,
+}
 
 /// One message (or answer) waiting in a chat's batch.
 #[derive(Debug, Clone)]
@@ -287,7 +296,10 @@ impl Core {
         match &url {
             None if self.config.orca_bot_id.is_some() => {
                 // No webhook yet: the Orca plugin takes the batch from the outbox.
-                if !self.wait_in_outbox(&batch_id, &channel, &chat, &payload).await {
+                if !self
+                    .wait_in_outbox(&batch_id, self.put_outbox(&batch_id, &channel, &chat, &payload, false))
+                    .await
+                {
                     info!("stopping: {count} not taken from the outbox yet; kept for the next start");
                     return Err("not taken from the outbox before shutdown".into());
                 }
@@ -297,16 +309,31 @@ impl Core {
             }
             None => warn!("RELAY_WEBHOOK_URL is not set: dropped {count}."),
             Some(url) => {
-                delivered = self.post(url, &payload, &batch_id).await;
-                if let Ok(mut last) = self.last_webhook.lock() {
-                    *last = Some((now_ms(), delivered));
-                }
-                self.publish(json!({"type": "webhook", "delivered": delivered, "at": now_ms()}));
+                let result = self.post(url, &payload, &batch_id).await;
+                delivered = result == Delivery::Delivered;
+                self.report_delivery(result);
                 let mut fields = json!({"channel": channel, "delivered": delivered, "messages": items.len()});
                 if answers > 0 {
                     fields["answers"] = json!(answers);
                 }
                 self.audit.write("relay-forward", fields);
+                if result == Delivery::CredentialsRejected {
+                    for item in &items {
+                        if let (true, Some(message)) = (item.persisted, &item.message) {
+                            let _ = self.store.buffer_reset_attempts(&item.channel, message);
+                        }
+                    }
+                    if !self
+                        .wait_in_outbox(
+                            &batch_id,
+                            self.put_outbox(&batch_id, &channel, &chat, &payload, true),
+                        )
+                        .await
+                    {
+                        return Err("webhook credentials rejected; messages kept for the next start".into());
+                    }
+                    delivered = true;
+                }
                 if !delivered && self.stopping() {
                     error!("stopping: could not deliver {count}; kept for the next start");
                     return Err("not delivered before shutdown".into());
@@ -348,30 +375,27 @@ impl Core {
     /// the webhook, or put in the outbox for the plugin. Nothing is recorded in the history.
     pub async fn send_test(self: &Arc<Self>) -> Result<&'static str, String> {
         let at = now_ms();
-        let mut message = Inbound::new(format!("relay-test-{at}"), "relay-test", "owner", at / 1000);
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| "could not create a test message ID".to_string())?;
+        let id = signing::batch_id(&[format!("test|{random:?}")]);
+        let mut message = Inbound::new(id, TEST_CHANNEL, "owner", at / 1000);
         message.text = "Test message from the Messenger Relay panel: if you read this, messages reach you. No answer is needed.".into();
         message.kind = MessageKind::Text;
-        let mut msg = to_payload("relay-test", &message, &self.config.inbox_dir, None);
-        msg.from_name = Some("Messenger Relay".into());
-        let payload = merge_messages(vec![msg]);
-        let id = signing::batch_id(&[format!("installation|{}", self.installation), format!("test|{at}")]);
         match (&self.config.webhook.url, &self.config.orca_bot_id) {
             (Some(url), _) => {
-                if self.post(url, &payload, &id).await {
-                    Ok("webhook")
-                } else {
-                    Err("the webhook did not accept the test call; check its URL".into())
+                let result = self.post(url, &self.test_payload(&message), &message.id).await;
+                self.report_delivery(result);
+                match result {
+                    Delivery::Delivered => Ok("webhook"),
+                    Delivery::CredentialsRejected => Err("the webhook rejected the test credentials".into()),
+                    Delivery::Failed => Err("the webhook did not accept the test call; check its URL".into()),
                 }
             }
             (None, Some(_)) => {
-                self.outbox.put(
-                    &id,
-                    "relay-test",
-                    "relay-test",
-                    at,
-                    serde_json::to_value(&payload).unwrap_or_default(),
-                );
-                self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
+                self.store
+                    .buffer_add(TEST_BUFFER_CHANNEL, &message)
+                    .map_err(|_| "could not keep the test message")?;
+                self.replay_test(message);
                 Ok("outbox")
             }
             (None, None) => {
@@ -380,12 +404,72 @@ impl Core {
         }
     }
 
+    fn test_payload(&self, message: &Inbound) -> WebhookPayload {
+        let mut msg = to_payload(TEST_CHANNEL, message, &self.config.inbox_dir, None);
+        msg.from_name = Some("Messenger Relay".into());
+        merge_messages(vec![msg])
+    }
+
+    pub(crate) fn replay_test(self: &Arc<Self>, message: Inbound) {
+        let core = self.clone();
+        let payload = self.test_payload(&message);
+        let pending = self
+            .config
+            .webhook
+            .url
+            .is_none()
+            .then(|| self.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, false));
+        tokio::spawn(async move {
+            let accepted = if let Some(pending) = pending {
+                core.wait_in_outbox(&message.id, pending).await
+            } else if let Some(url) = &core.config.webhook.url {
+                let result = core.post(url, &payload, &message.id).await;
+                core.report_delivery(result);
+                match result {
+                    Delivery::Delivered => true,
+                    Delivery::CredentialsRejected => {
+                        core.wait_in_outbox(
+                            &message.id,
+                            core.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, true),
+                        )
+                        .await
+                    }
+                    Delivery::Failed => false,
+                }
+            } else {
+                false
+            };
+            if accepted {
+                let _ = core.store.buffer_done(TEST_BUFFER_CHANNEL, &message);
+            }
+        });
+    }
+
+    fn report_delivery(&self, result: Delivery) {
+        let at = now_ms();
+        if let Ok(mut last) = self.last_webhook.lock() {
+            *last = Some((at, result));
+        }
+        self.publish(json!({"type": "webhook", "delivered": result == Delivery::Delivered, "at": at}));
+    }
+
     /// Keeps a batch in the outbox until the plugin is done with it (`true`), or until the relay
     /// stops (`false`: the batch stays buffered for the next start).
-    async fn wait_in_outbox(&self, id: &str, channel: &str, chat: &str, payload: &WebhookPayload) -> bool {
+    fn put_outbox(
+        &self,
+        id: &str,
+        channel: &str,
+        chat: &str,
+        payload: &WebhookPayload,
+        credentials_rejected: bool,
+    ) -> tokio::sync::watch::Receiver<bool> {
         let body = serde_json::to_value(payload).unwrap_or_default();
-        let mut done = self.outbox.put(id, channel, chat, now_ms(), body);
+        let done = self.outbox.put(id, channel, chat, now_ms(), body, credentials_rejected);
         self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
+        done
+    }
+
+    async fn wait_in_outbox(&self, id: &str, mut done: tokio::sync::watch::Receiver<bool>) -> bool {
         loop {
             if *done.borrow_and_update() {
                 self.publish(json!({"type": "outbox", "pending": self.outbox.len()}));
@@ -423,12 +507,12 @@ impl Core {
     }
 
     /// POSTs with retries and backoff (one short try while stopping); `true` once accepted.
-    async fn post(&self, url: &str, payload: &WebhookPayload, id: &str) -> bool {
+    async fn post(&self, url: &str, payload: &WebhookPayload, id: &str) -> Delivery {
         let body = match serde_json::to_vec(payload) {
             Ok(b) => b,
             Err(e) => {
                 error!("could not encode the webhook body: {e}");
-                return false;
+                return Delivery::Failed;
             }
         };
         let attempts = if self.stopping() { 1 } else { RETRY_DELAYS_MS.len() + 1 };
@@ -458,9 +542,13 @@ impl Core {
                     .header(signing::SIGNATURE_HEADER, key.sign(id, ts, &body));
             }
             match req.send().await {
-                Ok(res) if res.status().is_success() => return true,
+                Ok(res) if res.status().is_success() => return Delivery::Delivered,
                 Ok(res) => {
                     let status = res.status().as_u16();
+                    if matches!(status, 401 | 403) {
+                        warn!("webhook rejected delivery credentials ({status})");
+                        return Delivery::CredentialsRejected;
+                    }
                     if res.status().is_redirection() {
                         warn!("webhook answered {status}, a redirect: set the final URL as the webhook URL");
                     } else {
@@ -493,6 +581,6 @@ impl Core {
             payload.top.message_id,
             if n > 1 { format!(" (batch of {n})") } else { String::new() }
         );
-        false
+        Delivery::Failed
     }
 }

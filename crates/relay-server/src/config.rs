@@ -704,7 +704,7 @@ const TELEGRAM_ENV: [&str; 4] = [
     "RELAY_TELEGRAM_API_URL",
 ];
 /// Variables of the relay-wide settings the API edits (`PUT /v1/settings`).
-pub const BEHAVIOR_ENV: [&str; 11] = [
+pub const BEHAVIOR_ENV: [&str; 13] = [
     "RELAY_TRANSCRIPTION_ENABLED",
     "RELAY_FFMPEG_BIN",
     "RELAY_WHISPER_BIN",
@@ -714,6 +714,8 @@ pub const BEHAVIOR_ENV: [&str; 11] = [
     "RELAY_DEBOUNCE_MS",
     "RELAY_BOT_NAME",
     "RELAY_WEBHOOK_URL",
+    "RELAY_WEBHOOK_TOKEN",
+    "RELAY_WEBHOOK_TOKEN_FILE",
     "RELAY_WEBHOOK_SIGNING_KEY",
     "RELAY_WEBHOOK_SIGNING_KEY_FILE",
 ];

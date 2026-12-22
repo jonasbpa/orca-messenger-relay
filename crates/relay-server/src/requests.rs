@@ -78,6 +78,11 @@ pub struct Recorded {
 /// Adds or updates a request. A new one past the hourly cap is dropped.
 pub fn record(list: &mut Vec<Request>, seen: Seen, now: i64) -> Recorded {
     if let Some(r) = list.iter_mut().find(|r| r.kind == seen.kind && r.id == seen.id) {
+        let rejoined = r.kind == "group" && r.left;
+        if rejoined {
+            r.left = false;
+            r.first_seen = now;
+        }
         r.last_seen = now;
         r.count = r.count.saturating_add(1);
         let identity_changed = (seen.name.is_some() && seen.name != r.name)
@@ -92,7 +97,7 @@ pub fn record(list: &mut Vec<Request>, seen: Seen, now: i64) -> Recorded {
             r.preview = seen.preview;
         }
         // The count is saved now and then, not on every message.
-        return Recorded { new: false, save: identity_changed || r.count % 10 == 1 };
+        return Recorded { new: rejoined, save: rejoined || identity_changed || r.count % 10 == 1 };
     }
     let hour_ago = now - 3600 * 1000;
     if list.iter().filter(|r| r.first_seen > hour_ago).count() >= NEW_PER_HOUR {
@@ -128,6 +133,9 @@ pub struct Invite {
     pub hint: String,
     pub created: i64,
     pub expires: i64,
+    /// A reserved redemption can resume after a crash only for the same sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeeming: Option<String>,
 }
 
 pub fn hash(code: &str) -> String {
@@ -143,17 +151,12 @@ pub fn new_code() -> Result<String, getrandom::Error> {
     Ok(bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect())
 }
 
-/// Takes the invite a code belongs to, if it is open; expired invites are dropped on the way.
-pub fn redeem(invites: &mut Vec<Invite>, code: &str, now: i64) -> bool {
-    invites.retain(|i| i.expires > now);
+/// Finds an open invite or a reservation the same sender may resume.
+pub fn redemption(invites: &[Invite], code: &str, sender: &str, now: i64) -> Option<usize> {
     let h = hash(code);
-    match invites.iter().position(|i| i.hash == h) {
-        Some(at) => {
-            invites.remove(at);
-            true
-        }
-        None => false,
-    }
+    invites
+        .iter()
+        .position(|i| i.expires > now && i.hash == h && i.redeeming.as_deref().is_none_or(|id| id == sender))
 }
 
 #[cfg(test)]
@@ -192,16 +195,32 @@ mod tests {
     }
 
     #[test]
+    fn observing_a_group_after_leaving_starts_a_new_grace_period() {
+        let group = || Seen { kind: "group", id: "-1".into(), ..Seen::default() };
+        let mut list = Vec::new();
+        record(&mut list, group(), 1000);
+        list[0].left = true;
+        assert_eq!(record(&mut list, group(), 2000), Recorded { new: true, save: true });
+        assert_eq!(list[0].first_seen, 2000);
+        assert!(!list[0].left);
+        assert!(!record(&mut list, group(), 3000).new);
+    }
+
+    #[test]
     fn an_invite_works_once_and_only_before_it_expires() {
         let code = new_code().unwrap();
         assert_eq!(code.len(), 12);
         let mut invites = vec![
-            Invite { hash: hash(&code), hint: code[8..].into(), created: 0, expires: 100 },
-            Invite { hash: hash("OLD"), hint: "OLD".into(), created: 0, expires: 10 },
+            Invite { hash: hash(&code), hint: code[8..].into(), created: 0, expires: 100, redeeming: None },
+            Invite { hash: hash("OLD"), hint: "OLD".into(), created: 0, expires: 10, redeeming: None },
         ];
-        assert!(!redeem(&mut invites, "nope", 50));
-        assert!(redeem(&mut invites, &code, 50));
-        assert!(!redeem(&mut invites, &code, 50));
-        assert!(invites.is_empty(), "the expired one went too");
+        assert_eq!(redemption(&invites, "nope", "42", 50), None);
+        assert_eq!(redemption(&invites, "OLD", "42", 50), None);
+        let at = redemption(&invites, &code, "42", 50).unwrap();
+        invites[at].redeeming = Some("42".into());
+        assert_eq!(redemption(&invites, &code, "43", 50), None);
+        assert_eq!(redemption(&invites, &code, "42", 50), Some(at));
+        invites.remove(at);
+        assert_eq!(redemption(&invites, &code, "42", 50), None);
     }
 }

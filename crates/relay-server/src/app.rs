@@ -112,7 +112,7 @@ pub async fn run(
     );
     info!("{summary}");
     let app = router(core.clone());
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut stop = core.stream_stop.subscribe();
     let asked = core.clone();
     tokio::spawn(async move {
         tokio::select! {
@@ -123,11 +123,8 @@ pub async fn run(
                 info!("stop requested through the API");
             },
         }
-        // Event streams end on this event; the server's graceful stop waits for them.
-        asked.publish(serde_json::json!({"type": "stopping", "restart": asked.restart_requested()}));
-        let _ = stop_tx.send(true);
+        asked.stream_stop.send_replace(true);
     });
-    let mut stop = stop_rx.clone();
     let wait_stop = async move {
         let _ = stop.wait_for(|s| *s).await;
     };

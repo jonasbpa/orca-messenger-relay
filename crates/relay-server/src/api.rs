@@ -401,7 +401,8 @@ async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json
         "webhook": {
             "configured": core.config.webhook.url.is_some(),
             "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
-            "lastDelivered": last.map(|(_, ok)| ok),
+            "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
+            "credentialsRejected": core.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
         },
         "pending": {"buffered": buffered},
         "history": {"messages": history},
@@ -476,7 +477,8 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
             "configured": core.config.webhook.url.is_some(),
             "orcaHookId": core.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
             "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
-            "lastDelivered": last.map(|(_, ok)| ok),
+            "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
+            "credentialsRejected": core.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
         },
         "pending": {"buffered": buffered},
     })))
@@ -555,21 +557,51 @@ async fn events(
     use tokio::sync::broadcast::error::RecvError;
     guard(&core, &headers, Scope::Config)?;
     let rx = core.events_out.subscribe();
-    let stream = futures_util::stream::unfold((rx, false), |(mut rx, done)| async move {
-        if done {
-            return None;
-        }
-        let (value, done) = match rx.recv().await {
-            Ok(v) => {
-                let stopping = v.get("type").and_then(Value::as_str) == Some("stopping");
-                (v, stopping)
+    let stop = core.stream_stop.subscribe();
+    let stream =
+        futures_util::stream::unfold((rx, stop, core, false), |(mut rx, mut stop, core, done)| async move {
+            if done {
+                return None;
             }
-            Err(RecvError::Lagged(n)) => (json!({"type": "lagged", "missed": n}), false),
-            Err(RecvError::Closed) => return None,
-        };
-        Some((Ok(Event::default().data(value.to_string())), (rx, done)))
-    });
+            let (value, done) = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    (json!({"type": "stopping", "restart": core.restart_requested()}), true)
+                }
+                event = rx.recv() => match event {
+                    Ok(v) => (v, false),
+                    Err(RecvError::Lagged(n)) => (json!({"type": "lagged", "missed": n}), false),
+                    Err(RecvError::Closed) => return None,
+                },
+            };
+            Some((Ok(Event::default().data(value.to_string())), (rx, stop, core, done)))
+        });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15))))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_event_stream_opened_during_shutdown_ends() {
+    let dir = std::env::temp_dir().join(format!("relay-late-sse-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = crate::config::Env::from([("RELAY_STATE_DIR".into(), dir.to_string_lossy().into_owned())]);
+    let config = crate::config::load(None, &env, &dir).unwrap();
+    let core = crate::build(
+        config,
+        crate::RunOptions { factory: Arc::new(|_| None), legacy_telegram: None, discovery: None },
+    )
+    .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {}", core.session_token).parse().unwrap());
+    core.stream_stop.send_replace(true);
+    let body = events(State(core.clone()), headers).await.ok().unwrap().into_response().into_body();
+    let text = tokio::time::timeout(std::time::Duration::from_secs(1), axum::body::to_bytes(body, 1024))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&text).contains("\"type\":\"stopping\""));
+    drop(core);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Changes relay-wide behavior (`echo`, `quietMs`), writes `relay.toml` and restarts the relay.
@@ -583,7 +615,7 @@ async fn edit_settings(
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
-            None => bad("expected {echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookSigningKey?, clearOrcaHook?, transcription?}"),
+            None => bad("expected {echo?, quietMs?, orcaBotId?, botName?, webhookUrl?, webhookToken?, webhookSigningKey?, clearOrcaHook?, transcription?}"),
         }
     })?;
     if edit.transcription.as_ref().is_some_and(crate::manage::TranscriptionEdit::changes_paths)
@@ -659,7 +691,9 @@ async fn new_invite(
         hint: code[code.len() - 4..].to_string(),
         created: now,
         expires: now + ttl,
+        redeeming: None,
     };
+    let _edit = core.edit_lock.lock().await;
     {
         let mut list =
             handle.invites.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "busy".into()))?;
@@ -696,6 +730,7 @@ async fn drop_invite(
     UrlPath((id, invite)): UrlPath<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
+    let _edit = core.edit_lock.lock().await;
     let handle =
         core.by_id(&id).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown connector {id}")))?;
     let removed = handle

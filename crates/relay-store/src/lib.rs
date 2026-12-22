@@ -396,6 +396,15 @@ impl Store {
         Ok(())
     }
 
+    /// A processed message waiting for a webhook or new credentials has no processing failures.
+    pub fn buffer_reset_attempts(&self, channel: &str, message: &Inbound) -> Result<()> {
+        self.db().execute(
+            "UPDATE relay_buffer SET attempts = 0 WHERE chat = ?1 AND message_id = ?2",
+            params![buffer_chat(channel, &message.chat), buffer_id(message)],
+        )?;
+        Ok(())
+    }
+
     /// Messages left over from a previous run, oldest first (rows of the TypeScript relay too).
     /// A row stored under another key than this build gives its message (an earlier build's key
     /// format) is moved to the current key first, so attempts and completion find it; when a row

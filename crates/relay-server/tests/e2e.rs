@@ -1274,6 +1274,48 @@ async fn without_a_webhook_batches_wait_in_the_outbox_for_the_plugin() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn messages_and_the_delivery_test_survive_unconfigured_restarts_and_rejected_credentials() {
+    const NAME: &str = "pending-webhook-restarts";
+    let waiting = |c: &mut relay_server::Config| {
+        c.webhook.url = None;
+        c.orca_bot_id = Some("bot-fixture".into());
+    };
+    let allowed = || json!({"allowed": ["42"]});
+    let relay = start_relay_tweaked(NAME, &[("RELAY_ADMIN_TOKEN", TOKEN)], true, allowed(), waiting).await;
+    assert!(relay.mock.sink().inbound(inbound("waiting", "keep this message")).await.unwrap().accepted);
+    assert_eq!(relay.api("POST", "/v1/test", None).await.1["via"], "outbox");
+    relay.halt().await;
+
+    for _ in 0..6 {
+        let relay = start_relay_tweaked(NAME, &[], false, allowed(), waiting).await;
+        assert_eq!(relay.api("GET", "/v1/status", None).await.1["pending"]["buffered"], 2);
+        relay.halt().await;
+    }
+
+    let (url, rejected) = start_hook().await;
+    *rejected.status.lock().unwrap() = 403;
+    let relay = start_relay_tweaked(NAME, &[], false, allowed(), |c| c.webhook.url = Some(url)).await;
+    for _ in 0..100 {
+        if rejected.calls.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rejected.calls.lock().unwrap().len(), 2);
+    let status = relay.api("GET", "/v1/status", None).await.1;
+    assert_eq!(status["pending"]["buffered"], 2);
+    assert_eq!(status["webhook"]["credentialsRejected"], true);
+    relay.halt().await;
+
+    let relay = start_relay_in(NAME, &[], false).await;
+    let calls = relay.wait_hook(2).await;
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().any(|(_, body)| body["channel"] == "relay-test"));
+    assert!(calls.iter().any(|(_, body)| body["messageId"] == "waiting"));
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn strangers_become_requests_and_an_invite_lets_one_in() {
     const ADMIN: &str = "fedcba9876543210fedcba9876543210";
     const BOT_TOKEN: &str = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345";
@@ -1331,7 +1373,7 @@ async fn strangers_become_requests_and_an_invite_lets_one_in() {
     assert_eq!(reqs[0]["count"], 2);
     assert_eq!(reqs[1]["kind"], "group");
     assert_eq!(reqs[1]["name"], "Spam");
-    assert_eq!(c["autoLeaveMinutes"], 10);
+    assert!(c["autoLeaveMinutes"].is_null());
     assert!(c["contacts"]["7"].is_null());
     assert_eq!(c["seenGroups"][0]["name"], "Spam");
 
@@ -1417,7 +1459,7 @@ async fn whatsapp_invites_follow_pairing_and_overdue_groups_leave_when_connected
     std::fs::write(
         &file,
         format!(
-            "state_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:0\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"whatsapp\"\nkind = \"whatsapp-rust\"\n[connector.settings]\nallowedGroups = [\"12346@g.us\"]\n"
+            "state_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:0\"\nadmin_token = \"{ADMIN}\"\n\n[[connector]]\nid = \"whatsapp\"\nkind = \"whatsapp-rust\"\n[connector.settings]\nautoLeave = true\nallowedGroups = [\"12346@g.us\"]\n"
         ),
     )
     .unwrap();

@@ -398,6 +398,32 @@ pub fn apply(
 /// checked as the relay would load it, then written (atomically, private). The caller restarts
 /// the relay.
 pub fn write(config: &Config, id: &str, edit: &Edit) -> Result<(), EditError> {
+    write_connector(config, id, |text, _, existing| apply(text, id, edit, existing))
+}
+
+/// Adds an invited sender to the allowlist from disk, under the caller's edit lock.
+pub(crate) fn allow_invited_sender(config: &Config, id: &str, sender: &str) -> Result<(), EditError> {
+    write_connector(config, id, |text, file, _| {
+        let current = config::parse(text, file, &config.managed_env.0, &config.base_dir)
+            .map_err(|_| EditError::Conflict("the current relay.toml could not be loaded".into()))?;
+        let connector = current
+            .connectors
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| EditError::Conflict("the connector is no longer configured".into()))?;
+        let mut allowed = connector.allowed();
+        if !allowed.iter().any(|id| id == sender) {
+            allowed.push(sender.to_string());
+        }
+        apply(text, id, &Edit { allowed: Some(allowed), ..Edit::default() }, Some(connector))
+    })
+}
+
+fn write_connector(
+    config: &Config,
+    id: &str,
+    update: impl FnOnce(&str, &Path, Option<&ConnectorConfig>) -> Result<String, EditError>,
+) -> Result<(), EditError> {
     let file = config.file.as_deref().ok_or_else(|| {
         EditError::Conflict(
             "this relay runs without a relay.toml; its connectors come from RELAY_* variables".into(),
@@ -418,7 +444,7 @@ pub fn write(config: &Config, id: &str, edit: &Edit) -> Result<(), EditError> {
     let file = &std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let text = std::fs::read_to_string(file)
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
-    let next = apply(&text, id, edit, existing)?;
+    let next = update(&text, file, existing)?;
     // The same checks as at start, with the connector variables the relay runs with.
     config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
         let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
@@ -490,6 +516,8 @@ pub struct SettingsEdit {
     pub bot_name: Option<String>,
     /// The bot's webhook URL (`[webhook] url`), copied from its automation's card in Orca.
     pub webhook_url: Option<String>,
+    /// Replaces the URL's bearer credential. An empty string removes it.
+    pub webhook_token: Option<String>,
     /// The webhook's Standard Webhooks secret (`[webhook] signing_key`, `whsec_...`).
     pub webhook_signing_key: Option<String>,
     /// Clears a bound Orca webhook only if its ID still matches the confirmation.
@@ -610,7 +638,7 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
     let mut doc: DocumentMut =
         text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
     if let Some(expected) = &edit.clear_orca_hook {
-        if edit.webhook_url.is_some() || edit.webhook_signing_key.is_some() {
+        if edit.webhook_url.is_some() || edit.webhook_signing_key.is_some() || edit.webhook_token.is_some() {
             return Err(invalid("clearOrcaHook cannot be combined with other webhook edits"));
         }
         let webhook = doc
@@ -624,6 +652,8 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
         webhook.remove("url");
         webhook.remove("signing_key");
         webhook.remove("signing_key_file");
+        webhook.remove("token");
+        webhook.remove("token_file");
     }
     if let Some(echo) = edit.echo {
         set_in(&mut doc, "transcription", "echo", echo.into())?;
@@ -667,12 +697,48 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
     }
     if let Some(url) = &edit.webhook_url {
         let url = url.trim();
-        let ok = reqwest::Url::parse(url)
-            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some());
+        let ok = reqwest::Url::parse(url).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+        });
         if !ok {
             return Err(invalid("webhookUrl: an http(s) URL"));
         }
+        if let Some(webhook) = doc.get("webhook").and_then(Item::as_table_like) {
+            let old = webhook.get("url").and_then(Item::as_str);
+            if origin_changed(old, url)
+                && edit.webhook_token.is_none()
+                && (webhook.contains_key("token") || webhook.contains_key("token_file"))
+            {
+                return Err(invalid(
+                    "changing the webhook origin requires explicitly replacing or removing its bearer token",
+                ));
+            }
+            if old != Some(url)
+                && edit.webhook_signing_key.is_none()
+                && (webhook.contains_key("signing_key") || webhook.contains_key("signing_key_file"))
+            {
+                return Err(invalid(
+                    "changing a signed webhook URL requires explicitly setting its signing mode",
+                ));
+            }
+        }
         set_in(&mut doc, "webhook", "url", url.into())?;
+    }
+    if let Some(token) = &edit.webhook_token {
+        if !token.is_empty() {
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| invalid("webhookToken: invalid bearer token"))?;
+            set_in(&mut doc, "webhook", "token", token.as_str().into())?;
+        }
+        if let Some(webhook) = doc.get_mut("webhook").and_then(Item::as_table_like_mut) {
+            webhook.remove("token_file");
+            if token.is_empty() {
+                webhook.remove("token");
+            }
+        }
     }
     if let Some(key) = &edit.webhook_signing_key {
         let key = key.trim();
@@ -717,6 +783,11 @@ pub fn unquote(path: &str) -> &str {
     p.strip_prefix('"').and_then(|p| p.strip_suffix('"')).map(str::trim).unwrap_or(p)
 }
 
+fn origin_changed(old: Option<&str>, new: &str) -> bool {
+    let origin = |url: &str| reqwest::Url::parse(url).ok().map(|u| u.origin());
+    old.and_then(origin) != origin(new)
+}
+
 /// Applies a relay-wide settings edit to `relay.toml` (refused where a `RELAY_*` variable
 /// decides), checked and written like a connector edit. The caller restarts the relay.
 pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditError> {
@@ -726,6 +797,12 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
         )
     })?;
     let trans = edit.transcription.as_ref();
+    let replaces_url =
+        edit.webhook_url.as_deref().is_some_and(|url| config.webhook.url.as_deref() != Some(url.trim()));
+    let changes_origin = edit
+        .webhook_url
+        .as_deref()
+        .is_some_and(|url| origin_changed(config.webhook.url.as_deref(), url.trim()));
     for (key, asked) in [
         ("RELAY_TRANSCRIPT_ECHO", edit.echo.is_some()),
         ("RELAY_TRANSCRIPTION_ENABLED", trans.is_some_and(|t| t.enabled.is_some())),
@@ -736,10 +813,21 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
         ("RELAY_DEBOUNCE_MS", edit.quiet_ms.is_some()),
         ("RELAY_BOT_NAME", edit.bot_name.is_some()),
         ("RELAY_WEBHOOK_URL", edit.webhook_url.is_some() || edit.clear_orca_hook.is_some()),
-        ("RELAY_WEBHOOK_SIGNING_KEY", edit.webhook_signing_key.is_some() || edit.clear_orca_hook.is_some()),
+        (
+            "RELAY_WEBHOOK_TOKEN",
+            changes_origin || edit.webhook_token.is_some() || edit.clear_orca_hook.is_some(),
+        ),
+        (
+            "RELAY_WEBHOOK_TOKEN_FILE",
+            changes_origin || edit.webhook_token.is_some() || edit.clear_orca_hook.is_some(),
+        ),
+        (
+            "RELAY_WEBHOOK_SIGNING_KEY",
+            replaces_url || edit.webhook_signing_key.is_some() || edit.clear_orca_hook.is_some(),
+        ),
         (
             "RELAY_WEBHOOK_SIGNING_KEY_FILE",
-            edit.webhook_signing_key.is_some() || edit.clear_orca_hook.is_some(),
+            replaces_url || edit.webhook_signing_key.is_some() || edit.clear_orca_hook.is_some(),
         ),
     ] {
         if asked && config.managed_env.0.contains_key(key) {
@@ -1014,6 +1102,27 @@ settings = { allowed = ["15550100"] }
         assert!(bad(&tg, Edit { group_senders: Some("everyone".into()), ..Edit::default() }));
         assert!(bad(&tg, Edit { allowed_groups: Some(vec!["42".into()]), ..Edit::default() }));
         assert!(bad(&wa, Edit { allowed_groups: Some(vec!["15550100".into()]), ..Edit::default() }));
+    }
+
+    #[test]
+    fn webhook_credentials_cannot_follow_a_new_origin_implicitly() {
+        let text = "[webhook]\nurl = 'https://old.example/hook'\ntoken_file = 'fixture.txt'\nsigning_key_file = 'sign.txt'\n";
+        let mut edit =
+            SettingsEdit { webhook_url: Some("https://new.example/hook".into()), ..SettingsEdit::default() };
+        assert!(apply_settings(text, &edit).is_err());
+        edit.webhook_token = Some(String::new());
+        assert!(apply_settings(text, &edit).is_err());
+        edit.webhook_signing_key = Some(String::new());
+        let changed = apply_settings(text, &edit).unwrap();
+        let parsed: toml::Table = toml::from_str(&changed).unwrap();
+        assert!(parsed["webhook"].get("token_file").is_none());
+        assert!(parsed["webhook"].get("signing_key_file").is_none());
+        assert_eq!(parsed["webhook"]["url"].as_str(), Some("https://new.example/hook"));
+        edit.webhook_url = Some("https://old.example/different-path".into());
+        edit.webhook_token = None;
+        let changed = apply_settings(text, &edit).unwrap();
+        let parsed: toml::Table = toml::from_str(&changed).unwrap();
+        assert_eq!(parsed["webhook"]["token_file"].as_str(), Some("fixture.txt"));
     }
 
     #[test]
