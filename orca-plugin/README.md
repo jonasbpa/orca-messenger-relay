@@ -50,7 +50,7 @@ A dot on a tab says something there needs a look. The status bar shows how many 
 
 ## How it links without a token
 
-A running relay writes a private file in the user's data folder (`orca-relay paths` prints it): its URL, the bot it serves (`orca_bot_id` in relay.toml) and a session token made at each start. The plugin and `orca-relay mcp` read it; the file goes away when the relay stops. Only programs of the same user account can read it, as with `relay.toml`.
+A running relay writes a private file in the user's data folder (`orca-relay paths` prints it): its URL, the bot it serves (`orca_bot_id` in relay.toml) and a session token made at each start. The plugin and `orca-relay mcp` read it; the file goes away when the relay stops. Only programs of the same user account can read it.
 
 ## What it may do, and why
 
@@ -80,7 +80,7 @@ Orca shows this access before you approve the plugin:
 
 There is no telemetry, and no server of this project is involved.
 
-**Files a bot sends.** A relay set up here only sends files from the `outbox` folder in the bot's home (`restrict_files` and `send_dirs` in `relay.toml`), so a bot cannot send your other files through `relay_send` by naming their path. It is a guard rail, not a sandbox: a bot that runs commands as your user can copy a file into that folder. Relays set up before this release keep their settings.
+**Files a bot sends.** A relay set up here only sends files from the `outbox` folder in the bot's home (`restrict_files` and `send_dirs` in `relay.toml`), so a bot cannot send your other files through `relay_send` by naming their path. It is a guard rail, not a sandbox: a bot that runs commands as your user can copy a file into that folder. A relay set up by hand keeps its own settings.
 
 ## What is stored, and where
 

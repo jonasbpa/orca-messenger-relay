@@ -1,6 +1,6 @@
 # Reference: webhook and API
 
-This is the contract between orca-relay and the Orca bot. The webhook body is **schema 1**: the same fields, types and meaning as the first release of the relay; newer data only ever appears as optional fields. Every POST carries `X-Relay-Schema: 1`. The API lives under `/v1/*`; `/internal/*` stays a permanent alias.
+This is the contract between orca-relay and the Orca bot. The webhook body is **schema 1**: its fields keep their names, types and meaning; newer data only ever appears as optional fields. Every POST carries `X-Relay-Schema: 1`. The API lives under `/v1/*`; `/internal/*` stays a permanent alias.
 
 ## Inbound: the webhook
 
@@ -50,7 +50,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 }
 ```
 
-**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors):
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors; Baileys from 0.4.0):
 
 | Setting | Values | Meaning |
 | --- | --- | --- |
@@ -60,9 +60,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 
 A group message reaches the bot as usual, with `chatId` the group, `from` the member, `group` and, when it applies, `mentioned`; answers sent to that `chatId` go to the group. With `mentions` the batch carries `mentioned: true` when any of its messages does. The relay remembers the groups it got messages from (allowed or not; never their text), which the [connector endpoints](#connector-settings-the-orca-plugin) list so the owner can allow one. Telegram bots see every group message only with privacy mode off (`/setprivacy` in @BotFather); otherwise only mentions, replies and commands. Buttons and polls are answered in private chats only.
 
-**Replies and reactions in WhatsApp groups** have to name who wrote the message, and the connector remembers that only for the latest 2,000 group messages since it started. After the relay or the WhatsApp connector restarts, a reply to an older group message goes out without the quote, and a reaction to one fails. Direct chats are not affected.
-
-`from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. A setup moved from an older relay can keep writing its old labels with `webhook.bot_label` / `relay_label`.
+`from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. Only `webhook.bot_label` / `relay_label` change these values.
 
 **`eventId`** identifies the webhook call; `messageId` identifies a message. Every call has its own `eventId`, and a retry of the same call keeps it, whatever the channel or connector (the relay makes it; connectors send nothing for it). Use `subject-from=body.eventId` in the Orca automation, so each call starts its own run: Orca folds calls with the same subject into that subject's unfinished run, and every tap on one question message has the same `messageId`. `messageId` stays the one to reply and react to. `eventId` has the same value as the `webhook-id` of [signed calls](#signed-calls), and is sent with or without a signing key. Relays up to 0.2.1 do not send it.
 
@@ -125,7 +123,7 @@ When the owner taps an inline button or votes in a poll the bot sent, the relay 
 }
 ```
 
-- **Buttons.** A tap is acknowledged, stored, and the message is edited to show the choice (`✅ Yes, merge`, or `✅ 2 · Later` per question). Answered questions lose their buttons; a second tap only shows "Already answered." The answer-all button answers every open question with its recommended option. Buttons sent by the previous relay keep working (same button data and stored questions).
+- **Buttons.** A tap is acknowledged, stored, and the message is edited to show the choice (`✅ Yes, merge`, or `✅ 2 · Later` per question). Answered questions lose their buttons; a second tap only shows "Already answered." The answer-all button answers every open question with its recommended option.
 - **Polls.** Sent non-anonymous so the vote reaches the bot. The first vote is forwarded and the poll is closed; a retracted vote is ignored.
 - **Force reply.** The owner's typed answer is an ordinary message whose `replyTo` / `quoted` is the question.
 
@@ -188,7 +186,7 @@ What each channel supports depends on its connector (`GET /v1/status` lists the 
 | Groups: mentions or every message, allowed groups and senders, leaving | yes | yes |
 | Video in | no | no |
 
-In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
+In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty. Before 0.4.0 the list is only in memory and a restart empties it too. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
 
 Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until something is sent to that chat, or for at most 2 minutes. On WhatsApp it is a single "composing" presence.
 
@@ -268,7 +266,7 @@ The built-in Telegram connector also tries to look up an existing allowed privat
 
 ### Connectors of your own
 
-A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
+From 0.4.0. A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
 
 | Endpoint | What it does |
 | --- | --- |
@@ -357,11 +355,10 @@ orca-relay run --exit-with-stdin              # stops when standard input closes
 orca-relay mcp [--bot <id or name>]          # MCP server on stdio: relay_send, relay_react, relay_history (for that bot's relay)
 orca-relay transcription [--bot <orca bot id>] [status]        # the transcription object of GET /v1/connectors
 orca-relay transcription [--bot <id>] set --ffmpeg <path> --whisper <path> --model <path> --language auto --enable
-orca-relay import --from-dir <old data dir> --env <old .env> --to <new state dir>
 orca-relay conformance --builtin telegram | -- <connector command>
 ```
 
-They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the relay linked to the bot of `--bot`, and only that one; else the bot of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. `orca-relay paths` reports `features.transcriptionCli` when the command is there. The Windows scripts of the previous relay (`scripts\relay-send.ps1`, `scripts\relay-history.ps1`) keep working against the same API.
+They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the relay linked to the bot of `--bot`, and only that one; else the bot of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. `orca-relay paths` reports `features.transcriptionCli` when the command is there. On Windows, `scripts\relay-send.ps1` and `scripts\relay-history.ps1` call the same API from PowerShell.
 
 ## Configuration
 
@@ -388,5 +385,3 @@ They print the relay's JSON answer and exit 1 on failure. `orca-relay transcript
 | `RELAY_RESTRICT_FILES` / `RELAY_SEND_DIRS` | off loopback or with `RELAY_PUBLIC_URL`: `true` / (none) | Bots send only uploads, received files and these folders. |
 | `RELAY_WEBHOOK_BOT_LABEL` / `RELAY_WEBHOOK_RELAY_LABEL` | `bot` / `relay` | Sender labels written to the bot. |
 | `RELAY_LOG` | `info` | Log filter. |
-
-Variables of the first relay that no longer do anything (`RELAY_BRIDGE_URL`, `RELAY_BRIDGE_TOKEN`, `RELAY_BRIDGE_ADDR`, `RELAY_BRIDGE_INBOUND_URL`) are logged and ignored: WhatsApp connectors now run as children of the relay.

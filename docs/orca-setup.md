@@ -54,7 +54,7 @@ Then write a configuration:
 orca-relay init --bot-name "<Bot>"
 ```
 
-This creates `relay.toml` in your user config folder (`%APPDATA%\orca-relay`, `~/.config/orca-relay` or `~/Library/Application Support/orca-relay`) with a fresh API token, and keeps the database, inbox and logs in your user data folder. `orca-relay config check` shows what the relay will use, with secrets masked. Everything can also come from `RELAY_*` environment variables or a `.env` file in the folder you run it from (see [.env.example](../.env.example)); a `.env` of the previous relay works unchanged.
+This creates `relay.toml` in your user config folder (`%APPDATA%\orca-relay`, `~/.config/orca-relay` or `~/Library/Application Support/orca-relay`) with a fresh API token, and keeps the database, inbox and logs in your user data folder. `orca-relay config check` shows what the relay will use, with secrets masked. Everything can also come from `RELAY_*` environment variables or a `.env` file in the folder you run it from (see [.env.example](../.env.example)).
 
 ## 2. Connect a messenger
 
@@ -178,7 +178,7 @@ Reply on the same channel and chat:
 Write *bold*, _italic_, ~strike~ and `code` (WhatsApp style; converted for Telegram).
 ```
 
-On the same machine the bot needs nothing else: `orca-relay` reads the API token from the relay's configuration. `orca-relay send --help` lists everything (stickers, locations, contacts, force reply, edits and deletes). Windows setups of the previous relay can keep calling `scripts\relay-send.ps1`; the API under `/internal/*` is unchanged.
+On the same machine the bot needs nothing else: `orca-relay` reads the API token from the relay's configuration. `orca-relay send --help` lists everything (stickers, locations, contacts, force reply, edits and deletes).
 
 ## 5. Start the relay at logon (optional)
 

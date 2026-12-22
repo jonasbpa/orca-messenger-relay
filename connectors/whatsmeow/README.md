@@ -26,7 +26,7 @@ allowed = ["15551234567"]       # who may talk to the bot (digits with country c
 # allowedGroups = ["120363000000000000@g.us"]
 ```
 
-The old `RELAY_ALLOWED_NUMBERS` and `RELAY_WA_DB` variables configure it too. Pair with `orca-relay pair whatsapp` (QR code, or the code when `pairPhone` is set).
+The `RELAY_ALLOWED_NUMBERS` and `RELAY_WA_DB` variables configure it too. Pair with `orca-relay pair whatsapp` (QR code, or the code when `pairPhone` is set).
 
 ## Capabilities
 

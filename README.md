@@ -15,11 +15,33 @@ phone ◄─ Telegram / WhatsApp ◄─ orca-relay ◄─ orca-relay send (run b
 
 The bot is the brain (persona, memory, tools, tasks); the relay only moves messages. `orca-relay` is one program for Windows, Linux and macOS, on x64 and ARM64. It needs no public URL or open port: it polls Telegram, joins WhatsApp as a linked device, and its API listens only on your machine unless you change that.
 
+> **Unofficial.** This is an independent project, not affiliated with or endorsed by Orca, WhatsApp, Meta or Telegram. Telegram is reached through its official Bot API. WhatsApp is reached through its linked-device protocol without WhatsApp's approval, and **WhatsApp can restrict or ban the account**: use a secondary number you can afford to lose.
+
 ## Quick start
 
-You need an Orca bot and a Telegram account. WhatsApp can be added later.
+You need an Orca bot, and a Telegram account or a secondary WhatsApp number.
 
-**1. Install.** On Linux (Ubuntu 22.04, Debian 12 or newer; release 0.2.0 needs Ubuntu 24.04 or Debian 13) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
+### With the Orca plugin
+
+The easiest way to start: a panel in Orca installs the relay and walks you through the rest. It needs Orca 1.4.276 or newer.
+
+1. Install the plugin, then approve it with the command Orca prints:
+
+   ```sh
+   orca plugin install jonasbpa/orca-messenger-relay
+   ```
+
+2. Select your bot in Orca's left sidebar and open **Messenger Relay** in the right one. On **Home**, press **Install orca-relay**, then **Set up relay**.
+3. In **Settings**, press **Copy prompt** and paste it into the bot's chat: the bot makes its webhook. Copy the URL from the webhook's card into **Webhook URL**. Until then, messages wait in the relay.
+4. In **Telegram**, paste a token from [@BotFather](https://t.me/BotFather); or in **WhatsApp**, press **Add WhatsApp** and scan the QR code with the secondary phone. Then add who may talk to the bot.
+
+[More about the plugin](#orca-plugin)
+
+### By hand
+
+For a relay without the plugin. These steps connect Telegram; [WhatsApp](docs/orca-setup.md#whatsapp) can come first or later.
+
+**1. Install.** On Linux (glibc 2.35 or newer, as in Ubuntu 22.04 and Debian 12) and macOS, pick your target and make sure `~/.local/bin` is on your `PATH`:
 
 <!-- x-release-please-start-version -->
 
@@ -59,7 +81,7 @@ orca-relay run
 
 Message your new Telegram bot. It answers with your Telegram user ID. `init` printed where it wrote `relay.toml`: put the ID there, in `allowed = ["<your id>"]`.
 
-**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Then stop the relay with Ctrl+C, check the setup and start it again:
+**3. Connect Orca.** [Create the bot's webhook automation](docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca), copy its URL into `[webhook]` in `relay.toml`, and [teach the bot to reply](docs/orca-setup.md#4-teach-the-bot-to-reply). Until the URL is set, a relay set up by hand drops the messages it receives. Then stop the relay with Ctrl+C, check the setup and start it again:
 
 ```sh
 orca-relay doctor
@@ -70,30 +92,36 @@ The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp
 
 ## Orca plugin
 
-The **Messenger Relay** plugin runs and configures the relay from Orca. Like the relay, it is an independent project, not affiliated with Orca, WhatsApp, Meta or Telegram. Its panel in the right sidebar follows the bot selected in the left sidebar:
+The **Messenger Relay** plugin installs, runs and configures the relay from Orca, on Windows, macOS and Linux. Its panel follows the bot selected in the left sidebar:
 
-- **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256), and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
-- **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), the bot's webhook (pasted once from its automation's card), and relay-wide behavior. No secret is shown back after it is saved.
+- **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256) and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
+- **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), one-time invites, the bot's webhook, and optional voice transcription. No secret is shown back after it is saved.
 - **Live:** the panel and a status bar item follow the relay's events.
-- **Tools for the bot:** the Orca plugin gives the bot `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
+- **Tools for the bot:** the bot gets `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
 
-```sh
-orca plugin install jonasbpa/orca-messenger-relay
-```
+Orca does not sandbox the plugin's worker: it runs with your user's access. It has no telemetry, and it never updates the relay by itself. Installing orca-relay from the panel also puts the program on your `PATH`; the panel shows the paths first.
 
-[More about the plugin](orca-plugin/README.md): [what it may do and why](orca-plugin/README.md#what-it-may-do-and-why), [what is stored and where](orca-plugin/README.md#what-is-stored-and-where) and [how to remove it](orca-plugin/README.md#remove-it).
+[Plugin guide](orca-plugin/README.md): [what it may do and why](orca-plugin/README.md#what-it-may-do-and-why), [what is stored and where](orca-plugin/README.md#what-is-stored-and-where) and [how to remove it](orca-plugin/README.md#remove-it).
 
 ## Features
 
-- **Groups:** optional, per channel: the bot takes part in the groups you allow, on every message or only when mentioned or replied to (Telegram and WhatsApp).
-- **Telegram:** private chats with allowed users, inline-button questions with a recommended option and "answer all", native polls and forced replies.
-- **WhatsApp:** a linked secondary number, paired with a QR code or a pairing code from `orca-relay pair`.
+- **Telegram:** private chats and groups, through a bot of your own from [@BotFather](https://t.me/BotFather).
+- **WhatsApp:** private chats and groups, through a linked secondary number paired with a QR code or a pairing code.
+- **Groups:** off by default. The bot takes part only in the groups you allow, on every message or only when mentioned or replied to, and by default answers only the people you allow. [Group settings and limits](docs/reference.md#inbound-the-webhook)
+- **Questions (Telegram):** inline buttons with a recommended option and "answer all", native polls and forced replies, in private chats. The bot gets the answer as data in a webhook call. Every call has its own `eventId`, so several taps on one message can each start a run. [Answers to questions](docs/reference.md#answers-to-questions)
 - **Files and more:** photos, documents, audio, stickers, locations, contacts, replies, reactions, typing, edits and deletes, where the platform allows. Anything a connector cannot do fails with a clear `unsupported` error. [What each channel supports](docs/reference.md#outbound-the-api)
 - **One webhook call per burst:** messages sent close together reach the bot as one call, so a voice note plus a line of text arrive together.
 - **Quotes:** the webhook says what you replied to, from the platform or from the relay's own history.
-- **Voice notes:** optional local transcription with ffmpeg and whisper.cpp, echoed back to you.
-- **Durable:** every accepted message waits in SQLite until its batch is done and is replayed after a crash. Webhook delivery retries with backoff, and you are told when the bot did not get a message.
-- **Pluggable:** another messenger is a small program in any language: choose its folder in the Orca panel, see what it runs, and connect. [Write your own connector](docs/connectors.md)
+- **Voice notes:** optional transcription on the relay's own machine, echoed back to you. You install FFmpeg and whisper.cpp; the plugin's panel can download a speech model. Without it, the bot still gets the audio file. [Setting it up](docs/orca-setup.md#local-voice-transcription)
+- **Durable:** every accepted message waits in SQLite until its batch is done and is replayed after a crash. Webhook delivery retries with backoff, and you are told when the bot did not get a message. A crash right after a delivery can send it twice, and a button tap or poll vote can be lost in one.
+- **Pluggable:** another messenger is a small program in any language that speaks JSON-RPC on stdio. Choose its folder in the Orca panel, see what it runs, and connect (from 0.4.0). [Write your own connector](docs/connectors.md)
+
+### Known limits
+
+- WhatsApp has no buttons, polls or forced replies here; the bot asks in plain text.
+- In WhatsApp groups, the connector remembers who wrote only the latest 2,000 messages. A reply to an older one goes out without the quote, and a reaction to one fails.
+- A Telegram bot sees every message of a group only with its privacy mode off (`/setprivacy` in [@BotFather](https://t.me/BotFather)).
+- Files received on Telegram are limited to 20 MB, a Bot API limit.
 
 ## Connectors
 
@@ -106,12 +134,13 @@ orca plugin install jonasbpa/orca-messenger-relay
 
 ## Security
 
-- **Who can talk.** Only allowed senders (`allowed` per connector), in private chats, plus the groups you allow (`allowedGroups`, off by default). The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped. Unknown Telegram users only get their own user ID back.
+- **Who can talk.** Only the senders you allow (`allowed` per connector), in private chats and in the groups you allow (`allowedGroups`). `groupSenders = "anyone"` opens those groups to all their members. The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped.
+- **Strangers.** Nothing they write reaches the bot. The relay keeps their name, ID and the start of their latest message as a request you can allow or ignore in the panel. On Telegram they are told their own user ID.
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
-- **Files out.** A relay set up by the Orca plugin only sends files from the bot's `outbox` folder. Set up by hand, `send` uploads any absolute path it is given unless `restrict_files` is on, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
+- **Files out.** A relay set up by the Orca plugin sends only received files and files in the bot's `outbox` folder. That is a guard rail, not a sandbox: a bot that runs commands can copy other files there. Set up by hand for a bot on the same machine, `send` uploads any absolute path it is given unless `restrict_files` is on, so the API token is enough to send any file your user can read.
 - **Messages are data.** The relay never acts on message content; it only forwards it.
-- **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings: install only connectors you trust. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
-- **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) are private: keep them out of git and backups you share. The audit log records events, never message text.
+- **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
+- **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) hold tokens, messages and session keys; the WhatsApp session keys give access to the linked account. The audit log records events, never message text.
 
 Report vulnerabilities through the [private reporting process](SECURITY.md), not in a public issue.
 
@@ -119,11 +148,9 @@ Report vulnerabilities through the [private reporting process](SECURITY.md), not
 
 **Do I need a server or a public URL?** No. The relay can run on the computer where Orca runs. It has to reach Telegram or WhatsApp and the webhook URL Orca gives you.
 
-**Is the WhatsApp connection official?** No. Every WhatsApp library here uses the unofficial multi-device protocol, which WhatsApp does not allow. Use a secondary number you can afford to lose.
+**Is the WhatsApp connection official?** No. Every WhatsApp connector here is an unofficial client on the linked-device protocol, which WhatsApp does not allow, and WhatsApp can restrict or ban the account. Use a secondary number you can afford to lose.
 
-**Where are my messages stored?** In a SQLite database and an inbox folder on the relay's machine. Nothing is pruned automatically. Messages also pass through Telegram or WhatsApp and reach your bot, which has its own storage and model provider.
-
-**I used the first (TypeScript) release. Can I upgrade?** Yes. The webhook body, the `/internal/*` API, the `RELAY_*` variables and the PowerShell scripts keep working. [Migration guide](docs/migration.md)
+**Where are my messages stored?** In a SQLite database and an inbox folder on the relay's machine. Nothing is pruned automatically.
 
 ## Community and contributing
 

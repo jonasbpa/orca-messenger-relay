@@ -19,7 +19,7 @@ A message is acknowledged to the platform only after it is in the buffer, and it
 | `crates/orca-relay` | The binary and its commands |
 | `crates/relay-server` | The runtime: configuration, API, webhook delivery, connector host, transcription |
 | `crates/relay-core` | Pure logic: webhook body, debounce, quotes, questions, request validation |
-| `crates/relay-store` | SQLite store and migrations (opens the first relay's database) |
+| `crates/relay-store` | SQLite store and migrations |
 | `crates/relay-connector` | `Connector` trait, protocol v1 wire types, JSON-RPC codec, JSON Schema |
 | `crates/relay-conformance` | The suite every connector must pass |
 | `connectors/telegram` | Built-in Telegram connector (Rust) |
@@ -29,8 +29,8 @@ A message is acknowledged to the platform only after it is in the buffer, and it
 | `connectors/template` | The smallest connector, for an invented channel: a starting point to copy |
 | `orca-plugin`, `orca-plugin.json` | Orca plugin (manifest at the root so Orca installs it from the repository): a sidebar panel per bot that shows and edits the relay's channels through the admin API (worker in TypeScript with no build step; the panel in Preact, bundled into `orca-plugin/panel/panel.js`) |
 | `schema/v1` | Generated JSON Schema of the protocol and of a connector's manifest (checked in CI) |
-| `scripts` | Windows helpers kept from the first release (send, history, Orca terminal), the release lockfile sync, and the build and Linux check of the release archives |
-| `docs` | Setup guide, reference, protocol, connectors, migration, releasing |
+| `scripts` | Windows helpers (send, history, Orca terminal), the release lockfile sync, and the build and Linux check of the release archives |
+| `docs` | Setup guide, reference, protocol, connectors, releasing |
 
 ## Built with
 
