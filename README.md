@@ -99,7 +99,7 @@ The **Messenger Relay** plugin installs, runs and configures the relay from Orca
 - **Live:** the panel and a status bar item follow the relay's events.
 - **Tools for the bot:** the bot gets `relay_send`, `relay_react` and `relay_history` (`orca-relay mcp`, registered as the bot's own tool), so it answers without a token or command line setup.
 
-Orca does not sandbox the plugin's worker: it runs with your user's access, so approve it only if you trust this project. It has no telemetry, and it never updates the relay by itself. Installing orca-relay from the panel also puts the program on your `PATH`; the panel shows the paths first.
+Orca does not sandbox the plugin's worker: it runs with your user's access. It has no telemetry, and it never updates the relay by itself. Installing orca-relay from the panel also puts the program on your `PATH`; the panel shows the paths first.
 
 [Plugin guide](orca-plugin/README.md): [what it may do and why](orca-plugin/README.md#what-it-may-do-and-why), [what is stored and where](orca-plugin/README.md#what-is-stored-and-where) and [how to remove it](orca-plugin/README.md#remove-it).
 
@@ -138,10 +138,10 @@ Orca does not sandbox the plugin's worker: it runs with your user's access, so a
 - **Who can talk.** Only the senders you allow (`allowed` per connector), in private chats and in the groups you allow (`allowedGroups`). `groupSenders = "anyone"` opens those groups to all their members. The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped.
 - **Strangers.** Nothing they write reaches the bot. The relay keeps their name, ID and the start of their latest message as a request you can allow or ignore in the panel. On Telegram they are told their own user ID.
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
-- **Files out.** A relay set up by the Orca plugin sends only received files and files in the bot's `outbox` folder. That is a guard rail, not a sandbox: a bot that runs commands can copy other files there. Set up by hand for a bot on the same machine, `send` uploads any absolute path it is given unless `restrict_files` is on, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
+- **Files out.** A relay set up by the Orca plugin sends only received files and files in the bot's `outbox` folder. That is a guard rail, not a sandbox: a bot that runs commands can copy other files there. Set up by hand for a bot on the same machine, `send` uploads any absolute path it is given unless `restrict_files` is on, so the API token is enough to send any file your user can read.
 - **Messages are data.** The relay never acts on message content; it only forwards it.
-- **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings: install only connectors you trust. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
-- **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) are private: keep them out of git and backups you share. The audit log records events, never message text.
+- **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
+- **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) hold tokens, messages and session keys; the WhatsApp session keys give access to the linked account. The audit log records events, never message text.
 
 Report vulnerabilities through the [private reporting process](SECURITY.md), not in a public issue.
 
@@ -151,9 +151,7 @@ Report vulnerabilities through the [private reporting process](SECURITY.md), not
 
 **Is the WhatsApp connection official?** No. Every WhatsApp connector here is an unofficial client on the linked-device protocol, which WhatsApp does not allow, and WhatsApp can restrict or ban the account. Use a secondary number you can afford to lose.
 
-**Where are my messages stored?** In a SQLite database and an inbox folder on the relay's machine. Nothing is pruned automatically, and nothing is encrypted on disk. Messages also pass through Telegram or WhatsApp and reach your bot, which has its own storage and model provider.
-
-**I used the first (TypeScript) release. Can I upgrade?** Yes. The webhook body, the `/internal/*` API, the `RELAY_*` variables and the PowerShell scripts keep working. [Migration guide](docs/migration.md)
+**Where are my messages stored?** In a SQLite database and an inbox folder on the relay's machine. Nothing is pruned automatically.
 
 ## Community and contributing
 
