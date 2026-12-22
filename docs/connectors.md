@@ -4,6 +4,8 @@ A connector links the relay to one messenger. The relay keeps everything that is
 
 ## From the example to the panel
 
+The template, the manifest, `conformance --folder` and **Choose folder** in the panel come after 0.3.0. With 0.3.0, add a connector by its [command line](#without-the-panel).
+
 1. **Look at one that works.** [`connectors/baileys`](../connectors/baileys) is a complete WhatsApp connector, groups included. Its [README](../connectors/baileys/README.md#how-it-is-built) says what each file does; start with `src/connector.js`.
 2. **Copy a starting point.** [`connectors/template`](../connectors/template) is the smallest one: an invented channel whose messages are text files in a folder. Each release has it as `orca-relay-connector-template-<version>.tar.gz`. In JavaScript, keep `src/protocol.js` as it is and replace `src/hangar.js`, the messenger's side.
 3. **Describe it** in `orca-connector.json` ([below](#the-manifest)): the name, the command and the settings. The panel builds the connector's page from it.

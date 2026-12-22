@@ -24,7 +24,7 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
   - **Inside Orca**: the plugin starts it with Orca and stops it when Orca closes (messages sent meanwhile wait at WhatsApp and Telegram).
 - **WhatsApp**: pick the connector, press **Add WhatsApp** and scan the QR code the tab shows (it renews by itself) from the phone's **Linked devices**. Then add the phone numbers that may talk and, if you want, the groups the bot takes part in (only when mentioned, or every message).
 - **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user IDs that may talk, and groups.
-- **Custom**: connectors of your own ([how to write one](../docs/connectors.md)). Press **Choose folder** (or **Choose program**), read what it is and the exact command, install its dependencies if it has any, tick that you trust it and press **Check and connect**. Nothing runs before that, and the panel asks again when the command, the manifest or the connector's program changed. The page shows what the connector says it has: a login, its own settings, people, groups. Only a relay on this computer takes one; for a relay on another machine these connectors are read only here, apart from who may talk and groups.
+- **Custom**: connectors of your own ([how to write one](../docs/connectors.md)). After 0.3.0, press **Choose folder** (or **Choose program**), read what it is and the exact command, install its dependencies if it has any, tick that you trust it and press **Check and connect**. Nothing runs before that, and the panel asks again when the command, the manifest or the connector's program changed. The page shows what the connector says it has: a login, its own settings, people, groups. Only a relay on this computer takes one; for a relay on another machine these connectors are read only here, apart from who may talk and groups.
 - **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
 - **Settings**: the webhook (required), relay-wide behavior, and removing the relay.
   - **The webhook is required**: it is how messages reach the bot. Until it is set, the relay keeps what it receives in its database and delivers it once it is; Home, the channel tabs and the status bar say so.
@@ -58,7 +58,7 @@ Orca shows this access before you approve the plugin:
 
 | Access | Why |
 | --- | --- |
-| A worker with your user's access (`trusted-worker`) | Installs and runs `orca-relay`, manages its logon service and talks to the relays' API. Orca does not sandbox such a worker. |
+| A worker with your user's access (`trusted-worker`) | Installs and runs `orca-relay`, manages its logon service and talks to the relays' API. Orca does not sandbox such a worker: approve it only if you trust this project. |
 | `workspace:read` | To know which bot is selected (a bot's home folder holds its `bot.json`, which the worker reads for its ID and name). |
 | `storage:own` | The list of relays it set up, links to relays on other machines and panel choices. |
 | `secrets:own` | The admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back. |
@@ -90,7 +90,7 @@ There is no telemetry, and no server of this project is involved.
 | Data (messages, received files, WhatsApp session keys, logs) | `%APPDATA%\orca-relay\data` | `~/Library/Application Support/orca-relay` | `~/.local/share/orca-relay` |
 | Program installed by the panel | `%LOCALAPPDATA%\orca-relay\bin` | `~/Library/Application Support/orca-relay/bin` | `~/.local/share/orca-relay/bin` |
 
-Linux follows `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Messages and received files stay on that computer until you remove the relay; nothing is pruned automatically. They are not encrypted on disk: anyone who can read your user's files can read them, and the WhatsApp session keys give access to the linked account. Messages also pass through WhatsApp or Telegram, and reach your bot, which has its own storage and model provider.
+Linux follows `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Messages and received files stay on that computer until you remove the relay; nothing is pruned automatically. They are not encrypted on disk: anyone who can read your user's files can read them, and the WhatsApp session keys give access to the linked account. Messages also pass through WhatsApp or Telegram, and reach your bot, which has its own storage and model provider. Keep these folders out of shared backups.
 
 ## Remove it
 

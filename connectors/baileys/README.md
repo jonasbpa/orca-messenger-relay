@@ -4,7 +4,7 @@ Links a WhatsApp number to the relay with [Baileys](https://github.com/WhiskeySo
 
 ## Use it
 
-In the relay's Orca panel, open **Custom**, choose this folder and follow the steps: the panel installs the dependencies, checks the connector and shows the QR code. It needs Node 24 or newer.
+In the relay's Orca panel, open **Custom**, choose this folder and follow the steps: the panel installs the dependencies, checks the connector and shows the QR code. It needs Node 24 or newer. These steps and group chats come after 0.3.0.
 
 By hand:
 

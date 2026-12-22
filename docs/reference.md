@@ -50,7 +50,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 }
 ```
 
-**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors):
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors; Baileys after 0.3.0):
 
 | Setting | Values | Meaning |
 | --- | --- | --- |
@@ -59,8 +59,6 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 | `groupSenders` | `allowed` (default), `anyone` | Who may talk to the bot in those groups: the senders in `allowed`, or every member. |
 
 A group message reaches the bot as usual, with `chatId` the group, `from` the member, `group` and, when it applies, `mentioned`; answers sent to that `chatId` go to the group. With `mentions` the batch carries `mentioned: true` when any of its messages does. The relay remembers the groups it got messages from (allowed or not; never their text), which the [connector endpoints](#connector-settings-the-orca-plugin) list so the owner can allow one. Telegram bots see every group message only with privacy mode off (`/setprivacy` in @BotFather); otherwise only mentions, replies and commands. Buttons and polls are answered in private chats only.
-
-**Replies and reactions in WhatsApp groups** have to name who wrote the message, and the connector remembers that only for the latest 2,000 group messages since it started. After the relay or the WhatsApp connector restarts, a reply to an older group message goes out without the quote, and a reaction to one fails. Direct chats are not affected.
 
 `from: "bot"` (in `quoted` and in the history) always means "the bot", whatever the bot is called; it is part of the contract. Only `webhook.bot_label` / `relay_label` change these values.
 
@@ -188,7 +186,7 @@ What each channel supports depends on its connector (`GET /v1/status` lists the 
 | Groups: mentions or every message, allowed groups and senders, leaving | yes | yes |
 | Video in | no | no |
 
-In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
+In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors keep those of the last 2000 group messages, in `group-authors.jsonl` in their state folder (`connectors/<id>/`): chat, message and author IDs (an author can be a phone number), never the text. A new login starts empty; up to 0.3.0 the list is only in memory and a restart empties it too. A reply to an older one goes out without the quote, and a reaction to it fails with `400`.
 
 Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until something is sent to that chat, or for at most 2 minutes. On WhatsApp it is a single "composing" presence.
 
@@ -268,7 +266,7 @@ The built-in Telegram connector also tries to look up an existing allowed privat
 
 ### Connectors of your own
 
-A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
+After 0.3.0. A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
 
 | Endpoint | What it does |
 | --- | --- |
