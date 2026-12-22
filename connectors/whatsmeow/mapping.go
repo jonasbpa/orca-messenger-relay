@@ -348,34 +348,25 @@ func extensionFor(mimeType, fileName string) string {
 	return ".bin"
 }
 
-// quoting makes a message a reply to the owner's message replyTo. In a direct chat the quoted
-// message's sender is the chat itself.
-func quoting(chat types.JID, replyTo string) *waE2E.ContextInfo {
-	if replyTo == "" {
-		return nil
-	}
-	return &waE2E.ContextInfo{
-		StanzaID:      proto.String(replyTo),
-		Participant:   proto.String(chat.ToNonAD().String()),
-		QuotedMessage: &waE2E.Message{Conversation: proto.String("")},
-	}
-}
-
-func textMessage(chat types.JID, text, replyTo string) *waE2E.Message {
-	if ci := quoting(chat, replyTo); ci != nil {
+func textMessage(text string, ci *waE2E.ContextInfo) *waE2E.Message {
+	if ci != nil {
 		return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(text), ContextInfo: ci}}
 	}
 	return &waE2E.Message{Conversation: proto.String(text)}
 }
 
-// key addresses a message in a direct chat: fromMe for the bot's own, else the owner's.
+// key addresses a message: fromMe for the bot's own.
 func key(chat types.JID, id string, fromMe bool) *waCommon.MessageKey {
 	return &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(fromMe), ID: proto.String(id)}
 }
 
-func reactionMessage(chat types.JID, id, emoji string) *waE2E.Message {
+func reactionMessage(chat types.JID, id, emoji string, to author) *waE2E.Message {
+	k := key(chat, id, to.own)
+	if chat.Server == types.GroupServer && !to.own {
+		k.Participant = proto.String(to.jid.String())
+	}
 	return &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
-		Key:               key(chat, id, false),
+		Key:               k,
 		Text:              proto.String(emoji),
 		SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
 	}}
@@ -399,27 +390,26 @@ func revokeMessage(chat types.JID, id string) *waE2E.Message {
 	}}
 }
 
-func locationMessage(chat types.JID, lat, lon float64, name, address, replyTo string) *waE2E.Message {
+func locationMessage(lat, lon float64, name, address string, ci *waE2E.ContextInfo) *waE2E.Message {
 	return &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
 		DegreesLatitude:  proto.Float64(lat),
 		DegreesLongitude: proto.Float64(lon),
 		Name:             optional(name),
 		Address:          optional(address),
-		ContextInfo:      quoting(chat, replyTo),
+		ContextInfo:      ci,
 	}}
 }
 
-func contactMessage(chat types.JID, name, vcard, replyTo string) *waE2E.Message {
+func contactMessage(name, vcard string, ci *waE2E.ContextInfo) *waE2E.Message {
 	return &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
 		DisplayName: proto.String(name),
 		Vcard:       proto.String(vcard),
-		ContextInfo: quoting(chat, replyTo),
+		ContextInfo: ci,
 	}}
 }
 
 // mediaMessage wraps an upload as a photo, a document or a sticker.
-func mediaMessage(chat types.JID, up whatsmeow.UploadResponse, kind, mimeType, fileName, caption, replyTo string) *waE2E.Message {
-	ci := quoting(chat, replyTo)
+func mediaMessage(up whatsmeow.UploadResponse, kind, mimeType, fileName, caption string, ci *waE2E.ContextInfo) *waE2E.Message {
 	switch kind {
 	case "photo":
 		return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{

@@ -139,9 +139,13 @@ func (w *whatsApp) stop() {
 func (w *whatsApp) connected() bool { return w.client != nil && w.client.IsConnected() }
 func (w *whatsApp) loggedIn() bool  { return w.client != nil && w.client.IsLoggedIn() }
 
-func (w *whatsApp) send(ctx context.Context, chat types.JID, msg *waE2E.Message) (string, error) {
+func (w *whatsApp) send(ctx context.Context, chat types.JID, msg *waE2E.Message) (string, types.JID, error) {
 	resp, err := w.client.SendMessage(ctx, chat, msg)
-	return resp.ID, err
+	as := resp.Sender
+	if as.IsEmpty() && w.client.Store.ID != nil {
+		as = *w.client.Store.ID
+	}
+	return resp.ID, as, err
 }
 
 func (w *whatsApp) upload(ctx context.Context, data []byte, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
