@@ -983,7 +983,16 @@ export class Store {
     const bot = this.bot
     const hookId = this.state.confirmWebhookId
     if (!bot || !hookId) return false
-    const ok = await this.act('deleteWebhook', () => this.bridge.request('relay.deleteWebhook', { botId: bot.id, hookId }, SLOW), 'Webhook automation deleted.')
+    let answer = { deleted: true } as { deleted: boolean; notice?: string }
+    const ok = await this.act('deleteWebhook', async () => {
+      const next = await this.bridge.request('relay.deleteWebhook', { botId: bot.id, hookId }, SLOW) as View & typeof answer
+      answer = next
+      return next
+    }, 'Webhook automation deleted.')
+    if (ok && !answer.deleted) {
+      const text = answer.notice ? `The saved webhook URL was cleared. ${answer.notice}` : 'The webhook was already gone in Orca. The saved URL was cleared.'
+      this.set({ toast: { tone: 'info', text, at: Date.now(), ...(answer.notice ? { stays: true } : {}) } })
+    }
     if (this.bot?.id === bot.id) {
       this.set({ confirmWebhookId: null })
       await this.loadWebhooks()

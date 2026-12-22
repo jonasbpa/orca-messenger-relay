@@ -364,7 +364,9 @@ declare module 'orca' {
     'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
     /** The selected bot's webhooks in Orca (`orca webhooks list`). */
     'relay.webhooks': { input: BotInput; output: WebhookInfo }
-    'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View }
+    /** Clears the relay's saved webhook, and deletes its automation in Orca when it is only for
+     *  this relay (`deleted`); `notice` says why it was left. */
+    'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View & { deleted: boolean; notice?: string } }
     /** Removes the relay the panel set up for the selected bot: webhook automation (unless kept),
      *  service, tool, data and settings. `expectedHookId` is the webhook the confirmation named
      *  (null: none, absent: not known). `notice` says why a webhook was left. */

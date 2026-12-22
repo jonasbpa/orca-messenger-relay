@@ -1277,11 +1277,24 @@ function WebhookAutomation({ v }: { v: Linked }) {
   const { status, info } = s.state.hooks
   const boundId = v.relay?.webhook.orcaHookId
   const hook = shownWebhook(v, info?.hooks)
-  const canDelete = !!hook?.deletable && hook.id === boundId && v.link.kind === 'local' && v.relay?.editable &&
-    !v.relay.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))
+  const canClear = v.link.kind === 'local' && !!v.relay?.editable && !v.relay.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))
+  const canDelete = canClear && !!hook?.deletable && hook.id === boundId
+  const unlisted = savedWebhookUnlisted(v, info)
   return (
     <div class="stack">
       <Step n={1} done={!!hook} title="Webhook automation in Orca" />
+      {status === 'ready' && unlisted ? (
+        <>
+          <Note tone="warn">The webhook this relay has saved is not among {v.bot.name}’s webhooks in Orca, so messages may not arrive.</Note>
+          {canClear ? (
+            <div class="row">
+              <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.set({ confirmWebhookId: boundId ?? null })}>
+                Clear saved webhook…
+              </Button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
       {status !== 'ready' ? (
         <div class="field-hint">
           <Spinner small />
@@ -1317,17 +1330,25 @@ function shownWebhook(v: Linked, hooks: import('../protocol').WebhookHook[] | un
   return hooks?.find((hook) => hook.id === boundId) ?? hooks?.find((hook) => hook.automation === 'Messenger inbox')
 }
 
+/** Orca listed the bot's webhooks, and the one the relay has saved is not there. */
+function savedWebhookUnlisted(v: Linked, info: import('../protocol').WebhookInfo | null): boolean {
+  const boundId = v.relay?.webhook.orcaHookId
+  return !!boundId && !!info?.available && !info.hooks.some((hook) => hook.id === boundId)
+}
+
 function ConfirmWebhookDelete() {
   const s = useStore()
   if (!s.state.confirmWebhookId || !s.bot) return null
+  const v = s.state.view
+  const clear = v?.focus === 'bot' && !!v.link && savedWebhookUnlisted(v as Linked, s.state.hooks.info)
   return (
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-hook-title">
-        <h2 id="delete-hook-title">Delete {s.bot.name}’s webhook automation?</h2>
-        <p>Orca deletes this automation and its run history. The relay keeps incoming messages until you set another webhook.</p>
+        <h2 id="delete-hook-title">{clear ? `Clear ${s.bot.name}’s saved webhook?` : `Delete ${s.bot.name}’s webhook automation?`}</h2>
+        <p>{clear ? 'The relay forgets the webhook URL and its signing secret.' : 'Orca deletes this automation and its run history.'} The relay keeps incoming messages until you set another webhook.</p>
         <div class="row end">
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmWebhookId: null })}>Cancel</Button>
-          <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.deleteWebhook()}>Delete webhook</Button>
+          <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.deleteWebhook()}>{clear ? 'Clear webhook' : 'Delete webhook'}</Button>
         </div>
       </div>
     </div>

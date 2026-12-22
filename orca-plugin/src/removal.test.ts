@@ -118,6 +118,7 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
   main.deps.sys = sys
   main.deps.version = '0.3.0'
   main.deps.localWaitMs = 1000
+  main.deps.restartWait = { firstDelayMs: 0, stepMs: 1, totalMs: 200 }
   main.deps.statusEveryMs = 0
   const managed = { [BOT.id]: { instance: INSTANCE, configFile: CONFIG, port: 7790, mode, stopped: !running || mode === 'orca', ...record } }
   const host = mockHost({
@@ -524,4 +525,53 @@ test('a stray file in the bots folder is not another relay', async () => {
   assert.equal((await s.run({ expectedHookId: HOOK })).notice, undefined)
   assert.ok(!s.bound())
   s.gone()
+})
+
+// --- Settings: Delete webhook automation ---
+
+type Scene = Awaited<ReturnType<typeof scene>>
+const clearHook = (s: Scene) => s.worker.request('relay.deleteWebhook', { botId: BOT.id, hookId: HOOK })
+const cleared = (s: Scene) => s.relay.calls.filter((c) => c.method === 'PUT').map((c) => c.body)
+
+test('the saved webhook can be cleared when Orca has it no more', async () => {
+  const s = await scene()
+  s.orca.hooks = s.orca.hooks.filter((h) => h.hookId !== HOOK)
+  const v = await clearHook(s)
+  assert.ok(!v.deleted && v.notice === undefined)
+  assert.deepEqual(cleared(s), [{ clearOrcaHook: HOOK }])
+  assert.deepEqual(s.state.steps, [])
+})
+
+test('a webhook that is not only this relay’s is cleared here and left in Orca, and the panel says why', async () => {
+  const other = '/home/u/.config/orca-relay/bots/other/relay.toml'
+  const cases: [(s: Scene) => void, RegExp][] = [
+    [(s) => void s.sys.files.set(other, toml('other-bot', `https://connector.orca.dev/hooks/${HOOK}/key`)), /Another relay on this computer/],
+    [(s) => void (s.orca.hooks[0].botId = 'other-bot'), /another bot|could not be identified/],
+    [(s) => void (s.orca.hooks[0].deletesAutomation = false), /not only for this webhook/]
+  ]
+  for (const [change, why] of cases) {
+    const s = await scene()
+    change(s)
+    const v = await clearHook(s)
+    assert.ok(!v.deleted)
+    assert.match(v.notice ?? '', why)
+    assert.ok(s.bound() && !s.state.steps.includes('webhook'))
+    assert.deepEqual(cleared(s), [{ clearOrcaHook: HOOK }])
+    await stop?.()
+  }
+})
+
+test('a webhook deletion Orca refuses keeps the saved URL; one whose answer got lost counts', async () => {
+  const s = await scene()
+  s.orca.listFails = true
+  await assert.rejects(clearHook(s), /saved URL was kept/)
+  s.orca.listFails = false
+  s.orca.removeFails = true
+  await assert.rejects(clearHook(s), /saved URL was kept/)
+  assert.deepEqual(cleared(s), [])
+  s.orca.removeFails = false
+  s.orca.answerLost = true
+  assert.ok((await clearHook(s)).deleted)
+  assert.ok(!s.bound())
+  assert.deepEqual(cleared(s), [{ clearOrcaHook: HOOK }])
 })

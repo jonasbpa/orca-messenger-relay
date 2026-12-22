@@ -56,9 +56,9 @@ import {
 } from './relay'
 import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
-import { deleteWebhook, listWebhooks } from './webhooks'
+import { listWebhooks } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
-import { removalProgram, removeManagedRelay } from './removal'
+import { deleteAutomation, removalProgram, removeManagedRelay, webhookToDelete } from './removal'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
 
@@ -372,6 +372,17 @@ class Relays {
     await this.supervisor.stop(botId)
   }
 
+  /** The other relays the panel set up. */
+  private async otherConfigs(botId: string): Promise<string[]> {
+    return Object.entries(await this.managed()).filter(([id]) => id !== botId).map(([, other]) => other.configFile)
+  }
+
+  /** The webhook a running relay delivers to, or null: one too old to name it, whose settings do. */
+  private webhookOf(relay: Instance) {
+    return connectors(deps.sys.fetch, relay.url, relay.token).then(
+      ({ webhook }) => webhook.configured && webhook.orcaHookId === undefined ? null : webhook, () => null)
+  }
+
   /** Relays the plugin runs inside Orca start with the worker. */
   async startAll(): Promise<void> {
     for (const [botId, m] of Object.entries(await this.managed())) {
@@ -416,10 +427,8 @@ class Relays {
       const notice = await removeManagedRelay({
         sys: deps.sys, botId, managed: m, configDir, dataDir, keepWebhook, expectedHookId,
         program: () => removalProgram(deps.sys, () => this.binary(m), async (bin) => !!(await binaryVersion(deps.sys, bin))),
-        webhookOf: (relay) => connectors(deps.sys.fetch, relay.url, relay.token).then(
-          // One too old to name its webhook: its settings do.
-          ({ webhook }) => webhook.configured && webhook.orcaHookId === undefined ? null : webhook, () => null),
-        otherConfigs: Object.entries(await this.managed()).filter(([id]) => id !== botId).map(([, other]) => other.configFile),
+        webhookOf: (relay) => this.webhookOf(relay),
+        otherConfigs: await this.otherConfigs(botId),
         stopChild: () => this.supervisor.stop(botId, 5000),
         save: (next) => setRecord(this.orca, MANAGED, botId, next)
       })
@@ -727,26 +736,32 @@ class Relays {
     return { reach, info }
   }
 
-  async deleteBoundWebhook(botId: string, hookId: string): Promise<void> {
-    let verified: Reach | undefined
-    await deleteWebhook(deps.sys, botId, hookId, async () => {
-      const { reach, info } = await this.webhookBinding(botId)
-      if (!info.webhook.configured || info.webhook.orcaHookId !== hookId) {
-        throw new RelayError('The relay’s webhook changed. Refresh and try again.', 'conflict')
-      }
-      if (!info.editable || info.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))) {
-        throw new RelayError('The relay’s webhook settings cannot be cleared from this panel.', 'conflict')
-      }
-      verified = reach
+  /** Deletes the webhook automation by the rules of a removal, then clears the relay's saved URL. */
+  async deleteBoundWebhook(botId: string, hookId: string): Promise<{ deleted: boolean; notice: string | null }> {
+    const { reach, info } = await this.webhookBinding(botId)
+    if (!info.webhook.configured || info.webhook.orcaHookId !== hookId) {
+      throw new RelayError('The relay’s webhook changed. Refresh and try again.', 'conflict')
+    }
+    if (!info.editable || info.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))) {
+      throw new RelayError('The relay’s webhook settings cannot be cleared from this panel.', 'conflict')
+    }
+    const step = <T>(work: Promise<T>) => work.catch((err) => {
+      throw new RelayError(`Could not delete the webhook automation in Orca: ${message(err).replace(/[.!]?$/, '.')} The saved URL was kept. Try again.`, 'conflict')
     })
-    if (!verified) return
+    const { automation, notice } = await step(webhookToDelete({
+      sys: deps.sys, botId, ownConfig: reach.instance?.configFile ?? null,
+      others: (await instances(deps.sys)).filter((i) => i.url !== reach.url),
+      otherConfigs: await this.otherConfigs(botId), webhookOf: (relay) => this.webhookOf(relay)
+    }, hookId))
+    if (automation) await step(deleteAutomation(deps.sys, botId, hookId, automation))
     try {
-      await saveSettings(deps.sys.fetch, verified.url, verified.token, { clearOrcaHook: hookId })
-      await this.restarted(verified)
+      await saveSettings(deps.sys.fetch, reach.url, reach.token, { clearOrcaHook: hookId })
+      await this.restarted(reach)
       this.notify()
     } catch {
-      throw new RelayError('Orca deleted the automation, but the relay’s URL could not be cleared. Replace it in Settings.', 'conflict')
+      throw new RelayError(`${automation ? 'Orca deleted the automation, but the' : 'The'} relay’s saved URL could not be cleared. Clear it again in Settings.`, 'conflict')
     }
+    return { deleted: !!automation, notice }
   }
 }
 
@@ -1087,8 +1102,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.deleteWebhook', ({ botId, hookId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
-    await relays.deleteBoundWebhook(botId, hookId)
-    return relays.viewFor(bot)
+    const { deleted, notice } = await relays.deleteBoundWebhook(botId, hookId)
+    return { ...(await relays.viewFor(bot)), deleted, ...(notice ? { notice } : {}) }
   }))
 
   orca.panels.handle('relay.removeRelay', ({ botId, keepWebhook, expectedHookId }) => oneRelayEdit(botId, async () => {

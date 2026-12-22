@@ -556,3 +556,25 @@ test('a removal that stops halfway keeps the confirmation open with the reason, 
   const toast = s.state.toast as State['toast']
   assert.ok(toast?.stays && /left/.test(toast.text))
 })
+
+test('clearing a webhook says what happened to its automation, and a reason to keep it stays on screen', async () => {
+  const why = 'Its webhook belongs to another bot, so it was left in Orca.'
+  for (const [answer, text, stays] of [
+    [{ deleted: true }, 'Webhook automation deleted.', undefined],
+    [{ deleted: false }, 'The webhook was already gone in Orca. The saved URL was cleared.', undefined],
+    [{ deleted: false, notice: why }, `The saved webhook URL was cleared. ${why}`, true]
+  ] as const) {
+    const { s, asked } = store({
+      'relay.view': () => linked([]),
+      'relay.webhooks': () => ({ available: true, hooks: [] }),
+      'relay.deleteWebhook': () => ({ ...linked([]), ...answer })
+    })
+    await s.refresh()
+    s.set({ confirmWebhookId: 'wh_A1b2C3d4E5f6G7h8' })
+    await s.deleteWebhook()
+    assert.equal(s.state.toast?.text, text)
+    assert.equal(s.state.toast?.stays, stays)
+    assert.ok(asked.some(([name]) => name === 'relay.deleteWebhook'))
+    assert.equal(s.state.confirmWebhookId, null)
+  }
+})

@@ -106,21 +106,6 @@ function deletableAutomation(hook: Record<string, unknown>, botId: string): stri
     : undefined
 }
 
-/** Rechecks the exact bot, hook and dedicated automation before using Orca's public CLI. */
-export async function deleteWebhook(sys: Sys, botId: string, hookId: string, checkBinding: () => Promise<void>): Promise<void> {
-  const { r, hooks } = await hooksForBot(sys, botId)
-  if (!r.ok) throw new Error('Could not verify this bot’s Orca webhook. Refresh and try again.')
-  const matches = hooks.filter((h) => h.hookId === hookId)
-  if (matches.length !== 1) throw new Error('The webhook changed in Orca. Refresh and try again.')
-  const automationId = deletableAutomation(matches[0], botId)
-  if (!automationId) {
-    throw new Error('This webhook’s automation cannot be safely deleted here. Manage it in Orca.')
-  }
-  await checkBinding()
-  const removed = await orcaCli(sys, ['automations', 'remove', '--id', automationId], 20000, true)
-  if (!removed.ok) throw new Error('Orca did not confirm deletion. Refresh the webhook status before retrying.')
-}
-
 /** The public ID in a webhook URL Orca copied (/hooks/<public hook ID>/<private key>), as the relay reads it. */
 function orcaHookId(address: string): string | null {
   try {

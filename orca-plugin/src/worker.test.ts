@@ -850,17 +850,13 @@ test('deletes only this bot’s currently bound dedicated webhook and clears the
   const answer = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' })
   const hook = { hookId, automationId: 'automation-1', automationName: 'Messenger inbox', deletesAutomation: true }
   const remove = () => worker.request('relay.deleteWebhook', { botId: BOT.id, hookId })
-  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: 'other-bot' }] }))
-  await assert.rejects(remove(), /cannot be safely deleted/)
-  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: BOT.id, deletesAutomation: false }] }))
-  await assert.rejects(remove(), /cannot be safely deleted/)
   sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: BOT.id }] }))
   relay.info.webhook.orcaHookId = 'wh_other'
   await assert.rejects(remove(), /webhook changed/)
   assert.ok(!sys.runs.some((r) => r.args[0] === 'automations'))
   relay.info.webhook.orcaHookId = hookId
   sys.answers.set('automations', { code: 1, stdout: '{"ok":false}', stderr: '' })
-  await assert.rejects(remove(), /did not confirm deletion/)
+  await assert.rejects(remove(), /Could not delete the webhook automation in Orca.*saved URL was kept/)
   assert.ok(!relay.calls.some((r) => r.method === 'PUT'))
   sys.answers.set('automations', answer({ removed: true }))
   const view = await remove()
