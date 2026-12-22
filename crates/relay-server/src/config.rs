@@ -69,11 +69,11 @@ pub struct ApiConfig {
     pub public_url: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
-    /// Folders on the relay's machine a bot may send files from when the API is not on
-    /// loopback (besides uploads and the inbox). On loopback any path works, as before.
+    /// Folders on the relay's machine a bot may send files from when files are restricted
+    /// (besides uploads and the inbox). Without the restriction any path works.
     pub send_dirs: Vec<PathBuf>,
-    /// Whether bots may send only uploads, received files and `send_dirs` (bots on other
-    /// machines). `None`: restricted when the API is off loopback or `public_url` is set.
+    /// Whether bots may send only uploads, received files and `send_dirs`. The Orca plugin turns
+    /// it on for the relays it sets up. `None`: restricted when the API is off loopback or `public_url` is set.
     pub restrict_files: Option<bool>,
 }
 

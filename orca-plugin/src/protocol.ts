@@ -77,8 +77,8 @@ export type RelayInfo = {
   /** Relay-wide behavior; `envManaged` names the RELAY_* variables that decide instead. */
   settings: RelaySettings
   webhook: { configured: boolean; orcaHookId?: string | null; lastAttempt: string | null; lastDelivered: boolean | null; credentialsRejected?: boolean }
-  /** How messages reach the bot: its webhook, or (no webhook yet) the outbox the plugin hands
-   *  over as agent mail; older relays leave it out. */
+  /** How messages reach the bot: its webhook, or (no webhook yet) the outbox, where they wait
+   *  for one; older relays leave it out. */
   delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }
   pending: { buffered: number }
   transcription?: TranscriptionInfo
@@ -147,6 +147,8 @@ export type Setup = {
   canInstall: boolean
   /** Relays running on this machine that serve no bot yet: one click links one. */
   candidates: { url: string; botName: string; version: string }[]
+  /** The plugin's own program folder, what Install changes on the PATH, and whether it holds one. */
+  own: { folder: string; path: string; installed: boolean }
   /** The found orca-relay is older than the release the plugin installs. */
   updateAvailable?: boolean
 }
@@ -224,6 +226,8 @@ declare module 'orca' {
     'relay.view': { output: View }
     /** Downloads orca-relay (checked against its release's SHA-256) when it is missing. */
     'relay.install': { input: BotInput; output: View }
+    /** Deletes the programs Install downloaded and its PATH change; refused while a relay exists. */
+    'relay.removeProgram': { input: BotInput; output: View }
     'relay.checkUpgrade': { input: BotInput; output: { version: string; running: string } | null }
     'relay.upgrade': { input: BotInput & { version: string; running: string }; output: View }
     'relay.reviewLocalBuild': { input: BotInput & { path: string }; output: LocalRelayBuild }

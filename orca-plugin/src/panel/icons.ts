@@ -1,6 +1,6 @@
 // The panel's icons as data: outlines on a 24-unit grid (drawn by `Icon` in the text colour, so
-// they follow Orca's light and dark themes) and the channel marks, filled badges in each
-// channel's own colour (drawn by `Mark`).
+// they follow Orca's light and dark themes) and the channel marks, filled badges with a
+// colour per channel (drawn by `Mark`).
 
 export type Shape = { d?: string; circle?: [number, number, number]; fill?: boolean }
 
@@ -62,19 +62,19 @@ export const ICONS: Record<string, Shape[]> = {
 
 export type IconName = keyof typeof ICONS
 
-/** The channel marks: a round badge in the channel's colour with a white glyph. */
+/**
+ * The channel marks: a round badge with a white glyph. Drawn for this panel: they recall each
+ * channel but are not the WhatsApp or Telegram logos or brand colours, so the plugin does not
+ * look like theirs. The channel's name is always in text next to them.
+ */
 export const MARKS: Record<string, { color: string; glyph: string; filled: boolean }> = {
-  // A paper plane.
-  telegram: {
-    color: '#229ED9',
-    glyph: 'M5.5 11.6 17.2 7c.6-.2 1.1.1.9.9l-2 9.4c-.1.6-.6.8-1.1.5l-3-2.2-1.5 1.4c-.2.2-.3.3-.6.3l.2-3.1 5.6-5.1c.2-.2 0-.3-.3-.1l-7 4.4-3-.9c-.6-.2-.6-.6.1-.9z',
-    filled: true
-  },
-  // A speech bubble with a handset.
+  // A send arrow, centred by its filled area (its corners are then equally far from the edge).
+  telegram: { color: '#2F7FD1', glyph: 'M17.28 6.72 4.68 11.62l5.5 2.2 2.2 5.5z', filled: true },
+  // A speech bubble with two message lines (cut out of it).
   whatsapp: {
-    color: '#25D366',
+    color: '#1F9D57',
     glyph:
-      'M12 5.2a6.8 6.8 0 0 0-5.9 10.2L5.2 18.8l3.5-.9A6.8 6.8 0 1 0 12 5.2zm3.6 9.1c-.2.4-.9.8-1.3.8-.3 0-.7.1-2.3-.6-1.9-.8-3.1-2.7-3.2-2.9-.1-.1-.8-1-.8-1.9s.5-1.4.7-1.6c.2-.2.4-.2.5-.2h.4c.1 0 .3 0 .4.3l.6 1.4c0 .1.1.3 0 .4l-.2.4-.3.3c-.1.1-.2.2-.1.4.1.2.6.9 1.2 1.5.8.7 1.5.9 1.7 1 .2.1.3.1.4-.1l.6-.7c.1-.2.3-.2.4-.1l1.3.6c.2.1.3.2.4.2.1.1.1.5-.1.9z',
+      'M8.2 6.3h7.6a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3h-3.3l-3.6 3v-3h-.7a3 3 0 0 1-3-3V9.3a3 3 0 0 1 3-3zM8.3 9.2v1.5h7.4V9.2zM8.3 12.3v1.5h4.6v-1.5z',
     filled: true
   },
   custom: { color: '#7C5CDB', glyph: 'M7 7h4v4H7zM13 13h4v4h-4zM7 13h4v4H7zM15 6.5v5M12.5 9h5', filled: false }

@@ -1,6 +1,11 @@
 # Messenger Relay for Orca
 
-An Orca plugin that runs and configures [orca-relay](../README.md), the gateway between your Orca bots and Telegram and WhatsApp. Its **Messenger Relay** panel, in Orca's right sidebar, follows the bot selected in the left sidebar.
+Talk to your Orca bots from WhatsApp and Telegram. This plugin installs, runs and configures [orca-relay](../README.md), the gateway between a bot and your messengers. Its **Messenger Relay** panel, in Orca's right sidebar, follows the bot selected in the left sidebar.
+
+> [!WARNING]
+> **Unofficial.** This is an independent project, not affiliated with or endorsed by Orca, WhatsApp, Meta or Telegram; their names only say what it connects to. Telegram is reached through its official Bot API. **WhatsApp is reached through its linked-device protocol without WhatsApp's approval, and WhatsApp can restrict or ban the account.** Use a secondary number you can afford to lose.
+
+![The Home, WhatsApp and Telegram tabs of the panel, with invented data](media/channels-light.png)
 
 ## Install
 
@@ -8,7 +13,7 @@ An Orca plugin that runs and configures [orca-relay](../README.md), the gateway 
 orca plugin install jonasbpa/orca-messenger-relay
 ```
 
-Orca takes the newest eligible release, shows the access the plugin asks for and prints the command to approve it. Orca manages plugin updates. A Git checkout pinned to a commit stays on that commit. Releases before the plugin was added can be downloaded as relay binaries but do not contain an installable plugin.
+It needs Orca 1.4.276 or newer, on Windows, macOS or Linux (x64 or ARM64; Linux needs glibc 2.35, as in Ubuntu 22.04 and Debian 12). Orca takes the newest eligible release, shows the access the plugin asks for and prints the command to approve it. Orca manages plugin updates. A Git checkout pinned to a commit stays on that commit. Releases before the plugin was added can be downloaded as relay binaries but do not contain an installable plugin.
 
 ## Use
 
@@ -22,7 +27,7 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
 - **Custom**: connectors of your own, any program that speaks the [connector protocol](../docs/connector-protocol.md): an ID, a channel and the command line that runs it. Only a relay on this computer takes one; a relay on another machine never runs a program it is sent.
 - **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
 - **Settings**: the webhook (required), relay-wide behavior, and removing the relay.
-  - **The webhook is required**: it is how messages reach the bot. Until it is set, the relay keeps what it receives (nothing is lost) and delivers it once it is; Home, the channel tabs and the status bar say so.
+  - **The webhook is required**: it is how messages reach the bot. Until it is set, the relay keeps what it receives in its database and delivers it once it is; Home, the channel tabs and the status bar say so.
   - **Copy prompt** copies a prompt to paste into the bot's chat: the bot makes its webhook "Messenger inbox" there (it makes no second one), and Orca shows the automation's card with **Copy URL** in that chat. The plugin never makes an automation itself.
   - Press **Copy URL** on the card (also under **Settings › Bots › <bot> › Webhooks**) and paste it into **Webhook URL**. During replacement, the active URL continues to receive deliveries. Once saved, the field shows only the public hook ID, with **Replace** and **Send test message** below it.
   - Optional, recommended: on the webhook's **Set up a webhook** card in the bot's chat, open **Key and signing secret** and press **Add…** next to **Signing secret**. In **Settings › Bots › <bot> › Webhooks**, the button is **Add signing secret…**. Choose **Orca makes one**, press **Generate secret**, then **Copy secret** and paste the `whsec_` value into **Signing secret**, which activates a pending URL with it. **Continue without a secret** activates the URL unsigned. The panel shows **Secret set** with **Replace** and **Remove**.
@@ -47,14 +52,53 @@ A dot on a tab says something there needs a look. The status bar shows how many 
 
 A running relay writes a private file in the user's data folder (`orca-relay paths` prints it): its URL, the bot it serves (`orca_bot_id` in relay.toml) and a session token made at each start. The plugin and `orca-relay mcp` read it; the file goes away when the relay stops. Only programs of the same user account can read it, as with `relay.toml`.
 
-## What it may do
+## What it may do, and why
 
-- **Runs a worker** (`trusted-worker`): a Node process with your user's access that runs `orca-relay` (setup, services, the relay itself inside Orca) and talks to the relays' API. It downloads orca-relay only from this project's GitHub releases and checks the SHA-256 GitHub records for the file. It reads the selected bot's webhooks with Orca's own command line (`orca webhooks list`), and asks Telegram (`getMe`) whether a pasted bot token works.
-- **`workspace:read`**: to know which bot is selected (a bot's home folder holds its `bot.json`).
-- **`storage:own`**: which relays it set up, and links to relays on other machines.
-- **`secrets:own`**: the admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back.
+Orca shows this access before you approve the plugin:
 
-The worker sends a token only to the relay it belongs to, refuses plain `http` to another machine, and acts only on the bot selected at that moment.
+| Access | Why |
+| --- | --- |
+| A worker with your user's access (`trusted-worker`) | Installs and runs `orca-relay`, manages its logon service and talks to the relays' API. Orca does not sandbox such a worker: approve it only if you trust this project. |
+| `workspace:read` | To know which bot is selected (a bot's home folder holds its `bot.json`, which the worker reads for its ID and name). |
+| `storage:own` | The list of relays it set up, links to relays on other machines and panel choices. |
+| `secrets:own` | The admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back. |
+
+**On your computer** the worker also:
+
+- runs Orca's own command line: `orca webhooks list` for the bot's webhooks, `orca bot tools` to give the bot its `orca-relay` tool or take it away, and `orca automations remove` when you confirm deleting the webhook's automation. It uses no private Orca interface;
+- reads the picture of the bot's mascot from Orca's installed files, to show it in the panel;
+- when you press **Install orca-relay**, adds its program folder to your user `PATH` on Windows, or makes the link `~/.local/bin/orca-relay` on macOS and Linux. The panel shows both paths first;
+- when you choose **At logon**, creates a Task Scheduler task, systemd user unit or launchd agent for that relay.
+
+**On the network** the plugin and the relays it runs contact only:
+
+- **GitHub**, when you press an install or update button: this project's releases, checked against the SHA-256 GitHub records. Nothing updates by itself and there is no background update check;
+- **Telegram**, with your bot token (once to check a token you paste, then for messages), and **WhatsApp**, with the linked account;
+- **the bot's webhook URL** you set;
+- **Hugging Face**, when you press the button that downloads a speech model;
+- **a relay on another machine**, if you link one. A token goes only to the relay it belongs to, and plain `http` to another machine is refused.
+
+There is no telemetry, and no server of this project is involved.
+
+**Files a bot sends.** A relay set up here only sends files from the `outbox` folder in the bot's home (`restrict_files` and `send_dirs` in `relay.toml`), so a bot cannot send your other files through `relay_send` by naming their path. It is a guard rail, not a sandbox: a bot that runs commands as your user can copy a file into that folder. Relays set up before this release keep their settings.
+
+## What is stored, and where
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Settings (`relay.toml`: tokens, webhook URL, who may talk) | `%APPDATA%\orca-relay\config` | `~/Library/Application Support/orca-relay` | `~/.config/orca-relay` |
+| Data (messages, received files, WhatsApp session keys, logs) | `%APPDATA%\orca-relay\data` | `~/Library/Application Support/orca-relay` | `~/.local/share/orca-relay` |
+| Program installed by the panel | `%LOCALAPPDATA%\orca-relay\bin` | `~/Library/Application Support/orca-relay/bin` | `~/.local/share/orca-relay/bin` |
+
+Linux follows `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Messages and received files stay on that computer until you remove the relay; nothing is pruned automatically. They are not encrypted on disk: anyone who can read your user's files can read them, and the WhatsApp session keys give access to the linked account. Messages also pass through WhatsApp or Telegram, and reach your bot, which has its own storage and model provider. Keep these folders out of shared backups.
+
+## Remove it
+
+Uninstalling the plugin alone leaves relays that start at logon running. In this order:
+
+1. For each bot, **Settings › Remove relay from <bot>**: stops the relay and deletes its service, settings, data and the bot's `orca-relay` tool. Remove the linked device on your phone too (WhatsApp › **Linked devices**).
+2. **Service › Remove orca-relay…**: deletes the installed program and undoes the `PATH` entry or link.
+3. Uninstall the plugin in Orca.
 
 ## How a change is applied
 

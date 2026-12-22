@@ -5,7 +5,7 @@ import { Store } from './panel/store'
 import type { Connector, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
-const setup: Setup = { binary: '/bin/orca-relay', binaryVersion: '0.3.0', version: '0.3.0', canInstall: true, candidates: [] }
+const setup: Setup = { binary: '/bin/orca-relay', binaryVersion: '0.3.0', version: '0.3.0', canInstall: true, candidates: [], own: { folder: '/data/bin', path: '/home/u/.local/bin/orca-relay', installed: true } }
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
 const linked = (connectors: Connector[]): View => ({
   focus: 'bot',

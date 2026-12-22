@@ -1,6 +1,6 @@
 // The bot's relay tools are registered through Orca's CLI, and only the one named orca-relay is ever changed.
 import { assert, test } from 'orca/testing'
-import { ensureRelayTool, toolCommand } from './bot-tools'
+import { ensureRelayTool, removeRelayTool, toolCommand } from './bot-tools'
 import { fakeSys } from './fake-sys'
 
 function withCli(own: Record<string, unknown>[]) {
@@ -38,6 +38,17 @@ test('a moved relay program replaces only the orca-relay tool', async () => {
     ['bot', 'tools', 'rm', 'orca-relay'],
     ['bot', 'tools', 'add', '"/new/orca-relay" mcp --bot bot-1']
   ])
+})
+
+test('removing takes back the relay tool only', async () => {
+  const ours = withCli([{ name: 'orca-relay', detail: '"C:\\\\Users\\\\u\\\\orca-relay.exe" mcp --bot bot-1' }])
+  assert.equal(await removeRelayTool(ours.sys, 'bot-1'), true)
+  assert.deepEqual(ours.calls.at(-1)?.slice(0, 4), ['bot', 'tools', 'rm', 'orca-relay'])
+  for (const own of [[], [{ name: 'orca-relay', detail: 'npx something-else' }], [{ name: 'notion', detail: 'orca-relay mcp' }]]) {
+    const other = withCli(own)
+    assert.equal(await removeRelayTool(other.sys, 'bot-1'), false)
+    assert.equal(other.calls.length, 1)
+  }
 })
 
 test('without Orca\'s CLI nothing is registered and the reason is given', async () => {

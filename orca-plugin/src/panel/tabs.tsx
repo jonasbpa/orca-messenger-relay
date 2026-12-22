@@ -158,13 +158,23 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
             : `The plugin requires orca-relay v${setup.version} or newer${setup.binaryVersion ? ` (found v${setup.binaryVersion})` : ''}.`}
         </p>
         {setup.canInstall ? (
+          <p class="muted small">
+            Goes in <span class="mono" style={{ overflowWrap: 'anywhere' }}>{setup.own.folder}</span>
+            {setup.own.path.includes('PATH') ? ', which is added to your user PATH.' : <> with a link at <span class="mono">{setup.own.path}</span>.</>}{' '}
+            The Service tab can remove it again.
+          </p>
+        ) : null}
+        {setup.canInstall ? (
           <div class="row">
             <Button icon="download" variant="primary" busy="install" onClick={() => s.install(!missing)}>
               {missing ? 'Install orca-relay' : `Update to ${setup.version}`}
             </Button>
           </div>
         ) : (
-          <Note tone="warn">Use a compatible published release for this computer or build the matching source.</Note>
+          <Note tone="warn">
+            No published orca-relay release works with this version of the plugin on this computer yet.{' '}
+            <ExternalLink href="https://github.com/jonasbpa/orca-messenger-relay/releases">See the releases</ExternalLink>
+          </Note>
         )}
       </div>
     </Card>
@@ -318,11 +328,11 @@ function SetupHome({ v }: { v: Unlinked }) {
             <Icon name="link" size={18} class="muted" />
             <div class="avatar avatar-lg">{initial(bot.name)}</div>
             <Icon name="link" size={18} class="muted" />
-            <Mark channel="custom" size={34} />
+            <Mark channel="telegram" size={34} />
           </div>
         }
         title={`Connect ${bot.name} to your phone`}
-        text="A relay brings WhatsApp messages (and those of your own connectors) to this bot and sends its answers back."
+        text="A relay brings WhatsApp and Telegram messages (and those of your own connectors) to this bot and sends its answers back."
       />
       <Steps
         steps={[
@@ -367,6 +377,10 @@ function SetupHome({ v }: { v: Unlinked }) {
               </Button>
             </div>
             <p class="muted small">Its own settings, port and storage. You can switch how it runs later.</p>
+            <p class="muted small">
+              {bot.name} gets a tool named orca-relay to answer with. Through it, {bot.name} can send files it received and files in the{' '}
+              <span class="mono">outbox</span> folder of its home folder; add folders in relay.toml.
+            </p>
           </div>
         </Card>
       ) : null}
@@ -1118,6 +1132,10 @@ function WhatsApp({ v }: { v: Linked }) {
         />
         <Card title="Connector" icon="custom">
           <div class="stack">
+            <Note tone="warn">
+              <strong>Unofficial connection.</strong> Both connectors use WhatsApp's linked-device protocol without WhatsApp's
+              approval. WhatsApp can restrict or ban the account. Use a secondary number you can afford to lose.
+            </Note>
             <Choices label="WhatsApp connector" options={WA_PRESETS} value={s.state.waPreset} onChange={(p) => s.set({ waPreset: p })} />
             <div class="row">
               <Button icon="qr" variant="primary" busy="add:whatsapp" disabled={!relay.editable} onClick={() => s.addWhatsApp()}>
@@ -1520,7 +1538,7 @@ function ConfirmRemove() {
           <li>stops the relay and removes its {v.link.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
           <li>deletes its settings: relay.toml with the Telegram token, allowlists, groups, the webhook URL and signing secret;</li>
           <li>deletes its data: the WhatsApp session (the phone must link again), history, and messages still waiting;</li>
-          <li>forgets it in this plugin.</li>
+          <li>takes the orca-relay tool away from {name} and forgets the relay in this plugin.</li>
         </ul>
         <label class="row">
           <input type="checkbox" checked={s.state.keepWebhook} disabled={!!s.state.busy}
@@ -1547,6 +1565,7 @@ function ConfirmRemove() {
 }
 
 function Program({ v }: { v: Linked | Unlinked }) {
+  const s = useStore()
   const { setup } = v
   if (!setup.binary) return null
   return (
@@ -1562,7 +1581,37 @@ function Program({ v }: { v: Linked | Unlinked }) {
           { label: 'Path', value: <span class="mono small">{setup.binary}</span> }
         ]}
       />
+      {!v.link && setup.own.installed ? (
+        <div class="row" style={{ marginTop: '10px' }}>
+          <Button icon="trash" variant="danger" busy="removeProgram" onClick={() => s.set({ confirmProgram: true })}>
+            Remove orca-relay…
+          </Button>
+        </div>
+      ) : null}
     </Card>
+  )
+}
+
+function ConfirmProgram() {
+  const s = useStore()
+  const v = s.state.view
+  if (!s.state.confirmProgram || v?.focus !== 'bot') return null
+  const { own } = v.setup
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="program-title">
+        <h2 id="program-title">Remove orca-relay from this computer?</h2>
+        <p>
+          Deletes the programs in <span class="mono" style={{ overflowWrap: 'anywhere' }}>{own.folder}</span> and{' '}
+          {own.path.includes('PATH') ? 'its entry in your user PATH' : <>the link <span class="mono">{own.path}</span></>}. An orca-relay you
+          installed yourself stays. Remove the relays of all bots first.
+        </p>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmProgram: false })}>Cancel</Button>
+          <Button icon="trash" variant="danger" onClick={() => s.removeProgram()}>Remove</Button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -1973,6 +2022,7 @@ export function App() {
         <Body />
       </div>
       <ConfirmRemove />
+      <ConfirmProgram />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />
       <ConfirmLocalRelayBuild />

@@ -70,7 +70,7 @@ The [setup guide](docs/orca-setup.md) covers each step in detail, plus [WhatsApp
 
 ## Orca plugin
 
-The **Messenger Relay** plugin runs and configures the relay from Orca. Its panel in the right sidebar follows the bot selected in the left sidebar:
+The **Messenger Relay** plugin runs and configures the relay from Orca. Like the relay, it is an independent project, not affiliated with Orca, WhatsApp, Meta or Telegram. Its panel in the right sidebar follows the bot selected in the left sidebar:
 
 - **Set up:** installs orca-relay when it is missing (checked against the release's SHA-256), and sets up a relay for the bot that runs at logon as a service or inside Orca; you can switch later. A relay already running on the computer is linked with one click. No URL or token is typed: a running relay describes itself in a private discovery file the plugin reads.
 - **Configure:** Telegram and WhatsApp channels, who can talk, the groups the bot takes part in (every message or only when mentioned), the bot's webhook (pasted once from its automation's card), and relay-wide behavior. No secret is shown back after it is saved.
@@ -81,7 +81,7 @@ The **Messenger Relay** plugin runs and configures the relay from Orca. Its pane
 orca plugin install jonasbpa/orca-messenger-relay
 ```
 
-[More about the plugin](orca-plugin/README.md)
+[More about the plugin](orca-plugin/README.md): [what it may do and why](orca-plugin/README.md#what-it-may-do-and-why), [what is stored and where](orca-plugin/README.md#what-is-stored-and-where) and [how to remove it](orca-plugin/README.md#remove-it).
 
 ## Features
 
@@ -108,7 +108,7 @@ orca plugin install jonasbpa/orca-messenger-relay
 
 - **Who can talk.** Only allowed senders (`allowed` per connector), in private chats, plus the groups you allow (`allowedGroups`, off by default). The connector checks the sender and the relay checks it again. Broadcasts and statuses are dropped. Unknown Telegram users only get their own user ID back.
 - **Network.** The API binds to loopback unless `allow_non_loopback` is set explicitly; every endpoint but `/healthz` needs the bearer token. Webhook calls can be [signed](docs/reference.md#signed-calls).
-- **Files out.** On a local setup `send` uploads any absolute path it is given, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
+- **Files out.** A relay set up by the Orca plugin only sends files from the bot's `outbox` folder. Set up by hand, `send` uploads any absolute path it is given unless `restrict_files` is on, so the API token is as sensitive as the machine's files. Keep it out of logs and prompts.
 - **Messages are data.** The relay never acts on message content; it only forwards it.
 - **Child processes.** Connectors, ffmpeg and whisper.cpp start without the relay's tokens or the webhook URL in their environment. External connectors run under the same OS account as the relay and get their own settings: install only connectors you trust. Pairing codes and QR codes stay out of the log (`orca-relay pair` shows them), and `config check` hides connector settings and arguments.
 - **Secrets on disk.** `relay.toml`, `.env` and the state folder (database, inbox, audit log, WhatsApp session keys) are private: keep them out of git and backups you share. The audit log records events, never message text.

@@ -128,8 +128,9 @@ impl Core {
         if !req.files.is_empty() {
             self.require(&handle, Capability::Files)?;
         }
-        // A bot on another machine may only send what it uploaded, received, or what the
-        // configuration allows; paths anywhere on the relay's machine are for local bots. Each
+        // A restricted bot (one on another machine, or a relay the Orca plugin set up) may only
+        // send what it uploaded, received, or what the configuration allows; without the limit a
+        // local bot sends any path. Each
         // path is resolved (links included) and the connector gets the resolved one it was
         // checked as; a path that does not resolve is refused.
         if self.config.restricted_files() {
@@ -138,9 +139,19 @@ impl Core {
             let allowed: Vec<_> = allowed.iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect();
             let check = |path: &str| -> Result<String> {
                 let refused = || {
-                    SendError::Request(format!(
-                        "not allowed: {path} (a remote bot sends uploads, received files or files in api.send_dirs)"
-                    ))
+                    let dirs = &self.config.api.send_dirs;
+                    SendError::Request(if dirs.is_empty() {
+                        format!(
+                            "not allowed: {path} (this relay sends uploads, received files or files in api.send_dirs)"
+                        )
+                    } else {
+                        let dirs: Vec<_> = dirs.iter().map(|d| d.to_string_lossy()).collect();
+                        format!(
+                            "not allowed: {path}. This relay sends only files the bot received and files in {}. Copy \
+                             the file there (create the folder if it is missing) and send that copy",
+                            dirs.join(" or ")
+                        )
+                    })
                 };
                 let p = std::path::Path::new(path);
                 if !p.is_absolute() {

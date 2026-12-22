@@ -39,6 +39,10 @@ pub struct InitArgs {
     /// The Orca bot this relay serves (its bot.json id), for the Orca plugin.
     #[arg(long)]
     pub orca_bot_id: Option<String>,
+    /// Let the bot send only files it received, uploads, and files in this folder (repeatable;
+    /// writes `restrict_files` and `send_dirs`). Without it a bot on this machine sends any file.
+    #[arg(long = "send-dir")]
+    pub send_dirs: Vec<PathBuf>,
     /// Overwrite an existing file.
     #[arg(long)]
     pub force: bool,
@@ -70,7 +74,15 @@ pub fn render(a: &InitArgs, state_dir: &str, api_token: &str) -> String {
     }
     out.push_str(&format!("state_dir = {}\n\n", quote(state_dir)));
     out.push_str(&format!("[api]\nlisten = {}\n", quote(&a.listen)));
-    out.push_str(&format!("token = {}\n\n", quote(api_token)));
+    out.push_str(&format!("token = {}\n", quote(api_token)));
+    if !a.send_dirs.is_empty() {
+        let dirs: Vec<String> = a.send_dirs.iter().map(|d| d.to_string_lossy().into_owned()).collect();
+        out.push_str(
+            "# The bot sends only files it received and files in these folders. Add folders here.\n",
+        );
+        out.push_str(&format!("restrict_files = true\nsend_dirs = {}\n", list(&dirs)));
+    }
+    out.push('\n');
     out.push_str("[webhook]\n");
     match &a.webhook_url {
         Some(u) => out.push_str(&format!("url = {}\n", quote(u))),
@@ -159,6 +171,7 @@ mod tests {
             allowed_numbers: vec!["+1 555 0100".into()],
             listen: "127.0.0.1:7781".into(),
             orca_bot_id: Some("bot-1".into()),
+            send_dirs: Vec::new(),
             force: false,
         };
         let dir = std::env::temp_dir().join(format!("orca-relay-init-{}", std::process::id()));
@@ -170,7 +183,16 @@ mod tests {
         assert_eq!(config.api.listen.port(), 7781);
         assert_eq!(config.connectors.len(), 2);
         assert_eq!(config.connectors[1].allowed(), vec!["15550100"]);
-        assert_eq!(config.api.token.unwrap().len(), 64);
+        assert_eq!(config.api.token.as_ref().unwrap().len(), 64);
+        assert!(!config.restricted_files());
+
+        let limited = InitArgs { send_dirs: vec![dir.join("bot \"home\"").join("outbox")], ..args };
+        let file = dir.join("limited.toml");
+        write_private(&file, &render(&limited, &dir.join("data").to_string_lossy(), &token().unwrap()))
+            .unwrap();
+        let config = relay_server::config::load(Some(&file), &Default::default(), &dir).unwrap();
+        assert!(config.restricted_files());
+        assert_eq!(config.api.send_dirs, limited.send_dirs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

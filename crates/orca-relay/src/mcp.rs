@@ -245,7 +245,7 @@ fn tools() -> Value {
             "description": "Send a message (text and/or files) to a Telegram or WhatsApp chat through the bot's orca-relay. Use the channel and chatId of the webhook body you are answering.",
             "inputSchema": with(json!({
                 "text": {"type": "string", "description": "message text (*bold* _italic_ ~strike~ `code`)"},
-                "files": {"type": "array", "items": {"type": "string"}, "description": "absolute paths of files to send"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "absolute paths of files to send; a relay may take only received files and files in its outbox folder, and a refusal names that folder"},
                 "replyTo": {"type": "string", "description": "messageId to quote"},
             }), &["channel", "chatId"]),
         },
