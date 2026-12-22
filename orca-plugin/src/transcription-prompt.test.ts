@@ -33,6 +33,8 @@ test('the PowerShell command preserves literal Windows paths and bot IDs', () =>
   const p = transcriptionAgentPrompt({ ...base, botId: "bot '$id'", modelPath: "C:\\O'Brien\\$models\\`model.bin" })
   assert.ok(p.includes("--bot 'bot ''$id''' set"))
   assert.ok(p.includes("--model 'C:\\O''Brien\\$models\\`model.bin'"))
+  const curly = transcriptionAgentPrompt({ ...base, modelPath: 'C:\\O\u2019Brien\\what?.bin' })
+  assert.ok(curly.includes("--model 'C:\\O\u2019\u2019Brien\\what?.bin'"))
 })
 
 test('installed programs and models are reused; an old relay is reported instead of driven', () => {

@@ -29,8 +29,9 @@ function join(platform: string, dir: string, name: string): string {
   return dir.endsWith(sep) ? `${dir}${name}` : `${dir}${sep}${name}`
 }
 
+/** PowerShell also ends a single-quoted string at a typographic quote (U+2018 to U+201B). */
 function quote(platform: string, value: string): string {
-  return platform === 'win32' ? `'${value.replace(/['??]/g, (quote) => quote.repeat(2))}'` : `'${value.replace(/'/g, `'\\''`)}'`
+  return platform === 'win32' ? `'${value.replace(/['\u2018-\u201b]/g, (quote) => quote.repeat(2))}'` : `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 function installSteps(platform: string, ffmpeg: string | null | undefined, whisper: string | null | undefined, toolsDir: string): string[] {
