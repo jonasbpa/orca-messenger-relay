@@ -367,6 +367,10 @@ function SetupHome({ v }: { v: Unlinked }) {
               </Button>
             </div>
             <p class="muted small">Its own settings, port and storage. You can switch how it runs later.</p>
+            <p class="muted small">
+              {bot.name} gets a tool named orca-relay to answer with. Through it, {bot.name} can send files it received and files in the{' '}
+              <span class="mono">outbox</span> folder of its home folder; add folders in relay.toml.
+            </p>
           </div>
         </Card>
       ) : null}

@@ -143,6 +143,8 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   assert.equal(config, `/home/u/.config/orca-relay/bots/${INSTANCE}/relay.toml`)
   assert.deepEqual(init.args.slice(init.args.indexOf('--orca-bot-id'), init.args.indexOf('--orca-bot-id') + 2), ['--orca-bot-id', BOT.id])
   assert.ok(init.args.includes('127.0.0.1:7781'))
+  // The bot sends files only from its own outbox folder (and what it received).
+  assert.equal(init.args[init.args.indexOf('--send-dir') + 1], `${BOT_HOME}/outbox`)
   const child = sys.children[0]
   assert.deepEqual(child.args.slice(1, 5), ['--config', config, '--no-env-file', 'run'])
   assert.ok(child.args.includes('--exit-with-stdin'))

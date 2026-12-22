@@ -64,7 +64,7 @@ type RemoteLink = { url: string; id?: string }
 const tokenKey = (botId: string, link: RemoteLink) => link.id ? `admin-link:${link.id}` : `admin-token:${botId}`
 const STATUS_ITEM = 'relay'
 
-type Focus = { kind: 'bot'; bot: Bot } | { kind: 'none' } | { kind: 'unknown'; reason: string }
+type Focus = { kind: 'bot'; bot: Bot; home: string } | { kind: 'none' } | { kind: 'unknown'; reason: string }
 type Reach = { url: string; token: string; kind: 'local' | 'remote'; instance?: Instance; linkId?: string }
 
 /** The relay says it is not an official release program (older relays say nothing). */
@@ -150,7 +150,7 @@ export async function focusedBot(orca: OrcaWorkerApi): Promise<Focus> {
   const { id, name, avatar } = (parsed ?? {}) as { id?: unknown; name?: unknown; avatar?: unknown }
   if (typeof id === 'string' && id.trim() && typeof name === 'string' && name.trim()) {
     const picture = await botAvatar(avatar).catch(() => null)
-    return { kind: 'bot', bot: { id: id.trim(), name: name.trim(), ...(picture ? { avatar: picture } : {}) } }
+    return { kind: 'bot', home: row.path, bot: { id: id.trim(), name: name.trim(), ...(picture ? { avatar: picture } : {}) } }
   }
   return { kind: 'none' }
 }
@@ -282,11 +282,15 @@ class Relays {
 
   /** The bot a request is about must be the one selected: the panel cannot act on another. */
   async selected(botId: string): Promise<Bot> {
+    return (await this.selectedFocus(botId)).bot
+  }
+
+  async selectedFocus(botId: string): Promise<{ bot: Bot; home: string }> {
     const focus = await focusedBot(this.orca)
     if (focus.kind !== 'bot' || focus.bot.id !== botId) {
       throw new RelayError('Another bot is selected now. Try again.', 'conflict')
     }
-    return focus.bot
+    return focus
   }
 
   async binary(managed?: Managed): Promise<string> {
@@ -818,7 +822,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.create', ({ botId, mode }) => oneRelayEdit(botId, () => {
     const create = creation.then(async () => {
-      const bot = await relays.selected(botId)
+      const { bot, home } = await relays.selectedFocus(botId)
       if ((await relays.reach(bot)) || (await relays.managed())[bot.id]) {
         throw new RelayError('This bot already has a relay.', 'conflict')
       }
@@ -827,7 +831,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...(await instances(deps.sys)).map((i) => Number(new URL(i.url).port)),
         ...Object.values(await relays.managed()).map((m) => m.port)
       ]
-      const m = await createRelay(deps.sys, bin, bot, mode, taken)
+      const m = await createRelay(deps.sys, bin, bot, home, mode, taken)
       const pending = { ...m, botName: bot.name, stopped: true, needsServiceInstall: mode === 'service' }
       await setRecord(orca, MANAGED, bot.id, pending)
       await relays.start(bot.id, pending)

@@ -444,8 +444,14 @@ export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m
   }
 }
 
-/** Writes a new relay.toml for a bot (its own port, state folder and tokens). */
-export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMode, taken: number[]): Promise<Managed> {
+/** The one folder, besides received files, that a bot sends files from (in its home folder). */
+export const outboxOf = (sys: Sys, botHome: string) => pathsOf(sys).join(botHome, 'outbox')
+
+/**
+ * Writes a new relay.toml for a bot: its own port, state folder and tokens, and only its outbox
+ * folder to send files from. A relay.toml that is already there is used as it is.
+ */
+export async function createRelay(sys: Sys, bin: string, bot: Bot, botHome: string, mode: RelayMode, taken: number[]): Promise<Managed> {
   const { join } = pathsOf(sys)
   const paths = relayPaths(sys)
   const instance = instanceName(bot)
@@ -464,11 +470,14 @@ export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMo
   }
   const port = await freePort(sys, taken)
   if (!(await sys.exists(configFile))) {
+    const outbox = outboxOf(sys, botHome)
     await sys.makeDir(join(configFile, '..'))
+    await sys.makeDir(outbox)
     await relay(
       sys,
       bin,
-      ['init', '--path', configFile, '--state-dir', stateDir, '--bot-name', bot.name, '--orca-bot-id', bot.id, '--listen', `127.0.0.1:${port}`],
+      ['init', '--path', configFile, '--state-dir', stateDir, '--bot-name', bot.name, '--orca-bot-id', bot.id, '--listen', `127.0.0.1:${port}`,
+        '--send-dir', outbox],
       'Writing relay.toml'
     )
   }
