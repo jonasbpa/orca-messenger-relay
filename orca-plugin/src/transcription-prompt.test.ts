@@ -24,9 +24,15 @@ test('the agent prompt carries the recommendation, a checked download and the re
   assert.ok(p.includes('winget install --id Gyan.FFmpeg'))
   assert.ok(p.includes('whisper-bin-x64.zip'))
   assert.ok(p.includes('C:\\Users\\u\\AppData\\Roaming\\orca-relay\\data\\whisper'))
-  assert.ok(p.includes('& "C:\\Users\\u\\AppData\\Local\\orca-relay\\bin\\orca-relay.exe" transcription --bot bot-1 set ' +
+  assert.ok(p.includes("& 'C:\\Users\\u\\AppData\\Local\\orca-relay\\bin\\orca-relay.exe' transcription --bot 'bot-1' set " +
     '--ffmpeg <absolute path of ffmpeg> --whisper <absolute path of whisper-cli> ' +
-    '--model "C:\\Users\\u\\AppData\\Roaming\\orca-relay\\data\\models\\ggml-large-v3-turbo.bin" --language auto --enable'))
+    "--model 'C:\\Users\\u\\AppData\\Roaming\\orca-relay\\data\\models\\ggml-large-v3-turbo.bin' --language 'auto' --enable"))
+})
+
+test('the PowerShell command preserves literal Windows paths and bot IDs', () => {
+  const p = transcriptionAgentPrompt({ ...base, botId: "bot '$id'", modelPath: "C:\\O'Brien\\$models\\`model.bin" })
+  assert.ok(p.includes("--bot 'bot ''$id''' set"))
+  assert.ok(p.includes("--model 'C:\\O''Brien\\$models\\`model.bin'"))
 })
 
 test('installed programs and models are reused; an old relay is reported instead of driven', () => {
@@ -37,7 +43,7 @@ test('installed programs and models are reused; an old relay is reported instead
   assert.ok(p.includes('FFmpeg is already installed at /usr/bin/ffmpeg'))
   assert.ok(p.includes('Reuse the model already on disk: /models/ggml-base.bin'))
   assert.equal(p.includes('huggingface.co'), false)
-  assert.ok(p.includes("'/opt/orca-relay' transcription --bot bot-1 set --ffmpeg '/usr/bin/ffmpeg' --whisper '/usr/local/bin/whisper-cli' --model '/models/ggml-base.bin' --language pt --enable"))
+  assert.ok(p.includes("'/opt/orca-relay' transcription --bot 'bot-1' set --ffmpeg '/usr/bin/ffmpeg' --whisper '/usr/local/bin/whisper-cli' --model '/models/ggml-base.bin' --language 'pt' --enable"))
   const old = transcriptionAgentPrompt({ ...base, cli: false })
   assert.match(old, /too old for the `transcription` command/)
   assert.equal(old.includes('--enable'), false)

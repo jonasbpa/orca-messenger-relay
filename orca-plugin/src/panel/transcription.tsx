@@ -196,7 +196,7 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     if (local && over.model && over.model !== t.model) edit.model = over.model
     if (!Object.keys(edit).length) return Promise.resolve(true)
     const done = edit.enabled ? 'Transcription is on.' : 'Transcription settings saved.'
-    return s.saveSettings('transcription', { transcription: edit }, done)
+    return s.saveSettings('transcription', { transcription: edit }, done, botId)
   }
 
   // The main button's download finished: use the model at once (and turn on when the programs are there).
@@ -210,14 +210,13 @@ export function Transcription({ v, t }: { v: Linked; t: TranscriptionInfo }) {
     const ready = { ffmpeg: t.ffmpegFound, whisper: t.whisperFound, model: t.modelFound, [kind]: true }
     const edit: TranscriptionEdit = { [kind]: path }
     if (ready.ffmpeg && ready.whisper && ready.model && !env.includes('RELAY_TRANSCRIPTION_ENABLED')) edit.enabled = true
-    return s.saveSettings('transcription', { transcription: edit }, edit.enabled ? 'Transcription is on.' : `${LABELS[kind]} path saved.`)
+    return s.saveSettings('transcription', { transcription: edit }, edit.enabled ? 'Transcription is on.' : `${LABELS[kind]} path saved.`, botId)
   }
   // Both save a moment after the last pick; the field shows a small mark when it is saved.
   const languageSave = useAutosave(async (code: string) => {
-    if (code === t.language) return true
-    const ok = await s.saveSettings('transcription', { transcription: { language: code } }, '')
+    const ok = await s.saveSettings('transcription', { transcription: { language: code } }, '', botId)
     // A refused change shows the language the relay keeps.
-    if (!ok) setLanguage(t.language)
+    if (!ok) setLanguage((current) => current === code ? t.language : current)
     return ok
   })
   const goalSave = useAutosave(async (g: ModelGoal) => {

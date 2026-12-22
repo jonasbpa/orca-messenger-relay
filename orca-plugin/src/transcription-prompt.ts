@@ -30,7 +30,7 @@ function join(platform: string, dir: string, name: string): string {
 }
 
 function quote(platform: string, value: string): string {
-  return platform === 'win32' ? `"${value.replace(/"/g, '`"')}"` : `'${value.replace(/'/g, `'\\''`)}'`
+  return platform === 'win32' ? `'${value.replace(/['??]/g, (quote) => quote.repeat(2))}'` : `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 function installSteps(platform: string, ffmpeg: string | null | undefined, whisper: string | null | undefined, toolsDir: string): string[] {
@@ -65,7 +65,9 @@ export function transcriptionAgentPrompt(i: AgentPromptInput): string {
   const call = i.platform === 'win32' ? `& ${quote(i.platform, program)}` : quote(i.platform, program)
   const ffmpegArg = i.ffmpeg ? quote(i.platform, i.ffmpeg) : '<absolute path of ffmpeg>'
   const whisperArg = i.whisper ? quote(i.platform, i.whisper) : '<absolute path of whisper-cli>'
-  const apply = `${call} transcription --bot ${i.botId} set --ffmpeg ${ffmpegArg} --whisper ${whisperArg} --model ${quote(i.platform, target)} --language ${i.language || 'auto'} --enable`
+  const bot = quote(i.platform, i.botId)
+  const language = quote(i.platform, i.language || 'auto')
+  const apply = `${call} transcription --bot ${bot} set --ffmpeg ${ffmpegArg} --whisper ${whisperArg} --model ${quote(i.platform, target)} --language ${language} --enable`
   const steps = [
     ...installSteps(i.platform, i.ffmpeg, i.whisper, toolsDir),
     i.modelPath
@@ -74,7 +76,7 @@ export function transcriptionAgentPrompt(i: AgentPromptInput): string {
     i.cli
       ? `Apply the settings (this restarts my relay and prints its transcription status; "ready": true means it works):\n\n${apply}\n\nIf it fails, read the error, fix the path it names and run it again.`
       : `My relay program (${program}) is too old for the \`transcription\` command. Stop here and tell me to update the relay from the Messenger Relay panel, then give me the three absolute paths so I can paste them under Settings > Transcription > Advanced.`,
-    `Run ${call} transcription --bot ${i.botId} and tell me the result, what you installed and where.`
+    `Run ${call} transcription --bot ${bot} and tell me the result, what you installed and where.`
   ]
   return [
     `${i.botName}, this is me, your owner. Please set up voice note transcription for your Messenger Relay on this computer, end to end. I am asking for it, so do it now without asking me again unless something needs a decision or administrator rights. Use only the official sources below and change nothing else.`,

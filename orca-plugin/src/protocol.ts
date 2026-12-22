@@ -76,7 +76,7 @@ export type RelayInfo = {
   connectors: Connector[]
   /** Relay-wide behavior; `envManaged` names the RELAY_* variables that decide instead. */
   settings: RelaySettings
-  webhook: { configured: boolean; orcaHookId?: string | null; lastAttempt: string | null; lastDelivered: boolean | null }
+  webhook: { configured: boolean; orcaHookId?: string | null; lastAttempt: string | null; lastDelivered: boolean | null; credentialsRejected?: boolean }
   /** How messages reach the bot: its webhook, or (no webhook yet) the outbox the plugin hands
    *  over as agent mail; older relays leave it out. */
   delivery?: { mode: 'webhook' | 'outbox' | 'none'; outbox: number }

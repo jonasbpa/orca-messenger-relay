@@ -61,7 +61,7 @@ test('adds WhatsApp, then people and groups in one save; a wrong number is caugh
   })
   await s.refresh()
   assert.ok(await s.addWhatsApp())
-  assert.deepEqual(asked[1], ['relay.saveConnector', { botId: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true }])
+  assert.deepEqual(asked[1], ['relay.saveConnector', { botId: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true, autoLeave: true }])
   const c = s.connector('whatsapp')!
   s.edit(c, { personInput: 'not a number' })
   s.addPerson(c)
@@ -78,18 +78,23 @@ test('adds WhatsApp, then people and groups in one save; a wrong number is caugh
   ])
 })
 
-test('the webhook paste box saves a URL or a secret, and refuses anything else', async () => {
+test('a new webhook waits for signing mode and saves it in the same edit', async () => {
   const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.saveSettings': () => linked([]) })
   await s.refresh()
   assert.ok(!(await s.pasteWebhook('just text')))
   assert.equal(s.state.pasteNote?.tone, 'danger')
   assert.ok(await s.pasteWebhook('https://hooks.example/abc'))
+  assert.equal(asked.length, 1)
+  assert.equal(await s.sendTest(), false)
   assert.ok(await s.pasteWebhook('whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'))
   assert.deepEqual(asked.slice(1), [
-    ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/abc' }],
-    ['relay.saveSettings', { botId: 'bot-1', webhookSigningKey: 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw' }]
+    ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/abc', webhookSigningKey: 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw' }]
   ])
   assert.equal(s.state.paste, '')
+  assert.equal(s.state.pendingWebhookUrl, null)
+  assert.ok(await s.pasteWebhook('https://hooks.example/replacement'))
+  assert.ok(await s.activateWebhook(''))
+  assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-1', webhookUrl: 'https://hooks.example/replacement', webhookSigningKey: '' }])
 })
 
 test('a connector of your own: checked, then sent with its command line split', async () => {
@@ -127,6 +132,17 @@ test('an error stays on screen; another bot starts clean', async () => {
   assert.equal(s.state.toast, null)
 })
 
+test('a queued transcription edit retains the bot that selected it', async () => {
+  let view = linked([])
+  const { s, asked } = store({ 'relay.view': () => view })
+  await s.refresh()
+  const botId = s.bot?.id
+  view = { ...linked([]), bot: { id: 'bot-2', name: 'Other' } } as View
+  await s.refresh()
+  assert.equal(await s.saveSettings('transcription', { transcription: { language: 'pt' } }, '', botId), false)
+  assert.ok(asked.every(([name]) => name === 'relay.view'))
+})
+
 test('a Telegram token is checked before it can be saved', async () => {
   const { s, asked } = store({
     'relay.view': () => linked([]),
@@ -138,7 +154,7 @@ test('a Telegram token is checked before it can be saved', async () => {
   assert.ok(await s.checkTelegram('123456:abc', 'new'))
   assert.deepEqual(s.state.tgCheck, { status: 'ok', text: '@nova_bot (Nova)', for: 'new' })
   assert.ok(await s.addTelegram())
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', preset: 'telegram', token: '123456:abc', allowed: [], enabled: true }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', preset: 'telegram', token: '123456:abc', allowed: [], enabled: true, autoLeave: true }])
   assert.equal(s.state.tgToken, '')
 })
 

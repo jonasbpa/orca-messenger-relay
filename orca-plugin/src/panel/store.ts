@@ -55,6 +55,7 @@ export type State = {
   /** The webhook paste box. */
   paste: string
   pasteNote: { tone: 'danger' | 'info'; text: string } | null
+  pendingWebhookUrl: string | null
   /** The webhook prompt was copied (this panel run). */
   asked: boolean
   /** Invites made in this panel run, by connector id (the code is shown only here). */
@@ -99,6 +100,7 @@ export function initial(): State {
     remoteToken: '',
     paste: '',
     pasteNote: null,
+    pendingWebhookUrl: null,
     custom: { open: false, id: '', channel: '', command: '', allowed: '', error: null },
     asked: false,
     invites: {},
@@ -456,7 +458,7 @@ export class Store {
     const token = this.state.tgToken.trim()
     const ok = await this.save(
       'add:telegram',
-      { id: newId('telegram', v.relay.connectors), preset: 'telegram', token, allowed: [], enabled: true },
+      { id: newId('telegram', v.relay.connectors), preset: 'telegram', token, allowed: [], enabled: true, autoLeave: true },
       'Telegram connected. Now add who may talk to the bot.'
     )
     if (ok) this.set({ tgToken: '', tgCheck: { status: 'idle', text: '' } })
@@ -475,7 +477,7 @@ export class Store {
     if (v?.focus !== 'bot' || !v.link || !v.relay) return Promise.resolve(false)
     return this.save(
       'add:whatsapp',
-      { id: newId('whatsapp', v.relay.connectors), preset: this.state.waPreset, allowed: [], enabled: true },
+      { id: newId('whatsapp', v.relay.connectors), preset: this.state.waPreset, allowed: [], enabled: true, autoLeave: true },
       'WhatsApp added. Scan the QR code to link the phone.'
     )
   }
@@ -524,10 +526,9 @@ export class Store {
 
   // --- Settings and webhook -----------------------------------------------------------------
 
-  saveSettings(key: string, edit: Omit<SettingsEdit, 'botId'>, done: string): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act(key, () => this.bridge.request('relay.saveSettings', { botId: bot.id, ...edit }, SLOW), done)
+  saveSettings(key: string, edit: Omit<SettingsEdit, 'botId'>, done: string, botId = this.bot?.id): Promise<boolean> {
+    if (!botId || this.bot?.id !== botId) return Promise.resolve(false)
+    return this.act(key, () => this.bridge.request('relay.saveSettings', { botId, ...edit }, SLOW), done)
   }
 
   /** A panel preference of the selected bot (null when unset or unavailable). */
@@ -554,23 +555,32 @@ export class Store {
     return this.bridge.request(name, { botId, ...input }, SLOW)
   }
 
-  /** The webhook paste box: recognises a URL or a signing secret and saves it at once. */
+  /** A new URL stays in this panel until the owner chooses how the relay should sign. */
   async pasteWebhook(text: string): Promise<boolean> {
     const p = classifyPaste(text)
     if (p.kind === 'unknown') {
       this.set({ paste: text, pasteNote: p.reason ? { tone: 'danger', text: p.reason } : null })
       return false
     }
-    this.set({ paste: p.kind === 'url' ? text : '', pasteNote: { tone: 'info', text: p.kind === 'url' ? 'Saving the URL...' : 'Saving the secret...' } })
+    if (p.kind === 'url') {
+      this.set({ pendingWebhookUrl: p.value, paste: '', pasteNote: null, toast: null })
+      return true
+    }
+    return this.activateWebhook(p.value)
+  }
+
+  async activateWebhook(signingKey: string): Promise<boolean> {
+    const url = this.state.pendingWebhookUrl
+    if (!url && !signingKey) return false
+    this.set({ paste: '', pasteNote: { tone: 'info', text: 'Saving webhook settings...' } })
     const botId = this.bot?.id
     const ok = await this.saveSettings(
       'webhook',
-      p.kind === 'url' ? { webhookUrl: p.value } : { webhookSigningKey: p.value },
-      p.kind === 'url' ? 'Webhook URL saved.' : 'Signing secret saved: calls are signed now.'
+      { ...(url ? { webhookUrl: url } : {}), webhookSigningKey: signingKey },
+      url ? 'Webhook URL saved.' : 'Signing secret saved: calls are signed now.'
     )
     if (this.bot?.id === botId) {
-      if (ok) this.set(p.kind === 'secret' ? { replaceSecret: false } : { replaceUrl: false })
-      this.set(ok ? { paste: '', pasteNote: null } : { pasteNote: null })
+      this.set(ok ? { pendingWebhookUrl: null, replaceUrl: false, replaceSecret: false, pasteNote: null } : { pasteNote: null })
     }
     return ok
   }
@@ -694,7 +704,7 @@ export class Store {
   /** Sends a test message through the path messages take now. */
   async sendTest(): Promise<boolean> {
     const bot = this.bot
-    if (!bot) return false
+    if (!bot || this.state.pendingWebhookUrl) return false
     const r = (await this.run('test', () => this.bridge.request('relay.test', { botId: bot.id }, SLOW))) as { via?: string } | null
     if (!r) return false
     this.toast('success', r.via === 'webhook' ? `Test sent to ${bot.name}'s webhook.` : `Test kept for ${bot.name}: it arrives once the webhook is set.`)

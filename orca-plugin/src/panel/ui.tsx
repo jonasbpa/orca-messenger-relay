@@ -612,26 +612,43 @@ export function SavedMark({ state }: { state: SaveState }) {
 export function useAutosave<T>(save: (value: T) => Promise<boolean>, delay = 600) {
   const [state, setState] = useState<SaveState>('idle')
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pending = useRef<{ value: T } | null>(null)
-  const latest = useRef(save)
-  latest.current = save
-  // Leaving the card (another tab) before the delay still saves the last pick.
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current)
-    if (pending.current) void latest.current(pending.current.value).catch(() => undefined)
+  const savedMark = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pending = useRef<(() => Promise<boolean>) | null>(null)
+  const saving = useRef(false)
+  const mounted = useRef(true)
+  const flush = async () => {
+    if (saving.current || timer.current || !pending.current) return
+    const write = pending.current
+    pending.current = null
+    saving.current = true
+    if (mounted.current) setState('saving')
+    const ok = await write().catch(() => false)
+    saving.current = false
+    if (pending.current) {
+      void flush()
+    } else if (mounted.current) {
+      setState(ok ? 'saved' : 'error')
+      if (ok) savedMark.current = setTimeout(() => setState('idle'), 2500)
+    }
+  }
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      if (savedMark.current) clearTimeout(savedMark.current)
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = null
+      void flush()
+    }
   }, [])
   const schedule = (value: T) => {
+    if (savedMark.current) clearTimeout(savedMark.current)
     if (timer.current) clearTimeout(timer.current)
-    pending.current = { value }
+    pending.current = () => save(value)
     setState('pending')
     timer.current = setTimeout(() => {
       timer.current = null
-      pending.current = null
-      setState('saving')
-      void latest.current(value).then((ok) => {
-        setState(ok ? 'saved' : 'error')
-        if (ok) setTimeout(() => setState((now) => (now === 'saved' ? 'idle' : now)), 2500)
-      }, () => setState('error'))
+      void flush()
     }, delay)
   }
   return { state, schedule }

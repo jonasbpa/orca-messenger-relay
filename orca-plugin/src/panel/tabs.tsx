@@ -1596,7 +1596,7 @@ function StatusRow({ label, tone, text }: { label: string; tone: Tone; text: str
 
 const SETUP_GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/orca-setup.md#3-create-the-bots-webhook-automation-in-orca'
 
-/** The paste box of the webhook card: a URL or a signing secret, saved as soon as it is pasted. */
+/** The paste box of the webhook card. */
 function PasteBox({ relay, placeholder }: { relay: RelayInfo; placeholder: string }) {
   const s = useStore()
   const n = s.state.pasteNote
@@ -1623,7 +1623,7 @@ function PasteBox({ relay, placeholder }: { relay: RelayInfo; placeholder: strin
           {n.text}
         </div>
       ) : (
-        <div class="field-hint">{n?.text ?? 'Checked and saved as soon as you paste; the relay then delivers what it kept.'}</div>
+        n ? <div class="field-hint">{n.text}</div> : null
       )}
     </>
   )
@@ -1635,9 +1635,10 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
   const urlSet = relay.webhook.configured
   const failed = relay.webhook.lastDelivered === false
   const held = relay.pending.buffered
+  const pendingUrl = s.state.pendingWebhookUrl
   const replacingUrl = urlSet && s.state.replaceUrl
   const hookName = shownWebhook(v, s.state.hooks.info?.hooks)?.automation ?? 'Messenger inbox'
-  const test = urlSet ? (
+  const test = urlSet && !pendingUrl ? (
     <div class="row">
       <Button icon="send" busy="test" onClick={() => s.sendTest()}>
         Send test message
@@ -1657,6 +1658,9 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
             Messages do not reach {v.bot.name} until the webhook is set: the relay keeps them ({held} waiting now) and delivers them once it is.
           </Note>
         ) : null}
+        {relay.webhook.credentialsRejected ? (
+          <Note tone="warn">Webhook credentials rejected. {held} messages waiting.</Note>
+        ) : null}
         {fromEnv ? (
           <>
             <Note tone="info">Set by RELAY_WEBHOOK_* variables on the relay's machine: change it there.</Note>
@@ -1666,7 +1670,16 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
           <div class="stack">
             <WebhookAutomation v={v} />
             <Step n={2} done={urlSet} title="Webhook URL" />
-            {urlSet && !replacingUrl ? (
+            {pendingUrl ? (
+              <div class="stack">
+                <span class="muted small">{urlSet ? 'Replacement URL pending. The current webhook stays active.' : 'URL pending.'}</span>
+                <PasteBox relay={relay} placeholder="Paste the signing secret (whsec_...)" />
+                <div class="row">
+                  <Button small variant="ghost" disabled={!!s.state.busy} onClick={() => s.activateWebhook('')}>Continue without a secret</Button>
+                  <Button small variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ pendingWebhookUrl: null, replaceUrl: false, paste: '', pasteNote: null })}>Cancel</Button>
+                </div>
+              </div>
+            ) : urlSet && !replacingUrl ? (
               <div class="stack">
                 <div class="saved-value">
                   <Icon name="check" size={14} class="ok-text" />
@@ -1691,7 +1704,7 @@ function Webhook({ v, relay }: { v: Linked; relay: RelayInfo }) {
                 ) : null}
               </div>
             )}
-            <Secret v={v} relay={relay} hookName={hookName} pasteHere={urlSet && !replacingUrl} />
+            {!pendingUrl ? <Secret v={v} relay={relay} hookName={hookName} pasteHere={urlSet && !replacingUrl} /> : null}
           </div>
         )}
       </div>
