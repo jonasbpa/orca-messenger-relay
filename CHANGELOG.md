@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented here. From 0.2.0 on, entries are written by [Release Please](https://github.com/googleapis/release-please) from the [Conventional Commits](https://www.conventionalcommits.org/) on `main`.
 
+## [0.3.0](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.2.1...v0.3.0) (2026-12-22)
+
+
+### Features
+
+* Orca plugin that sets up, runs and configures each bot's relay ([#16](https://github.com/jonasbpa/orca-messenger-relay/issues/16)) ([c6f6c94](https://github.com/jonasbpa/orca-messenger-relay/commit/c6f6c94ac60e3c673631c8e3203eaccf5f32d85a))
+* **plugin:** add the catalog listing's description, icon and pictures ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+* **plugin:** limit new relays to an outbox folder for the files a bot sends ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+* **plugin:** show what installing orca-relay changes, and let it be undone ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+
+
+### Bug Fixes
+
+* **plugin:** read relay events with any line ending and a size limit ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+* **plugin:** say when a release is not ready or does not start on this computer ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+* **plugin:** warn that the WhatsApp connection is unofficial, and use our own channel badges ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+* **webhook:** start one automation run per webhook call ([#23](https://github.com/jonasbpa/orca-messenger-relay/issues/23)) ([a85065f](https://github.com/jonasbpa/orca-messenger-relay/commit/a85065ffd70904351b49418ff4c398cf039f2894))
+* **whatsapp:** name the author when replying or reacting in a group ([#22](https://github.com/jonasbpa/orca-messenger-relay/issues/22)) ([ec1bb03](https://github.com/jonasbpa/orca-messenger-relay/commit/ec1bb03a56cbce782a9e6516f3fc3654a29babaf))
+
+
+### Documentation
+
+* **plugin:** explain access, storage, network use and removal to users ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+
+
+### Dependencies
+
+* update baileys to 7.2.1, rustls to 0.23.49, serde to 1.0.230 and tokio to 1.54.2 ([9de7b30](https://github.com/jonasbpa/orca-messenger-relay/commit/9de7b30eb2480e2778c3f883fd21f490c839a113))
+
 ## [0.2.1](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.2.0...v0.2.1) (2026-12-09)
 
 

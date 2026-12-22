@@ -15,7 +15,7 @@ import {
 } from './mapping.js';
 import { codes, invalid, log, notConnected, notFound, RpcError, tooLarge, unsupported } from './rpc.js';
 
-export const VERSION = '0.2.1'; // x-release-please-version
+export const VERSION = '0.3.0'; // x-release-please-version
 const PROTOCOL = '1.3';
 
 export const capabilities = () => ({
