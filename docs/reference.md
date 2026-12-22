@@ -49,7 +49,7 @@ Allowed messages are POSTed to the webhook URL with `content-type: application/j
 }
 ```
 
-**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram, the whatsmeow connector and the built-in whatsapp-rust connector; Baileys drops group messages):
+**Groups.** A connector's `groups` setting lets the bot take part in group chats (Telegram and the three WhatsApp connectors):
 
 | Setting | Values | Meaning |
 | --- | --- | --- |
@@ -179,6 +179,10 @@ What each channel supports depends on its connector (`GET /v1/status` lists the 
 | Edit / delete own messages | yes / yes | yes / yes |
 | Owner's edits / deletes reach the bot | edits | edits and deletes |
 | Stickers, locations, contacts (both ways) | yes | yes |
+| Groups: mentions or every message, allowed groups and senders, leaving | yes | yes |
+| Video in | no | no |
+
+In a WhatsApp group, a reply or a reaction needs the author of the message it is about. The connectors remember those of the last 2000 group messages since they started: a reply to an older one goes out without the quote, and a reaction to it fails with `400`.
 
 Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until something is sent to that chat, or for at most 2 minutes. On WhatsApp it is a single "composing" presence.
 
@@ -194,7 +198,7 @@ Typing on Telegram stays on (refreshed every 4.5 s) until `on: false`, until som
 
 ## Connector settings (the Orca plugin)
 
-The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channels through two endpoints. They take only the admin token, and only when `api.admin_token` (`RELAY_ADMIN_TOKEN`) is set: the bot's API token can never change who may talk to it.
+The [Orca plugin](../orca-plugin/README.md) reads and changes the relay's channels through these endpoints. They take only the admin token, and only when `api.admin_token` (`RELAY_ADMIN_TOKEN`) is set: the bot's API token can never change who may talk to it.
 
 `GET /v1/connectors` lists every connector in the configuration, disabled ones included:
 
@@ -239,9 +243,12 @@ The built-in Telegram connector also tries to look up an existing allowed privat
 `PUT /v1/connectors/{id}` changes a connector, or adds one when no connector has that ID. Every field is optional and what is left out stays:
 
 - `preset` (needed to add one, unless `channel` and `command` are given): `telegram` (built in), `whatsmeow` (the external connector, command `whatsmeow-connector`) or `whatsapp-rust` (built in, experimental). A connector's kind and command cannot change.
-- `channel` and `command` (instead of `preset`): add a connector of your own, an external connector with that channel (lowercase letters, digits, `-`, `_`) run by that command line (program, then arguments). Only with the session token of the [discovery file](#the-discovery-file), which only programs of the relay's own user on its machine can read: the admin token gets `400` for them, so a relay reached over a network never runs a program it was sent.
+- `review` and `channel` (instead of `preset`): add [a connector of your own](#connectors-of-your-own) after its review; `review` alone approves one again after it changed. Session token only.
+- `settings`: that connector's own settings by key, as its manifest declares them; `null` or `""` clears one. Session token only.
+- `channel` and `command` (instead of `preset`): add an external connector without a review, with that channel (lowercase letters, digits, `-`, `_`) run by that command line (program, then arguments). Only with the session token of the [discovery file](#the-discovery-file), which only programs of the relay's own user on its machine can read: the admin token gets `400` for them, so a relay reached over a network never runs a program it was sent.
 - `enabled`: `true` or `false`.
 - `allowed`: the whole list, Telegram user IDs (digits) or WhatsApp numbers (digits with the country code; spaces, `+`, `-` and brackets are dropped).
+- `addAllowed`, `removeAllowed`, `addGroups`, `removeGroups`: people or groups to add or take out, applied to the list as it is when the edit is written, so an invite used meanwhile is kept. With the whole list in the same edit, they apply to that list.
 - `token`: the Telegram bot token, which replaces the saved one.
 - `groups`, `allowedGroups` (the whole list) and `groupSenders`: see [Groups](#inbound-the-webhook).
 
@@ -253,11 +260,27 @@ The built-in Telegram connector also tries to look up an existing allowed privat
 
 `GET /v1/events` streams changes as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), one JSON object per `data:` line. Events include connector state (`{"type":"connector","id","state","detail","pairing","started"}`), webhook delivery (`{"type":"webhook","delivered","at"}`), group details (`{"type":"group","connector","id"}`), allowlisted contact details (`{"type":"contact","connector"}`), missed events (`{"type":"lagged","missed"}`), and shutdown (`{"type":"stopping","restart"}`). After a restart, a local relay has a new session token. A comment line every 15 s keeps the connection open.
 
+### Connectors of your own
+
+A connector folder describes itself in [`orca-connector.json`](connectors.md#the-manifest). These endpoints take only the session token of the [discovery file](#the-discovery-file), so only a program of the relay's own user on its machine can use them: not the bot's token, not the admin token, and not the bot's tools.
+
+| Endpoint | What it does |
+| --- | --- |
+| `POST /v1/custom/review` `{ path, args? }` | Looks at a folder or a program and starts nothing. `{ ok: true, review: { digest, manifest, folder, dir, command, needs, install }, suggest: { id, channel }, returning }`, or `{ ok: false, problem }`. `args` are for a program |
+| `POST /v1/custom/jobs` `{ kind, review }` | `kind` `install` runs the manifest's install command (up to 10 minutes); `check` starts the connector in conformance mode and runs the suite (up to 3 minutes). One at a time. `{ job }` |
+| `GET /v1/custom/jobs/{id}` | The job: `state` (`running`, `done`, `failed`, `cancelled`), `problem`, the last lines of `output` (untrusted), and for a check how many `checks` ran and which `failed` |
+| `DELETE /v1/custom/jobs/{id}` | Stops it and the programs it started |
+| `PUT /v1/connectors/{id}` `{ review, channel }` | Adds the connector the owner approved |
+
+`review.digest` covers the manifest, the folder, the resolved command and the connector's own files the command names (not the runtime, so a Node.js update does not ask again). The digest is checked again before every install, check and start. When something changed the connector does not run and its `problem` is `needsReview`, until a new `review` is approved. The program is resolved to a full path when it is approved, that file is what runs, and arguments are never put through a shell.
+
+`problem` is `{ code, message, detail? }`: `message` is the relay's own, `detail` what the connector wrote (untrusted). Codes: `manifest`, `missingProgram`, `missingRuntime`, `missingFolder`, `dependencies`, `install`, `timeout`, `cancelled`, `protocol`, `crashed`, `conformance`, `settings` (a required one is missing), `needsReview`, `sameAccount` (another connector is linked to the same account, so this one stopped: both would answer). `GET /v1/connectors` reports it per connector, together with `custom`: what the manifest says, `value` or (for a secret) `set` of each setting, and, only for the local session, the folder and command. A connector of your own follows the same file rules as the others ([Send](#outbound-the-api)).
+
 ### Requests and invites
 
 A connector that advertises `strangers` (protocol 1.2) tells the relay about people it does not forward (senders not in `allowed`) and groups it drops; the relay also notes the groups of group messages it does not allow. None of it reaches the bot: each becomes a request in `GET /v1/connectors` (`requests`: `kind` `person` or `group`, `id`, `name`, `username`, `preview` (the start of the latest message, at most 120 characters, untrusted), `firstSeen`, `lastSeen`, `count`, `ignored`, `left`). The owner allows one by adding it to `allowed` or `allowedGroups`, or ignores it. Requests are capped (100 per connector, 30 new an hour), so nobody can fill the disk.
 
-An invite (`POST /v1/connectors/{id}/invites`) is a one-time code that lets its holder in. On Telegram, open `t.me/<bot>?start=<code>` and press Start. On WhatsApp, open the `wa.me/<number>` link and send its prefilled `Invite code: <code>` message. If the paired number is unavailable, send the bare code to the bot's WhatsApp number. The relay adds the sender to `allowed` in `relay.toml`, answers with a welcome and restarts. Codes expire after 24 hours by default, and at most 20 can be open. The relay stores only the SHA-256 hash of each code.
+An invite (`POST /v1/connectors/{id}/invites`) is a one-time code that lets its holder in. On Telegram, open `t.me/<bot>?start=<code>` and press Start. On WhatsApp, open the `wa.me/<number>` link and send its prefilled `Invite code: <code>` message. If the paired number is unavailable, send the bare code to the bot's WhatsApp number. The relay adds the sender to `allowed` in `relay.toml` and answers with a welcome. Codes expire after 24 hours by default, and at most 20 can be open. The relay stores only the SHA-256 hash of each code.
 
 **Auto-leave.** With `autoLeave = true`, connectors that advertise `leaveGroups` leave unallowed groups 10 minutes after the relay first sees the group. Configurations without `autoLeave` leave group membership alone. The panel enables it for new Telegram and WhatsApp connectors it creates. Use the connector settings or `PUT /v1/connectors/{id}` to change `autoLeave` or the grace period (`autoLeaveMinutes`). If the grace period expires while the connector is offline, the relay waits for it to reconnect.
 
@@ -271,7 +294,7 @@ Delivery is at least once, not exactly once: a relay that stops after the webhoo
 
 While it runs, `orca-relay run` writes `relay-<port>.json` into `instances` of the user data folder (`orca-relay paths` prints it; `ORCA_RELAY_DISCOVERY_DIR` moves it; `--no-discovery` writes none) with `version`, `pid`, `url`, `token`, `botName`, `orcaBotId`, `configFile`, `stateDir` and `startedAt`. `token` is made at each start and opens every endpoint; the file is private to the user (as `relay.toml` is) and removed when the relay stops. The Orca plugin and `orca-relay mcp` find relays there, so nothing is typed.
 
-The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting: true }`; then it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value, or a change the relay would refuse at start (two enabled connectors for one channel, a Telegram connector without a token), is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml` or a restart already under way is a `409`. Error messages never repeat a submitted value.
+The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting }`. A connector edit is applied while the relay runs (`restarting: false`): only the connector it touches starts again, commands for it wait meanwhile, and the others keep their connection. For a relay-wide setting (`restarting: true`) it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value, or a change the relay would refuse at start (two enabled connectors for one channel, a Telegram connector without a token), is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml` or a restart already under way is a `409`. Error messages never repeat a submitted value.
 
 ## History
 

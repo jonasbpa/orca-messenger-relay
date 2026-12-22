@@ -85,7 +85,7 @@ orca plugin install jonasbpa/orca-messenger-relay
 
 ## Features
 
-- **Groups:** optional, per channel: the bot takes part in the groups you allow, on every message or only when mentioned or replied to (Telegram and the whatsmeow connector).
+- **Groups:** optional, per channel: the bot takes part in the groups you allow, on every message or only when mentioned or replied to (Telegram and WhatsApp).
 - **Telegram:** private chats with allowed users, inline-button questions with a recommended option and "answer all", native polls and forced replies.
 - **WhatsApp:** a linked secondary number, paired with a QR code or a pairing code from `orca-relay pair`.
 - **Files and more:** photos, documents, audio, stickers, locations, contacts, replies, reactions, typing, edits and deletes, where the platform allows. Anything a connector cannot do fails with a clear `unsupported` error. [What each channel supports](docs/reference.md#outbound-the-api)
@@ -93,7 +93,7 @@ orca plugin install jonasbpa/orca-messenger-relay
 - **Quotes:** the webhook says what you replied to, from the platform or from the relay's own history.
 - **Voice notes:** optional local transcription with ffmpeg and whisper.cpp, echoed back to you.
 - **Durable:** every accepted message waits in SQLite until its batch is done and is replayed after a crash. Webhook delivery retries with backoff, and you are told when the bot did not get a message.
-- **Pluggable:** platforms are connectors, built in or external in any language over JSON-RPC on stdio. [Writing a connector](docs/connectors.md)
+- **Pluggable:** another messenger is a small program in any language: choose its folder in the Orca panel, see what it runs, and connect. [Write your own connector](docs/connectors.md)
 
 ## Connectors
 
@@ -101,7 +101,7 @@ orca plugin install jonasbpa/orca-messenger-relay
 | --- | --- | --- |
 | `telegram` | Telegram Bot API | Built in |
 | [`whatsmeow`](connectors/whatsmeow/README.md) | WhatsApp, recommended | Go program in the release archives |
-| [`baileys`](connectors/baileys/README.md) | WhatsApp, example connector | Node program, source in the releases |
+| [`baileys`](connectors/baileys/README.md) | WhatsApp, the example for a connector of your own | Node program, source in the releases |
 | `whatsapp-rust` | WhatsApp, experimental | Built into the release binaries |
 
 ## Security

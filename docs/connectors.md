@@ -1,26 +1,67 @@
-# Writing a connector
+# Write your own connector
 
-A connector links the relay to one messaging platform. The relay keeps everything platform-neutral (allowlists, dedupe, debounce, quotes, history, transcription, questions, webhook delivery); a connector only translates between the platform and the [protocol](connector-protocol.md). Adding one needs no change to the relay core, the webhook or the API.
+A connector links the relay to one messenger. The relay keeps everything that is the same everywhere (who may talk, batching, quotes, history, transcription, the webhook, the API); a connector only translates between the messenger and the [protocol](connector-protocol.md). It is a program in any language that the relay starts and talks to over stdin and stdout. It never opens a port, and the relay needs no change.
 
-There are two ways to write one.
+## From the example to the panel
 
-## External connector (any language)
-
-A program the relay starts as a child process and talks to over stdio (JSON-RPC 2.0, one JSON object per line). It never opens a port.
-
-1. Read [connector-protocol.md](connector-protocol.md); the [JSON Schema](../schema/v1/) is the reference for every message. The Go ([`connectors/whatsmeow`](../connectors/whatsmeow)) and Node ([`connectors/baileys`](../connectors/baileys)) connectors are complete examples, each a few hundred lines: an RPC codec, a pure mapping from platform messages to `inbound`, the commands, and the conformance fixtures.
-2. Answer `initialize` with your capabilities. Advertise only what works; anything else must answer `unsupported`.
-3. Send `inbound` for allowed private messages and acknowledge them on the platform (read receipt, offset) only after the relay answered `{"accepted": true}`.
-4. Implement conformance mode (`"conformance": true` or `RELAY_CONFORMANCE=1`): no network, made-up IDs, and `test.simulateInbound` running platform-native fixtures through your real mapping code.
-5. Run the suite until it passes:
+1. **Look at one that works.** [`connectors/baileys`](../connectors/baileys) is a complete WhatsApp connector, groups included. Its [README](../connectors/baileys/README.md#how-it-is-built) says what each file does; start with `src/connector.js`.
+2. **Copy a starting point.** [`connectors/template`](../connectors/template) is the smallest one: an invented channel whose messages are text files in a folder. Each release has it as `orca-relay-connector-template-<version>.tar.gz`. In JavaScript, keep `src/protocol.js` as it is and replace `src/hangar.js`, the messenger's side.
+3. **Describe it** in `orca-connector.json` ([below](#the-manifest)): the name, the command and the settings. The panel builds the connector's page from it.
+4. **Say what it can do.** `initialize` answers with your capabilities. List only what works and answer `unsupported` to the rest; the panel shows groups, login and requests only to connectors that have them.
+5. **Check it**, until nothing fails:
 
    ```sh
-   orca-relay conformance --allowed <a sender id your fixtures use> -- <your command and arguments>
+   orca-relay conformance --folder path/to/my-connector
    ```
 
-6. Put it under `connectors/<name>/` with a README (build, settings, capabilities, the platform's terms of service and the license of the libraries it uses), and add its build and conformance run to `.github/workflows/ci.yml` (`connectors` job) and, for releases, to `.github/workflows/binaries.yml`.
+   The suite starts your program in conformance mode: no network, made-up message IDs, and `test.simulateInbound` running sample messages of your messenger through your real mapping code (`src/fake.js` in both examples).
+6. **Add it in Orca.** In the Messenger Relay panel of a relay on this computer, open **Custom** and press **Choose folder**. Nothing has run yet: the panel shows the name, the exact command and what is missing. Install the dependencies if it has any, tick that you trust it and press **Check and connect**. The panel runs the same checks, connects, and shows your login (a QR code or a code), settings, people and groups.
 
-Users configure it like this:
+While you work on it, turn the connector off and on to load your changes. When the manifest, the command, or a file the command names changes, the panel asks you to look at it again first.
+
+## The manifest
+
+`orca-connector.json`, in the connector's folder. The [JSON Schema](../schema/v1/connector-manifest.json) has every field.
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/jonasbpa/orca-messenger-relay/main/schema/v1/connector-manifest.json",
+  "manifestVersion": 1,
+  "id": "paper-planes",
+  "name": "Paper Planes",
+  "channel": "paper-planes",
+  "command": ["node", "src/main.js"],
+  "settings": [{ "key": "passphrase", "label": "Passphrase", "type": "secret", "required": true }]
+}
+```
+
+| Field | What it does |
+| --- | --- |
+| `id`, `channel` | Suggestions: the connector's ID and the name bots use for the channel. The owner can change the channel |
+| `name`, `description`, `version`, `homepage` | Shown to the owner |
+| `icon` | `path`: SVG path data on a 24 by 24 grid, `color`: `#rrggbb`, `filled`. Draw your own; do not use a messenger's logo |
+| `command` | The program, then its arguments, one item each. It is never run through a shell. The program is a name on PATH (`node`) or a file in the folder (`./my-connector`; on Windows `.exe` is found too) |
+| `requires` | Programs it needs, each with `name`, `command`, `versionArgs`, `min` and `url` |
+| `install` | `command` installs the dependencies, `creates` is what it makes (`node_modules`). Prefer an exact version and a lockfile |
+| `loginSteps` | What to do with the QR code or the code, up to 6 steps |
+| `people`, `groups` | How the messenger names a person and a group: `label`, `hint`, `placeholder`, and `format`: `text` or `digits` |
+| `settings` | Your own settings, passed in `initialize`. `type`: `text`, `secret`, `number`, `switch`, `choice` (with `options`), `file` or `folder`; also `hint`, `placeholder`, `required`, `default` |
+| `check.sender` | The made-up sender your sample messages come from |
+
+Texts are plain, short and on one line. Paths may not leave the folder, links included. Never put a secret in the manifest: declare a `secret` setting, which the relay stores and never shows again. `allowed`, `groups`, `allowedGroups`, `groupSenders`, `autoLeave` and `autoLeaveMinutes` are the relay's own; you receive the first four without declaring them.
+
+## Rules that keep it safe
+
+- Write only JSON-RPC to stdout, up to 16 MiB per line. Logs go to stderr, which the relay copies into its log: never log codes or secrets.
+- Acknowledge a message to the messenger (a read receipt, an offset) only after the relay answered `{"accepted": true}`, or it can be lost.
+- Do not forward senders outside `allowed`, groups while `groups` is off, broadcasts or your own messages. Tell the relay about unknown people and groups with `stranger`, so the owner can allow them.
+- With groups on, forward every group message with `group` and `mentioned`; the relay applies the owner's settings. Check them yourself before you download media.
+- Keep files you receive in `inboxDir`, and your login and caches in `stateDir`.
+- Exit when stdin closes, and within 5 seconds of `shutdown`. The relay restarts a connector that ends by itself (after 1 s, doubling to 60 s).
+
+A connector runs with the access of the relay's user on that computer and receives its own settings, secrets included. Add only ones you trust.
+
+## Without the panel
 
 ```toml
 [[connector]]
@@ -28,11 +69,13 @@ id = "signal"
 kind = "external"
 channel = "signal"                         # the webhook's `channel`
 command = ["signal-connector", "--flag"]   # next to orca-relay, on PATH, or a path (relative to this file's folder)
-[connector.settings]                       # passed verbatim in initialize
+[connector.settings]                       # passed as they are in initialize
 allowed = ["+15551234567"]
 ```
 
-An external connector runs under the same OS account as the relay and receives its settings (secrets included): users must trust it like the relay itself. Lines on stdout are limited to 16 MiB. Rules that keep the relay safe: write only JSON-RPC on stdout (logs go to stderr, which the relay copies into its log, so never log pairing codes or secrets there); write received media only inside the `inboxDir` you were given; drop groups, broadcasts, your own echoes and senders outside `settings.allowed` (with protocol 1.2, tell the relay about such senders and groups with `stranger` instead of forwarding them); exit on EOF on stdin and within 5 seconds of `shutdown`. The relay restarts a connector that exits (1 s doubling to 60 s).
+A command written here by hand is run as it is, without a review. A program without a manifest works too: in the panel press **Choose program**; it then has no page of settings of its own.
+
+To add a connector to this repository, put it under `connectors/<name>/` with a README (settings, capabilities, the messenger's terms of service, the licenses it uses) and add its tests and conformance run to `.github/workflows/ci.yml`.
 
 ## Built-in connector (Rust)
 

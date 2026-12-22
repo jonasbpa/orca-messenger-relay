@@ -31,13 +31,15 @@ cargo run -q -p orca-relay -- schema --out schema/v1 --check
 # connectors
 (cd connectors/whatsmeow && gofmt -l . && go vet ./... && go test ./... && go build -o whatsmeow-connector .)
 (cd connectors/baileys && corepack pnpm install && corepack pnpm test)
+(cd connectors/template && node --test test/*.test.js)
 
 # conformance, every connector
 cargo build -p orca-relay --features whatsapp-rust
 ./target/debug/orca-relay conformance --builtin telegram --allowed 100001
 ./target/debug/orca-relay conformance --builtin whatsapp-rust --allowed 15551234567
 ./target/debug/orca-relay conformance --allowed 15551234567 -- connectors/whatsmeow/whatsmeow-connector
-./target/debug/orca-relay conformance --allowed 15551234567 -- node connectors/baileys/src/main.js
+./target/debug/orca-relay conformance --folder connectors/baileys
+./target/debug/orca-relay conformance --folder connectors/template
 ```
 
 Try a change against a running relay with explicit settings and another port, never with the real Telegram token of a relay that is running: two pollers steal each other's updates. Tests use fakes (a fake Orca webhook, a fake Bot API, connectors in conformance mode); keep it that way.

@@ -1,8 +1,8 @@
 //! Connector settings through the API: `GET /v1/connectors` lists them (no secret ever goes out,
 //! only whether one is set) and `PUT /v1/connectors/{id}` adds or changes one. This is what the
 //! Orca plugin panel uses. An edit is written to `relay.toml` in place (comments and layout
-//! kept), checked the way the relay loads its configuration, and then the relay restarts its
-//! connectors with the new file.
+//! kept), checked the way the relay loads its configuration, and then only the
+//! connector it touches starts again (`connectors.rs`).
 //!
 //! The endpoints are deliberately narrow: a new connector comes from a fixed preset, and only
 //! `enabled`, the allowlist, groups and the Telegram bot token can change. A connector of your

@@ -292,6 +292,45 @@ async fn a_missing_required_setting_is_asked_for_by_its_label() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_restricted_relay_limits_the_files_of_a_custom_connector_too() {
+    if !node() {
+        return;
+    }
+    let mut p = start("files").await;
+    p.stop().await;
+    // The template sends no files: this copy says it does and answers with the path it got.
+    let main = p.folder.join("src/connector.js");
+    let code = std::fs::read_to_string(&main).unwrap();
+    let code = code
+        .replacen("strangers: true", "strangers: true, files: { maxBytes: 1000, document: true }", 1)
+        .replacen("case 'send.file':", "", 1)
+        .replacen(
+            "case 'send.text':",
+            "case 'send.file': return { messageId: params.name };\n case 'send.text':",
+            1,
+        );
+    std::fs::write(&main, code).unwrap();
+    let toml = p.dir.join("relay.toml");
+    let outbox = p.dir.join("outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let limits = format!("[api]\nrestrict_files = true\nsend_dirs = [{}]", json!(outbox));
+    std::fs::write(&toml, text.replacen("[api]", &limits, 1)).unwrap();
+    p.run().await;
+    p.add("paper-planes", "paper-planes").await;
+    std::fs::write(outbox.join("report.pdf"), "x").unwrap();
+    std::fs::write(p.dir.join("private.pdf"), "x").unwrap();
+    let send = |path: PathBuf| json!({"channel": "paper-planes", "chatId": "amelia", "files": [path]});
+    let (status, v) = p.call("POST", "/v1/send", send(outbox.join("report.pdf"))).await;
+    assert_eq!((status, v["messageId"].as_str()), (200, Some("report.pdf")), "{v}");
+    let (status, v) = p.call("POST", "/v1/send", send(p.dir.join("private.pdf"))).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("not allowed"), "{v}");
+    p.stop().await;
+    let _ = std::fs::remove_dir_all(&p.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_changed_connector_waits_for_a_new_review() {
     if !node() {
         return;
