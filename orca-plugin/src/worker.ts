@@ -68,6 +68,8 @@ const REMOTE = 'links'
 const MANAGED = 'managed'
 type RemoteLink = { url: string; id?: string }
 const tokenKey = (botId: string, link: RemoteLink) => link.id ? `admin-link:${link.id}` : `admin-token:${botId}`
+/** Storage: removing the downloaded programs was started and has not finished. */
+const REMOVING_PROGRAM = 'removingProgram'
 const STATUS_ITEM = 'relay'
 
 type Focus = { kind: 'bot'; bot: Bot; home: string } | { kind: 'none' } | { kind: 'unknown'; reason: string }
@@ -237,13 +239,14 @@ class Relays {
     const binary = managed?.binary ?? await findBinary(deps.sys)
     const found = managed?.binaryVersion ?? (binary ? await binaryVersion(deps.sys, binary) : null)
     const version = await pluginVersion()
+    const own = await ownPrograms(deps.sys)
     return {
       binary,
       binaryVersion: found,
       version,
       updateAvailable: !!found && olderVersion(found, version),
       canInstall: supportsPanelRelease(version) && releaseTarget(deps.sys.platform, deps.sys.arch) !== null,
-      own: await ownPrograms(deps.sys),
+      own: { ...own, installed: own.installed || (await this.orca.storage.get(REMOVING_PROGRAM)) === true },
       candidates: live.filter((i) => !i.orcaBotId).map((i) => ({ url: i.url, botName: i.botName, version: i.version }))
     }
   }
@@ -820,7 +823,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (Object.keys(await relays.managed()).length || (await instances(deps.sys)).length) {
         throw new RelayError('Remove or stop the relays on this computer first: they run this program.', 'conflict')
       }
-      await removePrograms(deps.sys)
+      // Until it is done the panel keeps offering it, also with half of the programs gone.
+      await orca.storage.set(REMOVING_PROGRAM, true)
+      await removePrograms(deps.sys).finally(() => relays.notify())
+      await orca.storage.set(REMOVING_PROGRAM, false)
       relays.notify()
       return relays.viewFor(bot)
     })

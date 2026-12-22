@@ -900,3 +900,91 @@ test('invites and requests go to the bot relay', async () => {
     { kind: 'group', id: '-100', forget: true }
   ])
 })
+
+const BIN = '/home/u/.local/share/orca-relay/bin'
+
+/** The program folder is in use: what holds it lets go when `held.by` is cleared. */
+function hold(sys: FakeSys, file: string) {
+  const held = { by: file as string | null, tries: 0 }
+  const remove = sys.remove
+  sys.remove = async (path) => {
+    if (held.by?.startsWith(path)) {
+      held.tries++
+      throw Object.assign(new Error('EBUSY'), { code: 'EBUSY', path: held.by })
+    }
+    await remove(path)
+  }
+  return held
+}
+
+test('a program in use stays reachable: nothing else changes, the message says what to close, and again finishes', async () => {
+  const { sys } = setUp()
+  const link = '/home/u/.local/bin/orca-relay'
+  sys.files.set(`${BIN}/orca-relay`, 'binary')
+  sys.files.set(link, 'link')
+  sys.realPath = async (p) => p === link ? `${BIN}/orca-relay` : p
+  const held = hold(sys, `${BIN}/orca-relay`)
+  const worker = await mount(host('bot'))
+  const remove = () => worker.request('relay.removeProgram', { botId: BOT.id })
+  await assert.rejects(remove(), /orca-relay is in use.*Close the open chats of your bots.*Remove orca-relay again/)
+  assert.ok(held.tries > 1 && sys.files.has(link))
+  // Even with only a part of it left, the panel offers to finish.
+  sys.files.delete(`${BIN}/orca-relay`)
+  const half = await worker.request('relay.view')
+  assert.ok(half.focus === 'bot' && half.setup.own.installed)
+  held.by = null
+  const done = await remove()
+  assert.ok(done.focus === 'bot' && !done.setup.own.installed && !sys.files.has(link))
+})
+
+test('a link whose program is already gone is still ours to remove, and no other is', async () => {
+  for (const [target, ours] of [[`${BIN}/orca-relay`, true], ['/opt/relay/orca-relay', false]] as const) {
+    const { sys } = setUp()
+    const link = '/home/u/.local/bin/orca-relay'
+    sys.files.set(link, 'link')
+    sys.realPath = async (p) => {
+      if (p === link || p === BIN) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return p
+    }
+    sys.answers.set('readlink', { code: 0, stdout: `${target}\n`, stderr: '' })
+    await removePrograms(sys)
+    assert.equal(sys.files.has(link), !ours)
+  }
+})
+
+test('on Windows the user PATH changes only once the program is gone, and a failure there can be tried again', async () => {
+  const { sys } = setUp()
+  sys.platform = 'win32'
+  sys.home = 'C:\\Users\\u'
+  sys.env.LOCALAPPDATA = 'C:\\Users\\u\\AppData\\Local'
+  sys.env.APPDATA = 'C:\\Users\\u\\AppData\\Roaming'
+  const program = 'C:/Users/u/AppData/Local/orca-relay/bin/orca-relay.exe'
+  sys.files.set(program, 'binary')
+  const remove = sys.remove
+  let busy = true
+  sys.remove = async (path) => {
+    if (busy) throw Object.assign(new Error('EPERM'), { code: 'EPERM', path: program })
+    await remove(path)
+  }
+  // Every program run here is recorded, none is started.
+  const path = { fails: true, runs: 0 }
+  const run = sys.run
+  sys.run = async (name, ...rest) => {
+    if (name !== 'powershell') return run(name, ...rest)
+    assert.ok(!sys.files.has(program), 'PATH is changed before the program is gone')
+    path.runs++
+    return { code: path.fails ? 1 : 0, stdout: '', stderr: '' }
+  }
+  const worker = await mount(host('bot'))
+  const again = () => worker.request('relay.removeProgram', { botId: BOT.id })
+  await assert.rejects(again(), /orca-relay\.exe is in use.*Your PATH was not changed yet/)
+  assert.equal(path.runs, 0)
+  busy = false
+  await assert.rejects(again(), /programs are gone.*user PATH.*Remove orca-relay again/)
+  const left = await worker.request('relay.view')
+  assert.ok(left.focus === 'bot' && left.setup.own.installed && !left.setup.binary)
+  path.fails = false
+  const done = await again()
+  assert.ok(done.focus === 'bot' && !done.setup.own.installed)
+  assert.equal(path.runs, 2)
+})

@@ -30,8 +30,9 @@ export type Removal = {
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err)).trim().replace(/[.!]?$/, '.')
 
-/** Deletes a folder; a program that is just ending can hold it for a moment (Windows). */
-async function removeFolder(sys: Sys, folder: string): Promise<void> {
+/** Deletes a folder; a program that is just ending can hold it for a moment (Windows). `close` says
+ *  what the owner can close when it stays in use. */
+export async function removeFolder(sys: Sys, folder: string, close = 'Close what uses it, such as an open chat of this bot, then try again.'): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       await sys.remove(folder)
@@ -44,7 +45,7 @@ async function removeFolder(sys: Sys, folder: string): Promise<void> {
         continue
       }
       const name = path && path !== folder ? pathsOf(sys).basename(path) : 'the folder'
-      throw new RelayError(`${name} is in use or protected (${code}). Close what uses it, such as an open chat of this bot, then try again.`, 'conflict')
+      throw new RelayError(`${name} is in use or protected (${code}). ${close}`, 'conflict')
     }
   }
 }

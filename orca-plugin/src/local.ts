@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Bot, RelayMode } from './protocol'
 import { olderVersion, RelayError } from './relay'
+import { removeFolder } from './removal'
 import { numericLoopback, pathsOf, relayPaths, type Child, type Sys } from './system'
 
 const REPO = 'jonasbpa/orca-messenger-relay'
@@ -373,18 +374,34 @@ export async function ownPrograms(sys: Sys): Promise<{ folder: string; path: str
   }
 }
 
-/** Undoes Install: the PATH entry or link, when it is ours, then the program folder. */
+/**
+ * Undoes Install: the program folder first, then the PATH entry or link, when it is ours. Until the
+ * programs are gone nothing else changes, and doing it again goes on from there.
+ */
 export async function removePrograms(sys: Sys): Promise<void> {
   const { folder } = await ownPrograms(sys)
-  if (sys.platform === 'win32') await editUserPath(sys, null)
-  else if (await linkIsOurs(sys)) await sys.remove(localLink(sys))
-  await sys.remove(folder)
+  const linked = sys.platform !== 'win32' && (await linkIsOurs(sys))
+  try {
+    await removeFolder(sys, folder,
+      'Close the open chats of your bots, which run orca-relay as their tool, and any relay you started yourself.')
+  } catch (err) {
+    throw new RelayError(`Could not remove orca-relay: ${err instanceof Error ? err.message : String(err)} ` +
+      `Then press Remove orca-relay again to finish. ${sys.platform === 'win32' ? 'Your PATH' : 'The link to it'} was not changed yet.`, 'conflict')
+  }
+  try {
+    if (sys.platform === 'win32') await editUserPath(sys, null)
+    else if (linked) await sys.remove(localLink(sys))
+  } catch {
+    throw new RelayError(`The programs are gone, but ${sys.platform === 'win32' ? 'their entry in your user PATH' : `the link ${localLink(sys)}`} ` +
+      'could not be removed. Press Remove orca-relay again to finish.', 'conflict')
+  }
 }
 
 const localLink = (sys: Sys) => pathsOf(sys).join(sys.home, '.local', 'bin', 'orca-relay')
 
 async function linkIsOurs(sys: Sys): Promise<boolean> {
-  const target = await sys.realPath(localLink(sys)).catch(() => '')
+  // A link to a program that is gone has no real path, but still says where it led.
+  const target = await sys.realPath(localLink(sys)).catch(async () => (await sys.run('readlink', [localLink(sys)], 5000)).stdout.trim())
   const bin = await sys.realPath(relayPaths(sys).binDir).catch(() => relayPaths(sys).binDir)
   return target.startsWith(pathsOf(sys).join(bin, '/'))
 }
@@ -413,7 +430,8 @@ async function editUserPath(sys: Sys, dir: string | null): Promise<void> {
   const script = dir === null
     ? `${read}if ($p) { ${keep}${write('$keep')} }`
     : `${read}$d = ${literal(dir)}; if (-not (($p -split ';') -contains $d)) { ${keep}${write('($keep + $d)')} }`
-  await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
+  const r = await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
+  if (r.code !== 0 && dir === null) throw new RelayError('Could not change the user PATH.')
 }
 
 /** A service instance name for a bot: lowercase letters, digits and -. */

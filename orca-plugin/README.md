@@ -26,6 +26,7 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
 - **Telegram**: paste a token from @BotFather (Telegram checks it at once), add the user IDs that may talk, and groups.
 - **Custom**: connectors of your own ([how to write one](../docs/connectors.md)). Press **Choose folder** (or **Choose program**), read what it is and the exact command, install its dependencies if it has any, tick that you trust it and press **Check and connect**. Nothing runs before that, and the panel asks again when the command, the manifest or the connector's program changed. The page shows what the connector says it has: a login, its own settings, people, groups. Only a relay on this computer takes one; for a relay on another machine these connectors are read only here, apart from who may talk and groups.
 - **Service**: start or stop the relay, switch how it runs (same relay, same configuration), update orca-relay, unlink a relay this panel did not set up.
+  - **Remove orca-relay…** appears once no relay runs or is set up on this computer.
 - **Settings**: the webhook (required), relay-wide behavior, and removing the relay.
   - **The webhook is required**: it is how messages reach the bot. Until it is set, the relay keeps what it receives in its database and delivers it once it is; Home, the channel tabs and the status bar say so.
   - **Copy prompt** copies a prompt to paste into the bot's chat: the bot makes its webhook "Messenger inbox" there (it makes no second one), and Orca shows the automation's card with **Copy URL** in that chat. The plugin never makes an automation itself.
@@ -97,7 +98,7 @@ Linux follows `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. Messages and received files
 Uninstalling the plugin alone leaves relays that start at logon running. In this order:
 
 1. For each bot, **Settings › Remove relay from <bot>**: stops the relay and deletes its service, settings, data and the bot's `orca-relay` tool. Remove the linked device on your phone too (WhatsApp › **Linked devices**).
-2. **Service › Remove orca-relay…**: deletes the installed program and undoes the `PATH` entry or link.
+2. **Service › Remove orca-relay…**: deletes the installed program, then undoes the `PATH` entry or link. A program in use is named with what to close, such as the open chats of your bots; press it again to finish.
 3. Uninstall the plugin in Orca.
 
 ## How a change is applied

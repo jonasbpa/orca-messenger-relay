@@ -1056,21 +1056,23 @@ function ConfirmRemove() {
 function Program({ v }: { v: Linked | Unlinked }) {
   const s = useStore()
   const { setup } = v
-  if (!setup.binary) return null
+  // Half removed, it still offers to finish.
+  const removable = !v.link && setup.own.installed
+  if (!setup.binary && !removable) return null
   return (
     <Card title="orca-relay program" icon="terminal">
       <Facts
         items={[
           {
             label: 'Installed',
-            value: setup.binaryVersion ? `v${setup.binaryVersion}` : 'too old',
+            value: setup.binaryVersion ? `v${setup.binaryVersion}` : setup.binary ? 'too old' : 'partly removed',
             tone: setup.binaryVersion && !setup.updateAvailable ? 'ok' : 'warn'
           },
           { label: 'Panel version', value: `v${setup.version}` },
-          { label: 'Path', value: <span class="mono small">{setup.binary}</span> }
+          { label: 'Path', value: <span class="mono small">{setup.binary ?? setup.own.folder}</span> }
         ]}
       />
-      {!v.link && setup.own.installed ? (
+      {removable ? (
         <div class="row" style={{ marginTop: '10px' }}>
           <Button icon="trash" variant="danger" busy="removeProgram" onClick={() => s.set({ confirmProgram: true })}>
             Remove orca-relay…
