@@ -112,6 +112,9 @@ test("a connector's own names, IDs and settings follow its manifest", () => {
   const digits = { label: 'Number', format: 'digits' as const }
   assert.deepEqual(checkPerson('planes', '+1 (555) 010', digits), { value: '1555010' })
   assert.ok('error' in checkPerson('planes', 'ana', digits))
+  // What the relay would refuse: no digit at all, or too many.
+  assert.ok('error' in checkPerson('planes', '+', digits))
+  assert.ok('error' in checkPerson('planes', '1'.repeat(41), digits))
   assert.deepEqual(checkPerson('planes', 'ana', { label: 'Pilot' }), { value: 'ana' })
   const number = { key: 'n', label: 'N', type: 'number' as const, required: true }
   assert.deepEqual(settingValue(number, ' 4 '), { value: 4 })

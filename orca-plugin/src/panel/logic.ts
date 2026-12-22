@@ -116,7 +116,7 @@ export function checkPerson(channel: string, raw: string, field?: IdField | null
 function checkField(t: string, field?: IdField | null): { value: string } | { error: string } {
   if (field?.format === 'digits') {
     const digits = t.replace(/\D/g, '')
-    return /^[\d\s()+.-]+$/.test(t) && digits.length <= 64 ? { value: digits } : { error: 'Digits only; spaces, + and dashes are fine.' }
+    return /^[\d\s()+.-]+$/.test(t) && digits.length > 0 && digits.length <= 40 ? { value: digits } : { error: 'Digits only; spaces, + and dashes are fine.' }
   }
   return t.length <= 64 && !/[\u0000-\u001f\u007f]/.test(t) ? { value: t } : { error: 'At most 64 printable characters.' }
 }
