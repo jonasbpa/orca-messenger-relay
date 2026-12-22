@@ -22,6 +22,20 @@ function stderrLogger(level = 'warn') {
   return logger;
 }
 
+/** The names useMultiFileAuthState gives its files: the login itself, then one file per key. */
+const LOGIN_FILE = new RegExp(
+  `^(creds|${[
+    'pre-key-\\d+',
+    '(session|identity-key)-\\d+(_\\d+)?\\.\\d+',
+    'sender-key-(memory-)?.+@.+',
+    'app-state-sync-key-.+',
+    'app-state-sync-version-[a-z_]+',
+    '(lid-mapping|device-list)-\\d+(_reverse)?',
+    'tctoken-(.+@.+|__index)',
+    'message-secret-.+',
+  ].join('|')})\\.json(\\.bak|\\.tmp)?$`,
+);
+
 export class WhatsApp {
   constructor(init) {
     // `stateDir` is this connector's own folder; the login lives there and nowhere else.
@@ -90,10 +104,10 @@ export class WhatsApp {
     setTimeout(() => void this.start(connector).catch((err) => log('error', err.message)), 3_000);
   }
 
-  /** Removes the files of the login, only ones Baileys wrote. */
+  /** Removes the files of the login. `authDir` may be a folder the owner shares with other things. */
   async forgetLogin() {
     const files = await readdir(this.authDir).catch(() => []);
-    for (const name of files.filter((f) => /^[\w.+@-]+\.json(\.bak|\.tmp)?$/.test(f))) {
+    for (const name of files.filter((f) => LOGIN_FILE.test(f))) {
       await rm(join(this.authDir, name), { force: true }).catch(() => undefined);
     }
   }
