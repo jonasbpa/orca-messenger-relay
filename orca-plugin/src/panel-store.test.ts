@@ -205,6 +205,8 @@ test('delivery: a test message, the webhook prompt, and the signing secret Orca 
   assert.ok(s.state.asked)
   assert.match(copied[0], /^Nova, this is me, your owner\./)
   assert.match(copied[0], /orca automations create --bot "Nova" --name "Messenger inbox"/)
+  // One run per webhook call: taps on one message share its messageId, never an eventId.
+  assert.match(copied[0], /--on "webhook\.call subject-from=body\.eventId"/)
   assert.match(copied[0], /do not make a second one/)
   // The secret comes from Orca's card: the prompt says where, and the panel never makes one.
   assert.match(copied[0], /Key and signing secret/)
