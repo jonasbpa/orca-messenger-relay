@@ -328,11 +328,11 @@ function SetupHome({ v }: { v: Unlinked }) {
             <Icon name="link" size={18} class="muted" />
             <div class="avatar avatar-lg">{initial(bot.name)}</div>
             <Icon name="link" size={18} class="muted" />
-            <Mark channel="custom" size={34} />
+            <Mark channel="telegram" size={34} />
           </div>
         }
         title={`Connect ${bot.name} to your phone`}
-        text="A relay brings WhatsApp messages (and those of your own connectors) to this bot and sends its answers back."
+        text="A relay brings WhatsApp and Telegram messages (and those of your own connectors) to this bot and sends its answers back."
       />
       <Steps
         steps={[
