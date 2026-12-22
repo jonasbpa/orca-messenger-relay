@@ -6,8 +6,9 @@
 import { createContext, type ComponentChildren } from 'preact'
 import { useContext, useEffect, useRef, useState } from 'preact/hooks'
 import { ICONS, MARKS } from './icons'
+import type { ManifestIcon } from '../protocol'
 import type { Health } from './logic'
-import type { Store } from './store'
+import type { SaveState, Store } from './store'
 
 export const StoreContext = createContext<Store | null>(null)
 
@@ -41,16 +42,20 @@ export function Icon({ name, size = 16, label, class: cls }: { name: string; siz
   )
 }
 
-/** A channel's mark: a round badge in its colour; `custom` for a connector of your own. */
-export function Mark({ channel, size = 20 }: { channel: string; size?: number }) {
-  const m = MARKS[channel] ?? MARKS.custom
+/** A channel's mark: a round badge in its colour; `custom` for a connector of your own, or the
+ *  icon that connector declares. */
+export function Mark({ channel, icon, size = 20 }: { channel: string; icon?: ManifestIcon | null; size?: number }) {
+  const own = icon ? { color: icon.color ?? MARKS.custom.color, glyph: icon.path, filled: !!icon.filled } : null
+  const m = own ?? MARKS[channel] ?? MARKS.custom
+  // A connector draws on the whole grid, so its icon shrinks to fit inside the badge.
+  const fit = own ? 'translate(12 12) scale(.6) translate(-12 -12)' : undefined
   return (
     <svg class="mark" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
       <circle cx={12} cy={12} r={12} fill={m.color} />
       {m.filled ? (
-        <path d={m.glyph} fill="#fff" />
+        <path d={m.glyph} transform={fit} fill="#fff" />
       ) : (
-        <path d={m.glyph} fill="none" stroke="#fff" stroke-width={1.8} stroke-linecap="round" stroke-linejoin="round" />
+        <path d={m.glyph} transform={fit} fill="none" stroke="#fff" stroke-width={own ? 2.4 : 1.8} stroke-linecap="round" stroke-linejoin="round" />
       )}
     </svg>
   )
@@ -591,8 +596,6 @@ export function Select<T extends string>({ label, value, options, onChange, disa
     </div>
   )
 }
-
-export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
 
 /** A small mark next to a field that saves by itself: saving, then "Saved" for a moment. */
 export function SavedMark({ state }: { state: SaveState }) {

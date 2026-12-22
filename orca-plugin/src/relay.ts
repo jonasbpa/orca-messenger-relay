@@ -1,5 +1,5 @@
 // The relay's admin API as the worker calls it. Pure apart from `fetch`, which tests replace.
-import type { ConnectorEdit, NewInvite, Pairing, RelayInfo, SettingsEdit, TokenCheck } from './protocol'
+import type { ConnectorEdit, Job, NewInvite, Pairing, Problem, RelayInfo, Review, ReviewAnswer, SettingsEdit, TokenCheck } from './protocol'
 
 export type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -56,7 +56,8 @@ async function call(
   base: string,
   token: string,
   path: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  problems = false
 ): Promise<unknown> {
   let res: Response
   try {
@@ -69,9 +70,9 @@ async function call(
   } catch {
     throw new RelayError(`The relay does not answer at ${base}. Is it running?`)
   }
-  let body: { ok?: boolean; error?: string } | null = null
+  let body: { ok?: boolean; error?: string; problem?: unknown } | null = null
   try {
-    body = (await res.json()) as { ok?: boolean; error?: string }
+    body = (await res.json()) as { ok?: boolean; error?: string; problem?: unknown }
   } catch {
     body = null
   }
@@ -81,6 +82,7 @@ async function call(
   if (res.status === 404) {
     throw new RelayError('This relay is too old for the panel: update orca-relay.', 'action_failed', 404)
   }
+  if (problems && res.ok && body?.problem) return body
   if (!res.ok || !body || body.ok === false) {
     const why = typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
     throw new RelayError(`The relay refused: ${why}`, res.status === 409 ? 'conflict' : 'action_failed')
@@ -92,20 +94,63 @@ export function connectors(fetchImpl: Fetch, base: string, token: string): Promi
   return call(fetchImpl, base, token, '/v1/connectors') as Promise<RelayInfo>
 }
 
+const put = (body: unknown, method = 'PUT'): RequestInit => ({
+  method,
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body)
+})
+
+/** Whether an edit restarted the whole relay: newer ones restart only the connector, if anything. */
+const restarting = (body: unknown) => (body as { restarting?: unknown }).restarting !== false
+
+/** Saves a connector; true when the relay restarts because of it. */
 export async function saveConnector(
   fetchImpl: Fetch,
   base: string,
   token: string,
   edit: Omit<ConnectorEdit, 'botId'>
-): Promise<void> {
-  const { id, custom, ...rest } = edit
-  // A connector of your own goes to the relay as its channel and command line.
-  const body = custom ? { ...rest, channel: custom.channel, command: custom.command } : rest
-  await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body)
-  })
+): Promise<boolean> {
+  const { id, ...body } = edit
+  const path = `/v1/connectors/${encodeURIComponent(id)}`
+  const { addAllowed, removeAllowed, addGroups, removeGroups, ...whole } = body
+  try {
+    return restarting(await call(fetchImpl, base, token, path, put(body)))
+  } catch (err) {
+    const lists = addAllowed || removeAllowed || addGroups || removeGroups
+    if (!lists || !(err instanceof RelayError) || !err.message.includes('unknown field')) throw err
+  }
+  // An older relay only takes whole lists: from what it has now.
+  const now = (await connectors(fetchImpl, base, token)).connectors.find((c) => c.id === id)
+  const merged = (list: string[], add: string[] = [], remove: string[] = []) => [
+    ...list.filter((x) => !remove.includes(x)),
+    ...add.filter((x) => !list.includes(x))
+  ]
+  if (addAllowed || removeAllowed) whole.allowed = merged(now?.allowed ?? [], addAllowed, removeAllowed)
+  if (addGroups || removeGroups) whole.allowedGroups = merged(now?.groups.allowed ?? [], addGroups, removeGroups)
+  return restarting(await call(fetchImpl, base, token, path, put(whole)))
+}
+
+/** What a connector folder or program would run. A folder that cannot be used is an answer, not an error. */
+export async function reviewConnector(fetchImpl: Fetch, base: string, token: string, path: string, args: string[]): Promise<ReviewAnswer> {
+  const body = (await call(fetchImpl, base, token, '/v1/custom/review', put({ path, args }, 'POST'), true)) as {
+    problem?: Problem
+    review?: Review
+    suggest?: { id: string; channel: string }
+    returning?: boolean
+  }
+  if (body.problem) return { problem: body.problem }
+  if (!body.review || !body.suggest) throw new RelayError('The relay could not read the connector.')
+  return { review: body.review, suggest: body.suggest, returning: body.returning === true }
+}
+
+const jobOf = (body: unknown): Job => (body as { job: Job }).job
+
+export async function startJob(fetchImpl: Fetch, base: string, token: string, kind: Job['kind'], review: string): Promise<Job> {
+  return jobOf(await call(fetchImpl, base, token, '/v1/custom/jobs', put({ kind, review }, 'POST')))
+}
+
+export async function connectorJob(fetchImpl: Fetch, base: string, token: string, id: string, cancel = false): Promise<Job> {
+  return jobOf(await call(fetchImpl, base, token, `/v1/custom/jobs/${encodeURIComponent(id)}`, { method: cancel ? 'DELETE' : 'GET' }))
 }
 
 export async function saveSettings(
@@ -162,8 +207,8 @@ export async function markRequest(
   })
 }
 
-export async function removeConnector(fetchImpl: Fetch, base: string, token: string, id: string): Promise<void> {
-  await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' })
+export async function removeConnector(fetchImpl: Fetch, base: string, token: string, id: string): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, `/v1/connectors/${encodeURIComponent(id)}`, { method: 'DELETE' }))
 }
 
 export async function pairing(fetchImpl: Fetch, base: string, token: string, id: string): Promise<Pairing> {

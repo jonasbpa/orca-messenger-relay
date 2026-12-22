@@ -1,7 +1,7 @@
 // The panel's pure rules: which tab a connector is on, input checks, the webhook fields.
 import { assert, test } from 'orca/testing'
 import { telegram } from './fake-relay'
-import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkGroup, checkId, checkPerson, checklist, dirty, draftOf, health, newId, splitCommand, tabOf } from './panel/logic'
+import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkChannel, checkGroup, checkPerson, checklist, commandText, emptyDraft, health, missingSetting, newId, settingValue, shown, splitCommand, tabOf, titleOf, without } from './panel/logic'
 import type { Connector } from './protocol'
 
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
@@ -47,21 +47,26 @@ test('splits a command line, keeping quoted words whole', () => {
   assert.deepEqual(splitCommand("  python3 -m 'my bridge'  "), ['python3', '-m', 'my bridge'])
   assert.deepEqual(splitCommand('a ""'), ['a', ''])
   assert.deepEqual(splitCommand(''), [])
+  assert.equal(commandText(['C:\\My tools\\node.exe', 'src/main.js', 'a"b', '']), '"C:\\My tools\\node.exe" src/main.js "a\\"b" ""')
 })
 
 test('ids, drafts and what a save sends', () => {
   assert.equal(newId('whatsapp', [{ id: 'whatsapp' }, { id: 'whatsapp-2' }]), 'whatsapp-3')
-  assert.equal(checkId('sig nal', []), 'Letters, digits, - or _ (up to 64).')
-  assert.equal(checkId('Signal', [{ id: 'signal' }]), 'Another channel has this ID.')
-  assert.equal(checkId('signal', []), null)
-  const c = wa({ seenGroups: [] })
-  const d = draftOf(c)
-  assert.ok(!dirty(c, d))
-  const edited = { ...d, allowed: ['15550100100'], groupMode: 'mentions' as const, groups: ['1203@g.us'] }
-  assert.deepEqual(changes(c, edited), { allowed: ['15550100100'], groups: 'mentions', allowedGroups: ['1203@g.us'] })
+  assert.match(checkChannel('Sig nal', [])!, /Lowercase/)
+  assert.equal(checkChannel('signal', [{ channel: 'signal' }]), 'Another connector uses this channel.')
+  assert.equal(checkChannel('signal', []), null)
+  const c = wa({ seenGroups: [], allowed: ['1', '2'] })
+  const d = emptyDraft()
+  assert.deepEqual(changes(c, d), {})
+  const edited = { ...d, people: { '1': false, '15550100100': true }, groupMode: 'mentions' as const, groups: { '1203@g.us': true } }
+  assert.deepEqual(changes(c, edited), { addAllowed: ['15550100100'], removeAllowed: ['1'], groups: 'mentions', addGroups: ['1203@g.us'] })
+  assert.deepEqual(shown(c, edited), { allowed: ['2', '15550100100'], groups: ['1203@g.us'], groupMode: 'mentions', anyone: false })
+  // What was sent goes; what changed again since stays for the next save.
+  const since = { ...edited, people: { ...edited.people, '1': true }, groupMode: 'all' as const }
+  assert.deepEqual(without(since, edited), { ...d, people: { '1': true }, groupMode: 'all', anyone: undefined })
   // A connector that cannot take part in groups sends no group fields.
   const plain = wa({ preset: 'whatsapp-rust', groupsSupported: false })
-  assert.deepEqual(changes(plain, { ...draftOf(plain), groupMode: 'all' }), {})
+  assert.deepEqual(changes(plain, { ...emptyDraft(), groupMode: 'all' }), {})
 })
 
 test('the setup checklist follows the relay', () => {
@@ -98,4 +103,25 @@ test('a saved webhook URL shows only its public hook ID; languages offer the cur
   assert.ok(options.some((o) => o.value === 'pt' && o.label === 'Portuguese'))
   assert.equal(options.filter((o) => o.value === 'pt').length, 1)
   assert.ok(languageOptions('eu').some((o) => o.value === 'eu'))
+})
+
+test("a connector's own names, IDs and settings follow its manifest", () => {
+  const c = wa({ id: 'planes-2', channel: 'planes', preset: null, name: 'Paper Planes' })
+  assert.equal(titleOf(c), 'Paper Planes')
+  assert.equal(titleOf(wa()), 'WhatsApp')
+  const digits = { label: 'Number', format: 'digits' as const }
+  assert.deepEqual(checkPerson('planes', '+1 (555) 010', digits), { value: '1555010' })
+  assert.ok('error' in checkPerson('planes', 'ana', digits))
+  assert.deepEqual(checkPerson('planes', 'ana', { label: 'Pilot' }), { value: 'ana' })
+  const number = { key: 'n', label: 'N', type: 'number' as const, required: true }
+  assert.deepEqual(settingValue(number, ' 4 '), { value: 4 })
+  assert.deepEqual(settingValue(number, 'four'), { error: 'A number.' })
+  assert.deepEqual(settingValue(number, ''), { value: null })
+  assert.ok(missingSetting(number))
+  assert.ok(!missingSetting({ ...number, default: 3 }))
+  assert.ok(missingSetting({ ...number, type: 'secret', set: false }))
+  // What is wrong comes in the relay's words, before a bare state.
+  const changed = { ...c, problem: { code: 'needsReview', message: 'It changed.' }, state: 'error' }
+  assert.equal(problemText(changed), 'It changed.')
+  assert.equal(health(changed).label, 'Needs review')
 })

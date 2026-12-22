@@ -754,25 +754,33 @@ test('a connector of your own goes only to a relay on this machine', async () =>
   const { relay, sys } = setUp()
   discover(sys, 7781, ADMIN, BOT.id)
   const worker = await mount(host('bot'))
-  await worker.request('relay.saveConnector', {
-    botId: BOT.id,
-    id: 'signal',
-    custom: { channel: 'signal', command: ['node', 'main.js'] },
-    allowed: [],
-    enabled: true
-  })
-  const put = relay.calls.find((c) => c.method === 'PUT' && c.path === '/v1/connectors/signal')
-  assert.deepEqual(put?.body, { allowed: [], enabled: true, channel: 'signal', command: ['node', 'main.js'] })
+  const found = await worker.request('relay.reviewConnector', { botId: BOT.id, path: '/c/planes' })
+  assert.ok('review' in found && found.review.digest === 'digest-1')
+  assert.deepEqual(await worker.request('relay.reviewConnector', { botId: BOT.id, path: '/c/none' }),
+    { problem: { code: 'manifest', message: 'there is nothing at that path' } })
+  sys.picked = '/c/planes'
+  assert.deepEqual(await worker.request('relay.pickConnectorPath', { botId: BOT.id, kind: 'folder' }), { path: '/c/planes', supported: true })
+  const job = await worker.request('relay.startConnectorJob', { botId: BOT.id, kind: 'check', review: 'digest-1' })
+  assert.equal((await worker.request('relay.connectorJob', { botId: BOT.id, id: job.id })).state, 'done')
+  assert.equal((await worker.request('relay.cancelConnectorJob', { botId: BOT.id, id: job.id })).state, 'cancelled')
+  await worker.request('relay.saveConnector', { botId: BOT.id, id: 'planes', review: 'digest-1', channel: 'planes', allowed: [], enabled: true })
+  const put = relay.calls.find((c) => c.method === 'PUT' && c.path === '/v1/connectors/planes')
+  assert.deepEqual(put?.body, { review: 'digest-1', channel: 'planes', allowed: [], enabled: true })
 
   // The same bot with a relay on another machine: refused before anything is sent.
   sys.files.delete('/disc/relay-7781.json')
   const remote = fakeRelay()
   sys.http.set('https://relay.example.com', remote.fetch)
   await worker.request('relay.linkRemote', { botId: BOT.id, url: 'https://relay.example.com', token: ADMIN })
-  await assert.rejects(
-    worker.request('relay.saveConnector', { botId: BOT.id, id: 'x', custom: { channel: 'x', command: ['sh'] } }),
-    /relay's machine/
-  )
+  const refused = [
+    worker.request('relay.saveConnector', { botId: BOT.id, id: 'x', review: 'digest-1', channel: 'x' }),
+    worker.request('relay.saveConnector', { botId: BOT.id, id: 'x', settings: { a: 'b' } }),
+    worker.request('relay.reviewConnector', { botId: BOT.id, path: '/c/planes' }),
+    worker.request('relay.startConnectorJob', { botId: BOT.id, kind: 'install', review: 'digest-1' }),
+    worker.request('relay.pickConnectorPath', { botId: BOT.id, kind: 'folder' })
+  ]
+  for (const r of refused) await assert.rejects(r, /on the relay's computer/)
+  assert.ok(!remote.calls.some((c) => c.path.startsWith('/v1/custom')))
   assert.ok(!remote.calls.some((c) => c.method === 'PUT'))
 })
 

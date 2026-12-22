@@ -60,7 +60,7 @@ fn secret_keys(kind: &str) -> &'static [&'static str] {
 }
 
 /// The body of `PUT /v1/connectors/{id}`. Every field is optional; what is left out stays.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Edit {
     /// Needed to add a connector: `telegram`, `whatsmeow` or `whatsapp-rust`.
@@ -68,6 +68,10 @@ pub struct Edit {
     pub enabled: Option<bool>,
     /// Who may talk: Telegram user ids, WhatsApp phone numbers (digits with country code).
     pub allowed: Option<Vec<String>>,
+    /// People to add to or take out of `allowed` as it is when the edit is written, so an
+    /// invite used meanwhile is not lost.
+    pub add_allowed: Option<Vec<String>>,
+    pub remove_allowed: Option<Vec<String>>,
     /// Telegram only: the bot token from @BotFather.
     pub token: Option<String>,
     /// Group chats: `off`, `mentions` (only messages that mention the bot or reply to it) or
@@ -75,6 +79,9 @@ pub struct Edit {
     pub groups: Option<String>,
     /// Group chat ids the bot takes part in.
     pub allowed_groups: Option<Vec<String>>,
+    /// Like `addAllowed` and `removeAllowed`, for `allowedGroups`.
+    pub add_groups: Option<Vec<String>>,
+    pub remove_groups: Option<Vec<String>>,
     /// Who may talk in those groups: `allowed` (the senders in `allowed`) or `anyone`.
     pub group_senders: Option<String>,
     /// Leave groups the owner has not allowed after a while (`autoLeave`), and after how many
@@ -104,6 +111,33 @@ impl Edit {
     /// Whether the edit adds a connector of its own (a command line).
     pub fn custom(&self) -> bool {
         self.channel.is_some() || self.command.is_some()
+    }
+
+    fn adds_or_removes(&self) -> bool {
+        [&self.add_allowed, &self.remove_allowed, &self.add_groups, &self.remove_groups]
+            .iter()
+            .any(|l| l.is_some())
+    }
+
+    /// The same edit with whole lists, from what the connector has now.
+    fn resolved(&self, now: Option<&ConnectorConfig>) -> Self {
+        let allowed = now.map(|c| c.allowed()).unwrap_or_default();
+        let groups = now.map(|c| c.groups().allowed).unwrap_or_default();
+        Self {
+            allowed: with_changes(
+                self.allowed.as_ref(),
+                allowed,
+                self.add_allowed.as_ref(),
+                self.remove_allowed.as_ref(),
+            ),
+            allowed_groups: with_changes(
+                self.allowed_groups.as_ref(),
+                groups,
+                self.add_groups.as_ref(),
+                self.remove_groups.as_ref(),
+            ),
+            ..self.clone()
+        }
     }
 }
 
@@ -504,7 +538,35 @@ pub fn write(
     id: &str,
     edit: &Edit,
 ) -> Result<(), EditError> {
-    write_connector(config, connectors, id, |text, _, existing| apply(text, id, edit, existing))
+    write_connector(config, connectors, id, |text, file, existing| {
+        if !edit.adds_or_removes() {
+            return apply(text, id, edit, existing);
+        }
+        let current = config::parse(text, file, &config.managed_env.0, &config.base_dir)
+            .map_err(|_| EditError::Conflict("the current relay.toml could not be loaded".into()))?;
+        let connector = current.connectors.iter().find(|c| c.id == id);
+        apply(text, id, &edit.resolved(connector), existing)
+    })
+}
+
+/// `list` (or `now`, when the edit replaces nothing) with some entries added and others gone.
+fn with_changes(
+    list: Option<&Vec<String>>,
+    now: Vec<String>,
+    add: Option<&Vec<String>>,
+    remove: Option<&Vec<String>>,
+) -> Option<Vec<String>> {
+    if add.is_none() && remove.is_none() {
+        return list.cloned();
+    }
+    let mut out = list.cloned().unwrap_or(now);
+    out.retain(|x| !remove.is_some_and(|r| r.contains(x)));
+    for x in add.into_iter().flatten() {
+        if !out.contains(x) {
+            out.push(x.clone());
+        }
+    }
+    Some(out)
 }
 
 /// Adds an invited sender to the allowlist from disk, under the caller's edit lock.
@@ -1087,6 +1149,23 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn adding_and_removing_keep_what_changed_meanwhile() {
+        let mut c = conn("signal", "external", "signal", &["signal"]);
+        c.settings = json!({"allowed": ["ana", "invited"], "allowedGroups": ["g1"]});
+        let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let edit = Edit {
+            add_allowed: list(&["bo", "ana"]),
+            remove_allowed: list(&["gone"]),
+            remove_groups: list(&["g1"]),
+            ..Edit::default()
+        };
+        let whole = edit.resolved(Some(&c));
+        assert_eq!(whole.allowed, list(&["ana", "invited", "bo"]));
+        assert_eq!(whole.allowed_groups, list(&[]));
+        assert_eq!(Edit::default().resolved(Some(&c)).allowed, None);
     }
 
     const FILE: &str = r#"# My relay. Keep this comment.

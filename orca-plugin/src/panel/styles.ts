@@ -410,12 +410,19 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .list-plain { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .row.end { justify-content: flex-end; }
 
-/* Save bar and toast */
-.savebar {
-  position: sticky; bottom: 10px; display: flex; align-items: center; gap: 6px; padding: 8px 8px 8px 12px;
-  border-radius: calc(var(--radius) + 2px); background: var(--card); border: 1px solid var(--border); box-shadow: 0 6px 20px rgb(0 0 0 / .18);
-}
-.savebar > .grow { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+/* Reviewing a connector */
+.command { display: block; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; white-space: pre-wrap; }
+.path { overflow-wrap: anywhere; }
+.trust { align-items: flex-start; flex-wrap: nowrap; }
+.trust input, .check-row input { accent-color: var(--primary); }
+.trust input { margin: 2px 0 0; width: 15px; height: 15px; flex: none; }
+.job { display: flex; align-items: center; gap: 10px; padding: 8px 10px; }
+.job-line { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.output { margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.said { margin-top: 4px; overflow-wrap: anywhere; }
+.card-extra { display: inline-flex; align-items: center; gap: 8px; }
+
+/* Toast */
 .toast {
   flex: none; align-self: center; width: calc(100% - 20px); max-width: 420px; margin: 10px 0 6px;
   display: flex; align-items: center; gap: 8px; padding: 9px 8px 9px 12px;

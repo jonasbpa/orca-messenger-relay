@@ -46,6 +46,8 @@ export type FakeRelay = {
   /** Every request: method, path, authorization header and JSON body. */
   calls: { method: string; path: string; auth: string | null; body: unknown }[]
   down: boolean
+  /** Behaves like a relay that only takes whole lists. */
+  old?: boolean
   /** Batches waiting for the plugin (`GET /v1/outbox`). */
   outbox: { id: string; channel: string; chatId: string; payload: unknown }[]
   /** Called with each `PUT /v1/settings` body (the fake system rewrites the discovery file). */
@@ -90,10 +92,20 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
         relay.outbox.push({ id: `test-${relay.outbox.length}`, channel: 'relay-test', chatId: 'relay-test', payload: { channel: 'relay-test' } })
         return json(200, { ok: true, via: 'outbox' })
       }
+      if (method === 'POST' && u.pathname === '/v1/custom/review') {
+        const problem = { code: 'manifest', message: 'there is nothing at that path' }
+        if ((body as { path: string }).path !== '/c/planes') return json(200, { ok: false, error: problem.message, problem })
+        return json(200, { ok: true, review: { digest: 'digest-1', command: ['node', 'main.js'] }, suggest: { id: 'planes', channel: 'planes' }, returning: false })
+      }
+      if (u.pathname.startsWith('/v1/custom/jobs')) {
+        const state = method === 'POST' ? 'running' : method === 'DELETE' ? 'cancelled' : 'done'
+        return json(200, { ok: true, job: { id: 'job-1', kind: 'check', review: 'digest-1', state, output: [], failed: [], checks: 0 } })
+      }
       const m = /^\/v1\/connectors\/([^/]+)$/.exec(u.pathname)
       if (method === 'PUT' && m) {
         const id = decodeURIComponent(m[1])
-        const edit = body as { preset?: string; enabled?: boolean; allowed?: string[]; token?: string }
+        const edit = body as { preset?: string; enabled?: boolean; allowed?: string[]; addAllowed?: string[]; token?: string }
+        if (relay.old && edit.addAllowed) return json(400, { ok: false, error: 'unknown field `addAllowed`' })
         if (edit.allowed?.some((a) => !/^\d+$/.test(a))) {
           return json(400, { ok: false, error: 'allowed: Telegram user ids are digits only' })
         }
@@ -101,9 +113,11 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
         const next = existing ?? telegram({ id, allowed: [], secrets: { token: false } })
         if (edit.enabled !== undefined) next.enabled = edit.enabled
         if (edit.allowed) next.allowed = edit.allowed
+        if (edit.addAllowed) next.allowed = [...next.allowed, ...edit.addAllowed]
         if (edit.token) next.secrets = { token: true }
         if (!existing) relay.info.connectors.push(next)
-        return json(200, { ok: true, restarting: true })
+        // Only the connector restarts, not the relay.
+        return json(200, { ok: true, restarting: false })
       }
       if (method === 'DELETE' && m) {
         const id = decodeURIComponent(m[1])
