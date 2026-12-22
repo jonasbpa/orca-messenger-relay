@@ -46,9 +46,10 @@ export async function follow(
   while (!signal.aborted) {
     try {
       const t = await target()
-      if (!t) return
+      if (!t || signal.aborted) return
       const res = await fetchImpl(`${t.url}/v1/events`, {
         headers: { authorization: `Bearer ${t.token}`, accept: 'text/event-stream' },
+        redirect: 'error',
         signal
       })
       if (res.ok && res.body) {

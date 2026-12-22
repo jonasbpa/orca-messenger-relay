@@ -42,5 +42,5 @@ test('a moved relay program replaces only the orca-relay tool', async () => {
 
 test('without Orca\'s CLI nothing is registered and the reason is given', async () => {
   const sys = fakeSys(async () => new Response('{}'))
-  await assert.rejects(ensureRelayTool(sys, 'bot-1', toolCommand('/x/orca-relay', null)), /orca bot tools: .*not found/)
+  await assert.rejects(ensureRelayTool(sys, 'bot-1', toolCommand('/x/orca-relay', 'bot-1')), /orca bot tools: .*not found/)
 })

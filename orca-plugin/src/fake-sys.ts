@@ -15,7 +15,7 @@ export type FakeSys = Sys & {
   /** HTTP handlers by URL prefix, tried before `relayFetch`. */
   http: Map<string, Fetch>
   /** What `download` returns. */
-  downloaded: { path: string; sha256: string }
+  downloaded: { dir: string; path: string; sha256: string }
   /** What `pickFile` returns (`undefined`: no dialog program on this system). */
   picked: string | null | undefined
   onStart?: (child: FakeChild) => void
@@ -35,7 +35,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     children: [],
     answers: new Map(),
     http: new Map(),
-    downloaded: { path: '/tmp/archive', sha256: 'ab'.repeat(32) },
+    downloaded: { dir: '/tmp/download', path: '/tmp/download/archive', sha256: 'ab'.repeat(32) },
     picked: null,
     fetch: async (url, init) => {
       for (const [prefix, handler] of sys.http) if (url.startsWith(prefix)) return handler(url, init)
@@ -46,19 +46,29 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       if (v === undefined) throw Object.assign(new Error(`ENOENT ${p}`), { code: 'ENOENT' })
       return v
     },
+    readDiscovery: (p) => sys.readText(p),
+    realPath: async (p) => norm(p),
     writeText: async (p, text) => {
       sys.files.set(norm(p), text)
     },
     makeDir: async () => undefined,
     list: async (dir) => {
       const d = `${norm(dir)}/`
-      return [...sys.files.keys()].filter((k) => k.startsWith(d) && !k.slice(d.length).includes('/')).map((k) => k.slice(d.length))
+      return [...new Set([...sys.files.keys()].filter((k) => k.startsWith(d)).map((k) => k.slice(d.length).split('/')[0]))]
     },
     exists: async (p) => sys.files.has(norm(p)),
     run: async (program, args, _timeout, env) => {
       sys.runs.push({ program, args, ...(env ? { env } : {}) })
       const key = args.includes('service') ? `service ${args[args.indexOf('--instance') + 2]}` : (args[0] ?? program)
-      const fallback = args[0] === 'paths' ? JSON.stringify({ version: '0.3.0' }) : ''
+      const arg = (name: string) => args[args.indexOf(name) + 1]
+      if (args[0] === 'init' && !sys.answers.has('init')) {
+        const file = arg('--path')
+        sys.files.set(norm(file), JSON.stringify({ orcaBotId: arg('--orca-bot-id'), stateDir: arg('--state-dir'), api: { listen: arg('--listen') } }))
+      }
+      const packaged = /\/(\d+\.\d+\.\d+)-[^/]+\/whatsmeow-connector/.exec(norm(program))
+      const fallback = packaged && args[0] === '--version' ? `whatsmeow-connector ${packaged[1]}`
+        : args[0] === 'paths' ? JSON.stringify({ version: '0.3.0', features: { transcriptionSetup: true } })
+        : args.includes('check') ? sys.files.get(norm(arg('--config'))) ?? '' : ''
       return sys.answers.get(key) ?? sys.answers.get(program) ?? { code: 0, stdout: fallback, stderr: '' }
     },
     start: (program, args) => {
@@ -86,10 +96,20 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       return child
     },
     portFree: async () => true,
+    ownsListener: async () => true,
     download: async () => sys.downloaded,
     tempDir: async () => '/tmp/x',
     copy: async (from, to) => {
       sys.files.set(norm(to), `copy of ${from}`)
+    },
+    rename: async (from, to) => {
+      const prefix = `${norm(from)}/`
+      for (const [path, contents] of [...sys.files]) {
+        if (path.startsWith(prefix)) {
+          sys.files.set(`${norm(to)}/${path.slice(prefix.length)}`, contents)
+          sys.files.delete(path)
+        }
+      }
     },
     relayFile: async (path, to) => {
       const file = sys.files.get(norm(path))

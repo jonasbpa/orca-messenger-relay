@@ -3,9 +3,15 @@ import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/
 import { ADMIN, BOT_TOKEN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys, type FakeSys } from './fake-sys'
 import * as main from './worker'
+import { instanceName } from './local'
 
 const BOT_HOME = '/home/u/.orca/bots/nova'
 const BOT = { id: 'bot-1', name: 'Nova' }
+const INSTANCE = instanceName(BOT)
+const managedState = (instance: string) => `/home/u/.local/share/orca-relay/bots/${instance}`
+const managedConfig = (instance: string, port: number, botId = BOT.id) => JSON.stringify({
+  orcaBotId: botId, stateDir: managedState(instance), api: { listen: `127.0.0.1:${port}` }
+})
 
 /** A host whose focused workspace is a bot's home folder (or a project). */
 function host(focus: 'bot' | 'project' | 'none', extra: Parameters<typeof mockHost>[0] = {}) {
@@ -45,11 +51,13 @@ function setUp(info = relayInfo([telegram()])) {
 function startsRelays(sys: FakeSys, botId: string) {
   sys.onStart = (child) => {
     const config = child.args[child.args.indexOf('--config') + 1]
-    discover(sys, 7781, ADMIN, botId, config, child.pid)
+    const settings = JSON.parse(sys.files.get(config) ?? '{}')
+    const port = Number(settings.api?.listen?.split(':').at(-1) ?? 7781)
+    discover(sys, port, ADMIN, botId, config, child.pid)
     // Closing its input stops it, and its discovery file goes away.
     const close = child.closeInput
     child.closeInput = () => {
-      sys.files.delete('/disc/relay-7781.json')
+      sys.files.delete(`/disc/relay-${port}.json`)
       close()
     }
   }
@@ -132,7 +140,7 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   const init = sys.runs.find((r) => r.args[0] === 'init')
   assert.ok(init, 'relay.toml written with init')
   const config = init.args[init.args.indexOf('--path') + 1]
-  assert.equal(config, '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml')
+  assert.equal(config, `/home/u/.config/orca-relay/bots/${INSTANCE}/relay.toml`)
   assert.deepEqual(init.args.slice(init.args.indexOf('--orca-bot-id'), init.args.indexOf('--orca-bot-id') + 2), ['--orca-bot-id', BOT.id])
   assert.ok(init.args.includes('127.0.0.1:7781'))
   const child = sys.children[0]
@@ -143,14 +151,18 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
 
   // Switching stops the child (its input closes) and installs the named service on the same file.
   sys.onStart = undefined
-  const switched = worker.request('relay.setMode', { botId: BOT.id, mode: 'service' })
-  discover(sys, 7781, ADMIN, BOT.id, config)
-  const after = await switched
+  const runService = sys.run
+  sys.run = async (program, args, timeout, env) => {
+    const result = await runService(program, args, timeout, env)
+    if (args.includes('service') && args.at(-1) === 'start') discover(sys, 7781, ADMIN, BOT.id, config)
+    return result
+  }
+  const after = await worker.request('relay.setMode', { botId: BOT.id, mode: 'service' })
   assert.ok(child.inputClosed)
   const service = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
   assert.deepEqual(service, [
-    ['--instance', 'nova-bot1', 'install'],
-    ['--instance', 'nova-bot1', 'start']
+    ['--instance', INSTANCE, 'install'],
+    ['--instance', INSTANCE, 'start']
   ])
   assert.ok(sys.runs.filter((r) => r.args.includes('service')).every((r) => r.args.includes(config)))
   assert.ok(after.focus === 'bot' && after.link?.mode === 'service')
@@ -158,8 +170,7 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   await assert.rejects(worker.request('relay.unlink', { botId: BOT.id }), /stop it instead/)
 
   // Removing it: the service goes, and the relay's own config and data folders, nothing else.
-  sys.files.set(config, 'relay.toml')
-  sys.files.set('/home/u/.local/share/orca-relay/bots/nova-bot1/relay.db', 'db')
+  sys.files.set(`${managedState(INSTANCE)}/relay.db`, 'db')
   sys.files.set('/home/u/.local/share/orca-relay/bots/other-bot2/relay.db', 'another bot')
   sys.http.set('http://127.0.0.1:7781/v1/shutdown', async () => {
     sys.files.delete('/disc/relay-7781.json')
@@ -188,11 +199,11 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
     ['automations', 'remove', '--id', 'bound-automation'])
   const last = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
   assert.deepEqual(last.slice(-2), [
-    ['--instance', 'nova-bot1', 'stop'],
-    ['--instance', 'nova-bot1', 'uninstall']
+    ['--instance', INSTANCE, 'stop'],
+    ['--instance', INSTANCE, 'uninstall']
   ])
   assert.ok(!sys.files.has(config))
-  assert.ok(!sys.files.has('/home/u/.local/share/orca-relay/bots/nova-bot1/relay.db'))
+  assert.ok(!sys.files.has(`${managedState(INSTANCE)}/relay.db`))
   assert.ok(sys.files.has('/home/u/.local/share/orca-relay/bots/other-bot2/relay.db'))
   assert.equal((h.data().storage.managed as Record<string, unknown>)[BOT.id], undefined)
   assert.ok(removed.focus === 'bot' && removed.link === null)
@@ -204,6 +215,9 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   const { relay, sys } = setUp()
   sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
   const config = '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml'
+  sys.files.set(config, managedConfig('nova-bot1', 7781))
+  const paired = `${managedState('nova-bot1')}/connectors/whatsapp/whatsapp.db`
+  sys.files.set(paired, 'paired fixture')
   // An orphan from an earlier worker still runs with the same configuration.
   discover(sys, 7781, ADMIN, BOT.id, config)
   relay.calls.length = 0
@@ -220,18 +234,79 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   assert.ok(relay.calls.some((c) => c.path === '/v1/shutdown'), 'the orphan was asked to stop')
   await worker.deactivate()
   assert.ok(sys.children[0].inputClosed)
+  assert.equal(sys.files.get(paired), 'paired fixture')
+  assert.equal(sys.files.get(config), managedConfig('nova-bot1', 7781))
 })
 
 test('a relay set up again keeps the port of its relay.toml', async () => {
   const { sys } = setUp()
   sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
-  sys.files.set('/home/u/.config/orca-relay/bots/nova-bot1/relay.toml', 'bot_name = "Nova"\n[api]\nlisten = "127.0.0.1:7799"\n')
+  sys.files.set('/home/u/.config/orca-relay/bots/nova-bot1/relay.toml', managedConfig('nova-bot1', 7799))
   startsRelays(sys, BOT.id)
   const h = host('bot')
   const worker = await mount(h)
   await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
   assert.ok(!sys.runs.some((r) => r.args[0] === 'init'), 'the existing file is kept')
   assert.equal((h.data().storage.managed as Record<string, { port: number }>)[BOT.id].port, 7799)
+})
+
+test('a legacy path collision never adopts or removes the other bot’s state', async () => {
+  const { sys } = setUp()
+  const config = '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml'
+  const state = `${managedState('nova-bot1')}/relay.db`
+  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
+  sys.files.set(config, managedConfig('nova-bot1', 7799, 'different-bot'))
+  sys.files.set(state, 'other relay data')
+  const h = host('bot', { storage: { managed: { [BOT.id]: { instance: 'nova-bot1', configFile: config, port: 7799, mode: 'orca', stopped: true } } } })
+  const worker = await mount(h)
+  await assert.rejects(worker.request('relay.start', { botId: BOT.id }), /belongs to the selected bot/)
+  await assert.rejects(worker.request('relay.removeRelay', { botId: BOT.id, keepWebhook: true }), /belongs to the selected bot/)
+  assert.equal(sys.files.get(state), 'other relay data')
+  assert.equal(sys.children.length, 0)
+  assert.ok(instanceName({ ...BOT, id: 'bot-1-a' }) !== instanceName({ ...BOT, id: 'bot-1-b' }))
+  assert.equal(instanceName(BOT), instanceName({ ...BOT, name: 'Renamed bot' }))
+})
+
+test('a stale discovery file cannot authenticate a replacement listener', async () => {
+  const { sys, relay } = setUp()
+  discover(sys, 7781, ADMIN, BOT.id)
+  sys.ownsListener = async () => false
+  const worker = await mount(host('bot'))
+  const view = await worker.request('relay.view')
+  assert.ok(view.focus === 'bot' && view.link === null)
+  assert.ok(relay.calls.every((call) => call.auth === null))
+})
+
+test('rotating a remote link at the same URL cancels the old event subscription', async () => {
+  const { relay, sys } = setUp()
+  const streams: { auth: string | null; signal: AbortSignal | null | undefined }[] = []
+  const url = 'https://relay.example'
+  sys.http.set(url, async (address, init) => {
+    if (address.endsWith('/v1/events')) {
+      const auth = new Headers(init?.headers).get('authorization')
+      assert.equal(init?.redirect, 'error')
+      streams.push({ auth, signal: init?.signal })
+      return new Response(new ReadableStream({ start(controller) {
+        init?.signal?.addEventListener('abort', () => controller.close(), { once: true })
+      } }))
+    }
+    return relay.fetch(address, { ...init, headers: { authorization: `Bearer ${ADMIN}` } })
+  })
+  const h = host('bot', { storage: { links: { [BOT.id]: { url } } }, secrets: { [`admin-token:${BOT.id}`]: ADMIN } })
+  const worker = await mount(h)
+  await worker.request('relay.view')
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(streams.length, 1)
+  const replacement = 'c'.repeat(64)
+  await worker.request('relay.linkRemote', { botId: BOT.id, url, token: replacement })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(streams.length, 2)
+  assert.equal(streams[0].auth, `Bearer ${ADMIN}`)
+  assert.ok(streams[0].signal?.aborted)
+  assert.equal(streams[1].auth, `Bearer ${replacement}`)
+  assert.equal(h.data().secrets[`admin-token:${BOT.id}`], undefined)
+  await worker.request('relay.unlink', { botId: BOT.id })
+  assert.ok(streams[1].signal?.aborted)
 })
 
 test('uses the first orca-relay new enough, never replacing one installed by hand', async () => {
@@ -273,11 +348,12 @@ test('installs orca-relay only when the download matches its SHA-256', async () 
   assert.ok(!sys.runs.some((r) => r.program === 'tar'))
   assert.ok(!sys.files.has('/home/u/.local/share/orca-relay/bin/orca-relay'))
 
-  sys.downloaded = { path: '/tmp/archive', sha256: 'cd'.repeat(32) }
+  sys.downloaded.sha256 = 'cd'.repeat(32)
   const v = await worker.request('relay.install', { botId: BOT.id })
   assert.ok(sys.runs.some((r) => r.program === 'tar'))
-  assert.ok(sys.files.has('/home/u/.local/share/orca-relay/bin/orca-relay') && sys.files.has('/home/u/.local/share/orca-relay/bin/whatsmeow-connector'))
-  assert.ok(v.focus === 'bot' && v.setup.binary === '/home/u/.local/share/orca-relay/bin/orca-relay')
+  const dir = '/home/u/.local/share/orca-relay/bin/releases/0.3.0'
+  assert.ok(sys.files.has(`${dir}/orca-relay`) && sys.files.has(`${dir}/whatsmeow-connector`))
+  assert.ok(v.focus === 'bot' && v.setup.binary === `${dir}/orca-relay`)
 })
 
 test('upgrades only this supervised relay after verifying the published build and reconnect', async () => {
@@ -301,7 +377,7 @@ test('upgrades only this supervised relay after verifying the published build an
       : run(bin, args, timeout, env)
   const fetch = sys.fetch
   sys.fetch = (url, init) =>
-    fetch(url, new Headers(init?.headers).get('authorization')?.startsWith('Bearer fixture-session-')
+    fetch(url, new Headers(init?.headers).get('authorization')?.startsWith('Bearer b')
       ? { ...init, headers: { authorization: `Bearer ${ADMIN}` } }
       : init)
   startsRelays(sys, BOT.id)
@@ -311,7 +387,7 @@ test('upgrades only this supervised relay after verifying the published build an
   sys.onStart = (child) => {
     firstStart(child)
     const config = child.args[child.args.indexOf('--config') + 1]
-    if (++starts > 1) discover(sys, 7781, `fixture-session-${starts}`, BOT.id, config, child.pid)
+    if (++starts > 1) discover(sys, 7781, starts.toString(16).padStart(64, 'b'), BOT.id, config, child.pid)
     if (!child.args[0].includes('/programs/')) {
       relay.info.version = '0.2.1'
       delete relay.info.transcription
@@ -338,7 +414,7 @@ test('upgrades only this supervised relay after verifying the published build an
   const updated = await update()
   assert.ok(updated.focus === 'bot' && updated.link && updated.relay?.version === version)
   assert.equal(updated.link.upgradeNeeded, false)
-  assert.ok(sys.children.at(-1)?.args[0].includes('/bots/nova-bot1/programs/'))
+  assert.ok(sys.children.at(-1)?.args[0].includes(`/bots/${INSTANCE}/programs/`))
   assert.equal(sys.files.get(shared), 'legacy program')
 })
 
@@ -357,7 +433,7 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
       : run(bin, args, timeout, env)
   const fetch = sys.fetch
   sys.fetch = (url, init) =>
-    fetch(url, new Headers(init?.headers).get('authorization')?.startsWith('Bearer fixture-session-')
+    fetch(url, new Headers(init?.headers).get('authorization')?.startsWith('Bearer b')
       ? { ...init, headers: { authorization: `Bearer ${ADMIN}` } }
       : init)
   startsRelays(sys, BOT.id)
@@ -366,7 +442,7 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
   sys.onStart = (child) => {
     firstStart(child)
     const config = child.args[child.args.indexOf('--config') + 1]
-    if (++starts > 1) discover(sys, 7781, `fixture-session-${starts}`, BOT.id, config, child.pid)
+    if (++starts > 1) discover(sys, 7781, starts.toString(16).padStart(64, 'b'), BOT.id, config, child.pid)
     if (child.args[0].includes('/programs/local-')) {
       relay.info.version = version
       relay.info.transcription = fixture
@@ -409,7 +485,7 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
   const updated = await worker.request('relay.useLocalBuild', { botId: BOT.id, reviewId: again.reviewId, trusted: true }, panel)
   assert.ok(updated.focus === 'bot' && updated.link && updated.relay?.version === version && updated.relay.transcription)
   const running = sys.children.at(-1)!.args[0]
-  assert.ok(running.includes('/bots/nova-bot1/programs/local-'))
+  assert.ok(running.includes(`/bots/${INSTANCE}/programs/local-`))
   assert.equal(sys.files.get(running), 'swapped build')
   assert.equal(sys.files.get(shared), 'legacy program')
   // The selection is kept for later starts, with the digest that was approved.
@@ -493,7 +569,8 @@ test('links a relay on another machine; a wrong token or plain http off this mac
   assert.deepEqual(h.data().secrets, {})
   const v = await worker.request('relay.linkRemote', { botId: BOT.id, url: 'http://127.0.0.1:7780/', token: ADMIN })
   assert.ok(v.focus === 'bot' && v.link?.kind === 'remote' && v.link.url === 'http://127.0.0.1:7780')
-  assert.equal(h.data().secrets['admin-token:bot-1'], ADMIN)
+  const link = (h.data().storage.links as Record<string, { id: string }>)[BOT.id]
+  assert.equal(h.data().secrets[`admin-link:${link.id}`], ADMIN)
   assert.ok(!JSON.stringify(v).includes(ADMIN))
   assert.ok(relay.calls.length > 0)
   const gone = await worker.request('relay.unlink', { botId: BOT.id })

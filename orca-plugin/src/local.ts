@@ -1,10 +1,10 @@
 // Relays on this machine: the ones running (their discovery files), the orca-relay program
 // (found, or downloaded from the project's releases and checked), and the relays the plugin
 // set up itself, run either as a logon service or inside Orca by the worker.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Bot, RelayMode } from './protocol'
 import { olderVersion, RelayError } from './relay'
-import { pathsOf, relayPaths, type Child, type Sys } from './system'
+import { numericLoopback, pathsOf, relayPaths, type Child, type Sys } from './system'
 
 const REPO = 'jonasbpa/orca-messenger-relay'
 
@@ -33,6 +33,8 @@ export type Managed = {
   botName?: string
   /** Stopped by the owner (not running is then expected, not a failure). */
   stopped?: boolean
+  /** Service setup was interrupted and must complete before Start can use it. */
+  needsServiceInstall?: boolean
 }
 
 const exe = (sys: Pick<Sys, 'platform'>, name: string) => (sys.platform === 'win32' ? `${name}.exe` : name)
@@ -46,22 +48,35 @@ export async function instances(sys: Sys): Promise<Instance[]> {
     if (!/^relay-\d+\.json$/.test(name)) continue
     let v: Record<string, unknown>
     try {
-      v = JSON.parse(await sys.readText(join(dir, name))) as Record<string, unknown>
+      v = JSON.parse(await sys.readDiscovery(join(dir, name))) as Record<string, unknown>
     } catch {
       continue
     }
-    if (typeof v.url !== 'string' || typeof v.token !== 'string') continue
+    if (typeof v?.url !== 'string' || typeof v.token !== 'string' || !/^[a-f0-9]{64}$/i.test(v.token) ||
+        typeof v.pid !== 'number' || !Number.isSafeInteger(v.pid) || v.pid < 1) continue
     // A file left by a crash names a relay that no longer answers.
     try {
-      const res = await sys.fetch(`${v.url}/healthz`, { signal: AbortSignal.timeout(1500) })
+      const url = new URL(v.url)
+      if (!numericLoopback(url.hostname) || !['http:', 'https:'].includes(url.protocol) ||
+          url.username || url.password || url.pathname !== '/' || url.search || url.hash ||
+          name !== `relay-${url.port || (url.protocol === 'https:' ? 443 : 80)}.json`) continue
+      const res = await sys.fetch(`${url.origin}/healthz`, { redirect: 'error', signal: AbortSignal.timeout(1500) })
       if (!res.ok) continue
+      const health = await res.json() as { ok?: boolean; bootId?: unknown }
+      if (health?.ok !== true) continue
+      if (v.bootId === undefined) {
+        if (health.bootId !== undefined || !(await sys.ownsListener(url, v.pid))) continue
+      } else if (typeof v.bootId !== 'string' || !/^[a-f0-9]{64}$/i.test(v.bootId) || v.bootId !== health.bootId) {
+        continue
+      }
+      v.url = url.origin
     } catch {
       continue
     }
     found.push({
-      url: v.url,
+      url: v.url as string,
       token: v.token,
-      pid: typeof v.pid === 'number' ? v.pid : 0,
+      pid: v.pid,
       version: typeof v.version === 'string' ? v.version : '',
       botName: typeof v.botName === 'string' ? v.botName : '',
       orcaBotId: typeof v.orcaBotId === 'string' ? v.orcaBotId : null,
@@ -79,13 +94,13 @@ export async function binaryVersion(sys: Sys, bin: string): Promise<string | nul
   return (await binaryInfo(sys, bin))?.version ?? null
 }
 
-export async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean; transcriptionCli: boolean; mcpBot: boolean } | null> {
-  const r = await sys.run(bin, ['paths'], 10000)
+export async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean; transcriptionCli: boolean; mcpExactBot: boolean } | null> {
+  const r = await sys.run(bin, ['paths'], 10000, managedEnv(sys))
   if (r.code !== 0) return null
   try {
-    const v = JSON.parse(r.stdout) as { version?: unknown; features?: { transcriptionSetup?: unknown; transcriptionCli?: unknown; mcpBot?: unknown } }
+    const v = JSON.parse(r.stdout) as { version?: unknown; features?: { transcriptionSetup?: unknown; transcriptionCli?: unknown; mcpExactBot?: unknown } }
     return typeof v.version === 'string'
-      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true, transcriptionCli: v.features?.transcriptionCli === true, mcpBot: v.features?.mcpBot === true }
+      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true, transcriptionCli: v.features?.transcriptionCli === true, mcpExactBot: v.features?.mcpExactBot === true }
       : null
   } catch {
     return null
@@ -99,7 +114,16 @@ export async function binaryInfo(sys: Sys, bin: string): Promise<{ version: stri
 export async function findBinary(sys: Sys): Promise<string | null> {
   const { join } = pathsOf(sys)
   const candidates: string[] = []
-  const own = join(relayPaths(sys).binDir, exe(sys, 'orca-relay'))
+  const bin = relayPaths(sys).binDir
+  const releases = join(bin, 'releases')
+  for (const version of (await sys.list(releases)).filter((name) => /^\d+\.\d+\.\d+$/.test(name))
+    .sort((a, b) => olderVersion(a, b) ? 1 : olderVersion(b, a) ? -1 : 0)) {
+    const folder = join(releases, version)
+    if (await sys.exists(join(folder, exe(sys, 'whatsmeow-connector')))) {
+      candidates.push(join(folder, exe(sys, 'orca-relay')))
+    }
+  }
+  const own = join(bin, exe(sys, 'orca-relay'))
   if (await sys.exists(own)) candidates.push(own)
   const r = await sys.run(sys.platform === 'win32' ? 'where' : 'which', sys.platform === 'win32' ? ['orca-relay'] : ['-a', 'orca-relay'], 5000)
   if (r.code === 0) {
@@ -125,6 +149,25 @@ export function releaseTarget(platform: string, arch: string): { target: string;
 
 type ReleaseAsset = { name: string; browser_download_url: string; digest?: string | null }
 type Release = { tag_name?: string; draft?: boolean; prerelease?: boolean; assets?: ReleaseAsset[] }
+
+async function releaseMetadata(response: Response): Promise<Release> {
+  const reader = response.body?.getReader()
+  if (!reader) throw new RelayError('The release response was empty.')
+  const decoder = new TextDecoder()
+  let size = 0
+  let body = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return JSON.parse(body + decoder.decode()) as Release
+      size += value.length
+      if (size > 1024 ** 2) throw new RelayError('The release metadata exceeds 1 MiB.')
+      body += decoder.decode(value, { stream: true })
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+}
 type Archive = { version: string; name: string; url: string; digest: string }
 
 /** The last release before the panel's compatibility API was 0.2.1. */
@@ -153,7 +196,7 @@ export async function relayUpgradeRelease(sys: Sys, running: string, plugin: str
   })
   if (res.status === 404) return null
   if (!res.ok) throw new RelayError(`Could not check published relay releases (HTTP ${res.status}).`)
-  const release = (await res.json()) as Release
+  const release = await releaseMetadata(res)
   const version = /^v(\d+\.\d+\.\d+)$/.exec(release.tag_name ?? '')?.[1]
   if (!version || release.draft || release.prerelease || !supportsPanelRelease(version) ||
       (localBuild ? olderVersion(version, running) : !olderVersion(running, version)) || olderVersion(version, plugin)) return null
@@ -171,16 +214,27 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   if (!t) throw new RelayError(`No orca-relay build for ${sys.platform} ${sys.arch}.`)
   const tag = `v${version}`
   const res = await sys.fetch(`https://api.github.com/repos/${REPO}/releases/tags/${tag}`, {
-    headers: { accept: 'application/vnd.github+json' }
+    headers: { accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(5000)
   })
   if (!res.ok) throw new RelayError(`Could not read the release ${tag} (HTTP ${res.status}).`)
-  const release = (await res.json()) as Release
+  const release = await releaseMetadata(res)
   const archive = checkedArchive(sys, version, release)
   if (!archive || release.draft || release.prerelease) {
     throw new RelayError(`The release ${tag} has no verified production archive for this computer.`)
   }
-  const bin = relayPaths(sys).binDir
-  const program = await unpackBinary(sys, archive, bin)
+  const { join } = pathsOf(sys)
+  const parent = join(relayPaths(sys).binDir, 'releases')
+  const bin = join(parent, version)
+  const program = join(bin, exe(sys, 'orca-relay'))
+  if (!(await sys.exists(program))) {
+    const staged = await stageRelease(sys, archive, parent)
+    const folder = pathsOf(sys).dirname(staged)
+    try {
+      await sys.rename(folder, bin)
+    } finally {
+      await sys.remove(folder)
+    }
+  }
   if (sys.platform === 'win32') await addToUserPath(sys, bin)
   else await linkIntoLocalBin(sys, program)
   return program
@@ -197,9 +251,10 @@ async function unpackBinary(sys: Sys, archive: Archive, bin: string): Promise<st
     const out = await sys.tempDir()
     try {
       // tar reads .zip too on Windows 10 and later.
-      const x = await sys.run('tar', ['-xf', file.path, '-C', out], 120000)
-      if (x.code !== 0) throw new RelayError(`Could not unpack ${name}: ${x.stderr.trim()}`)
       const folder = name.replace(/\.(zip|tar\.gz)$/, '')
+      const members = ['orca-relay', 'whatsmeow-connector'].map((program) => `${folder}/${exe(sys, program)}`)
+      const x = await sys.run('tar', ['-xf', file.path, '-C', out, ...members], 120000)
+      if (x.code !== 0) throw new RelayError(`Could not unpack ${name}: ${x.stderr.trim()}`)
       for (const program of ['orca-relay', 'whatsmeow-connector']) {
         await sys.copy(join(out, folder, exe(sys, program)), join(bin, exe(sys, program)))
       }
@@ -208,18 +263,27 @@ async function unpackBinary(sys: Sys, archive: Archive, bin: string): Promise<st
       await sys.remove(out)
     }
   } finally {
-    await sys.remove(file.path)
+    await sys.remove(file.dir)
   }
 }
 
 /** A verified release in this relay's own data folder, with the shared program left alone. */
-export async function stageRelayUpgrade(sys: Sys, archive: Archive, dataDir: string): Promise<string> {
-  const folder = pathsOf(sys).join(dataDir, 'programs', `${archive.version}-${randomUUID()}`)
+export function stageRelayUpgrade(sys: Sys, archive: Archive, dataDir: string): Promise<string> {
+  return stageRelease(sys, archive, pathsOf(sys).join(dataDir, 'programs'))
+}
+
+async function stageRelease(sys: Sys, archive: Archive, parent: string): Promise<string> {
+  const { join } = pathsOf(sys)
+  const folder = join(parent, `${archive.version}-${randomUUID()}`)
   try {
     const binary = await unpackBinary(sys, archive, folder)
     const info = await binaryInfo(sys, binary)
     if (info?.version !== archive.version || !info.transcriptionSetup) {
       throw new RelayError('The published archive does not provide the required relay compatibility API.')
+    }
+    const connector = await sys.run(join(folder, exe(sys, 'whatsmeow-connector')), ['--version'], 10000, managedEnv(sys))
+    if (connector.code !== 0 || connector.stdout.trim() !== `whatsmeow-connector ${archive.version}`) {
+      throw new RelayError('The published archive does not contain the expected WhatsApp connector.')
     }
     return binary
   } catch (err) {
@@ -292,7 +356,7 @@ async function addToUserPath(sys: Sys, dir: string): Promise<void> {
 }
 
 /** A service instance name for a bot: lowercase letters, digits and -. */
-export function instanceName(bot: Bot): string {
+function legacyInstanceName(bot: Bot): string {
   const base = bot.name
     .toLowerCase()
     .normalize('NFKD')
@@ -300,6 +364,15 @@ export function instanceName(bot: Bot): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 24)
   return `${base || 'bot'}-${bot.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 6) || 'x'}`
+}
+
+export function instanceName(bot: Bot): string {
+  return `bot-${createHash('sha256').update(bot.id).digest('hex').slice(0, 32)}`
+}
+
+/** Managed relays use only their own configuration. */
+function managedEnv(sys: Sys) {
+  return Object.fromEntries(Object.entries(sys.env).filter(([key]) => !/^RELAY_/i.test(key)))
 }
 
 /** The first free port from 7781 that no running relay uses. */
@@ -311,7 +384,7 @@ export async function freePort(sys: Sys, taken: number[]): Promise<number> {
 }
 
 async function relay(sys: Sys, bin: string, args: string[], what: string): Promise<void> {
-  const r = await sys.run(bin, args, 120000)
+  const r = await sys.run(bin, args, 120000, managedEnv(sys))
   if (r.code !== 0) {
     const why = (r.stderr || r.stdout).trim().split(/\r?\n/).slice(-1)[0] || `exit ${r.code}`
     throw new RelayError(`${what} failed: ${why}`)
@@ -320,6 +393,46 @@ async function relay(sys: Sys, bin: string, args: string[], what: string): Promi
 
 const withConfig = (m: Managed) => ['--config', m.configFile, '--no-env-file']
 
+async function configOwner(sys: Sys, bin: string, configFile: string) {
+  const r = await sys.run(bin, ['--config', configFile, '--no-env-file', 'config', 'check'], 10000, managedEnv(sys))
+  if (r.code !== 0) return null
+  try {
+    return JSON.parse(r.stdout) as { orcaBotId?: string; stateDir?: string; api?: { listen?: string } }
+  } catch {
+    return null
+  }
+}
+
+const comparablePath = (sys: Sys, path: string) => {
+  const plain = pathsOf(sys).normalize(path).replace(/^\\\\\?\\/, '')
+  return sys.platform === 'win32' ? plain.toLowerCase() : plain
+}
+
+/** Legacy records keep their original config, state, port, and service registration. */
+export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m: Managed): Promise<void> {
+  const { join } = pathsOf(sys)
+  const { configDir, dataDir } = relayPaths(sys)
+  const expectedConfig = join(configDir, 'bots', m.instance, 'relay.toml')
+  const expectedState = join(dataDir, 'bots', m.instance)
+  if (!/^[a-z0-9-]{1,40}$/.test(m.instance) || comparablePath(sys, m.configFile) !== comparablePath(sys, expectedConfig)) {
+    throw new RelayError('This relay is not in its managed configuration folder.', 'conflict')
+  }
+  const resolvedConfig = await sys.realPath(expectedConfig).catch(() => '')
+  const resolvedState = await sys.realPath(expectedState).catch(() => null)
+  const configRoot = await sys.realPath(configDir).catch(() => configDir)
+  const stateRoot = await sys.realPath(dataDir).catch(() => dataDir)
+  if (comparablePath(sys, resolvedConfig) !== comparablePath(sys, join(configRoot, 'bots', m.instance, 'relay.toml')) ||
+      (resolvedState && comparablePath(sys, resolvedState) !== comparablePath(sys, join(stateRoot, 'bots', m.instance)))) {
+    throw new RelayError('The managed relay folders have been redirected.', 'conflict')
+  }
+  const config = await configOwner(sys, bin, m.configFile)
+  if (config?.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
+      comparablePath(sys, config.stateDir) !== comparablePath(sys, expectedState) ||
+      config.api?.listen !== `127.0.0.1:${m.port}`) {
+    throw new RelayError('Could not verify that this managed relay belongs to the selected bot.', 'conflict')
+  }
+}
+
 /** Writes a new relay.toml for a bot (its own port, state folder and tokens). */
 export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMode, taken: number[]): Promise<Managed> {
   const { join } = pathsOf(sys)
@@ -327,10 +440,16 @@ export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMo
   const instance = instanceName(bot)
   const configFile = join(paths.configDir, 'bots', instance, 'relay.toml')
   const stateDir = join(paths.dataDir, 'bots', instance)
-  if (await sys.exists(configFile)) {
-    // Set up before (and forgotten since): keep its file, and the port written in it.
-    const listen = /^\s*listen\s*=\s*"[^"]*:(\d+)"/m.exec(await sys.readText(configFile))
-    if (listen) return { instance, configFile, port: Number(listen[1]), mode }
+  for (const name of [instance, legacyInstanceName(bot)]) {
+    const file = join(paths.configDir, 'bots', name, 'relay.toml')
+    if (!(await sys.exists(file))) continue
+    const owner = await configOwner(sys, bin, file)
+    if (name !== instance && owner?.orcaBotId !== bot.id) continue
+    const match = /^127\.0\.0\.1:(\d+)$/.exec(owner?.api?.listen ?? '')
+    const saved = { instance: name, configFile: file, port: Number(match?.[1]), mode }
+    await verifyManagedRelay(sys, bin, bot.id, saved)
+    if (taken.includes(saved.port)) throw new RelayError('The saved relay port is already in use.', 'conflict')
+    return saved
   }
   const port = await freePort(sys, taken)
   if (!(await sys.exists(configFile))) {
@@ -342,7 +461,9 @@ export async function createRelay(sys: Sys, bin: string, bot: Bot, mode: RelayMo
       'Writing relay.toml'
     )
   }
-  return { instance, configFile, port, mode }
+  const managed = { instance, configFile, port, mode }
+  await verifyManagedRelay(sys, bin, bot.id, managed)
+  return managed
 }
 
 export async function installService(sys: Sys, bin: string, m: Managed): Promise<void> {
@@ -367,6 +488,7 @@ export async function stopRunning(sys: Sys, inst: Instance, port: number, waitMs
   try {
     await sys.fetch(`${inst.url}/v1/shutdown`, {
       method: 'POST',
+      redirect: 'error',
       headers: { authorization: `Bearer ${inst.token}` },
       signal: AbortSignal.timeout(3000)
     })
@@ -411,7 +533,7 @@ export class Supervisor {
     if (this.closed || this.children.has(botId)) return
     this.retrying.delete(botId)
     const logFile = pathsOf(this.sys).join(relayPaths(this.sys).dataDir, 'bots', m.instance, 'logs', 'relay.log')
-    const child = this.sys.start(bin, [...withConfig(m), 'run', '--exit-with-stdin', '--log-file', logFile])
+    const child = this.sys.start(bin, [...withConfig(m), 'run', '--exit-with-stdin', '--log-file', logFile], undefined, managedEnv(this.sys))
     const entry = { child, stopping: false, binary: bin }
     this.children.set(botId, entry)
     child.onExit((code) => {

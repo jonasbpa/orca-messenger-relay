@@ -73,13 +73,26 @@ pub fn config_base(file: Option<&Path>, cwd: &Path) -> PathBuf {
 }
 
 pub fn load(global: &Global) -> Result<Loaded, String> {
-    let env = environment(global);
     let file = config_file(global);
+    // Existing managed service registrations already pass --no-env-file and an explicit
+    // config in this directory. They can keep running with the same registration on update.
+    let managed = global.no_env_file && global.config.as_deref().is_some_and(managed_config);
+    let env = if managed { Env::new() } else { environment(global) };
     // Relative paths in a config file are relative to that file's folder.
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let base = config_base(file.as_deref(), &cwd);
     let config = relay_server::config::load(file.as_deref(), &env, &base)?;
     Ok(Loaded { config, file })
+}
+
+fn managed_config(file: &Path) -> bool {
+    let Some(root) = user_config_dir() else { return false };
+    let bots = root.join("bots");
+    file.file_name().is_some_and(|name| name == "relay.toml")
+        && file.parent().and_then(Path::parent).is_some_and(|parent| {
+            parent == bots
+                || (parent.canonicalize().ok().zip(bots.canonicalize().ok()).is_some_and(|(a, b)| a == b))
+        })
 }
 
 /// `orca-relay config check`.

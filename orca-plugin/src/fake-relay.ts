@@ -2,7 +2,7 @@
 import type { Connector, RelayInfo } from './protocol'
 import type { Fetch } from './relay'
 
-export const ADMIN = 'a'.repeat(40)
+export const ADMIN = 'a'.repeat(64)
 export const BOT_TOKEN = '123456:ABCdefGHIjklMNOpqrSTUvwxYZ012345'
 
 export function relayInfo(connectors: Connector[] = []): RelayInfo {

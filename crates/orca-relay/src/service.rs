@@ -351,11 +351,26 @@ async fn stop(global: &Global, n: &Names) -> anyhow::Result<bool> {
         return stop_through_api(global).await;
     }
     if cfg!(target_os = "macos") {
-        // `KeepAlive` would start it again after a plain kill.
-        let target = format!("{}/{}", gui_domain(), n.label);
-        return run(Command::new("launchctl").args(["bootout", &target]), false);
+        return mac_unload(n, false);
     }
     run(Command::new("systemctl").args(["--user", "stop", &n.unit]), false)
+}
+
+/// launchd exit 113 means that the named service is absent from the GUI domain.
+fn mac_unload(n: &Names, dry_run: bool) -> anyhow::Result<bool> {
+    let target = format!("{}/{}", gui_domain(), n.label);
+    let mut bootout = Command::new("launchctl");
+    bootout.args(["bootout", &target]);
+    if dry_run {
+        return run(&mut bootout, true);
+    }
+    let absent = || {
+        without_secrets_std(&mut Command::new("launchctl"))
+            .args(["print", &target])
+            .output()
+            .map(|status| status.status.code() == Some(113))
+    };
+    Ok(absent()? || run(&mut bootout, false)? || absent()?)
 }
 
 /// Where to reach the relay's API from this machine (a wildcard listen address via loopback).
@@ -500,25 +515,25 @@ fn uninstall(n: &Names, dry_run: bool) -> anyhow::Result<bool> {
     }
     if cfg!(target_os = "macos") {
         let path = home()?.join("Library/LaunchAgents").join(format!("{}.plist", n.label));
-        let uid = without_secrets_std(&mut Command::new("id"))
-            .arg("-u")
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let ok =
-            run(Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{}", n.label)]), dry_run)?;
-        if !dry_run {
-            let _ = std::fs::remove_file(&path);
+        let ok = mac_unload(n, dry_run)?;
+        if ok && !dry_run {
+            remove_registration(&path)?;
         }
         return Ok(ok);
     }
     let ok = run(Command::new("systemctl").args(["--user", "disable", "--now", &n.unit]), dry_run)?;
-    if !dry_run {
-        let _ = std::fs::remove_file(home()?.join(".config/systemd/user").join(&n.unit));
-        let _ =
-            without_secrets_std(&mut Command::new("systemctl")).args(["--user", "daemon-reload"]).status();
+    if ok && !dry_run {
+        remove_registration(&home()?.join(".config/systemd/user").join(&n.unit))?;
+        return run(Command::new("systemctl").args(["--user", "daemon-reload"]), false);
     }
     Ok(ok)
+}
+
+fn remove_registration(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn status(n: &Names) -> anyhow::Result<bool> {
