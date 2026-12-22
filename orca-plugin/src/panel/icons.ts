@@ -79,4 +79,3 @@ export const MARKS: Record<string, { color: string; glyph: string; filled: boole
   },
   custom: { color: '#7C5CDB', glyph: 'M7 7h4v4H7zM13 13h4v4h-4zM7 13h4v4H7zM15 6.5v5M12.5 9h5', filled: false }
 }
-

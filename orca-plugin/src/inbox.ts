@@ -33,4 +33,3 @@ export function webhookPrompt(botName: string): string {
     'Until the URL is in the panel, the relay keeps the messages it receives and delivers them once the webhook is set.'
   ].join('\n')
 }
-
