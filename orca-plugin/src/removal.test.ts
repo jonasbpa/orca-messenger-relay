@@ -517,3 +517,11 @@ test('a relay that had no webhook, or one already gone, is not said to have an u
     await stop?.()
   }
 })
+
+test('a stray file in the bots folder is not another relay', async () => {
+  const s = await scene()
+  s.sys.files.set('/home/u/.config/orca-relay/bots/.DS_Store', 'finder')
+  assert.equal((await s.run({ expectedHookId: HOOK })).notice, undefined)
+  assert.ok(!s.bound())
+  s.gone()
+})

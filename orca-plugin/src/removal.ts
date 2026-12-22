@@ -60,7 +60,8 @@ async function usedElsewhere(r: Removal, others: Instance[], hookId: string): Pr
     try {
       text = await sys.readText(file)
     } catch (err) {
-      return (err as NodeJS.ErrnoException).code !== 'ENOENT'
+      // ENOTDIR: a stray file where a relay's folder would be, such as Finder's .DS_Store.
+      return !['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')
     }
     const hook = webhookOfConfig(text)
     return hook ? hook.orcaHookId === hookId : text.includes(hookId)

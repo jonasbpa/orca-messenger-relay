@@ -43,7 +43,10 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     },
     readText: async (p) => {
       const v = sys.files.get(norm(p))
-      if (v === undefined) throw Object.assign(new Error(`ENOENT ${p}`), { code: 'ENOENT' })
+      if (v === undefined) {
+        const code = [...sys.files.keys()].some((file) => norm(p).startsWith(`${file}/`)) ? 'ENOTDIR' : 'ENOENT'
+        throw Object.assign(new Error(`${code} ${p}`), { code })
+      }
       return v
     },
     readDiscovery: (p) => sys.readText(p),
