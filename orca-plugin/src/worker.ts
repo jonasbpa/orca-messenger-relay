@@ -37,18 +37,21 @@ import type { Bot, BotAvatar, ConnectorEdit, LinkInfo, LocalRelayBuild, Settings
 import {
   checkTelegramToken,
   checkToken,
+  connectorJob,
   connectors,
   createInvite,
   markRequest,
-  revokeInvite,
   olderVersion,
   pairing,
   RelayError,
   relayUrl,
   removeConnector,
+  reviewConnector,
+  revokeInvite,
   saveConnector,
   saveSettings,
   sendTest,
+  startJob,
   waitForRestart
 } from './relay'
 import { pathsOf, realSys, relayPaths, type Sys } from './system'
@@ -580,15 +583,24 @@ class Relays {
     }
   }
 
-  /** Runs an edit on the selected bot's relay, then waits for the relay to restart. */
-  async edited(botId: string, run: (url: string, token: string) => Promise<void>): Promise<View> {
+  /** Runs an edit on the selected bot's relay, then waits for the relay when it restarts (`run`
+   *  answers false when it does not). */
+  async edited(botId: string, run: (url: string, token: string) => Promise<boolean | void>): Promise<View> {
     const bot = await this.selected(botId)
     const reach = await this.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
-    await run(reach.url, reach.token)
-    await this.restarted(reach)
+    if ((await run(reach.url, reach.token)) !== false) await this.restarted(reach)
     this.notify()
     return this.viewFor(bot)
+  }
+
+  /** The bot's relay on this computer: only there are connectors of the owner's own added. */
+  async localRelay(botId: string): Promise<Reach> {
+    const reach = await this.reach(await this.selected(botId))
+    if (reach?.kind !== 'local') {
+      throw new RelayError("A connector of your own is added and set up on the relay's computer.", 'conflict')
+    }
+    return reach
   }
 
   async localTranscription(botId: string) {
@@ -979,14 +991,32 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.saveConnector', async (edit: ConnectorEdit): Promise<View> => {
     const { botId, ...rest } = edit
-    if (rest.custom) {
-      // A command line goes only to a relay on this machine, with its session token.
-      const bot = await relays.selected(botId)
-      if ((await relays.reach(bot))?.kind !== 'local') {
-        throw new RelayError("A connector of your own is added on the relay's machine.", 'conflict')
-      }
-    }
+    if (rest.review !== undefined || rest.channel !== undefined || rest.settings) await relays.localRelay(botId)
     return relays.edited(botId, (url, token) => saveConnector(deps.sys.fetch, url, token, rest))
+  })
+
+  // Adding a connector of the owner's own. The relay does the reading and the running, with the
+  // session token only this computer has; the worker passes on what the owner chose.
+  orca.panels.handle('relay.pickConnectorPath', async ({ botId, kind }, context) => {
+    await relays.localRelay(botId)
+    if (kind !== 'folder' && kind !== 'program') throw new RelayError('Unknown path kind.', 'invalid_params')
+    return pickOnce(() => deps.sys.pickFile(kind === 'folder' ? 'connector' : 'program', context.signal))
+  })
+  orca.panels.handle('relay.reviewConnector', async ({ botId, path, args }) => {
+    const { url, token } = await relays.localRelay(botId)
+    return reviewConnector(deps.sys.fetch, url, token, String(path ?? ''), (args ?? []).map(String))
+  })
+  orca.panels.handle('relay.startConnectorJob', async ({ botId, kind, review }) => {
+    const { url, token } = await relays.localRelay(botId)
+    return startJob(deps.sys.fetch, url, token, kind, String(review))
+  })
+  orca.panels.handle('relay.connectorJob', async ({ botId, id }) => {
+    const { url, token } = await relays.localRelay(botId)
+    return connectorJob(deps.sys.fetch, url, token, String(id))
+  })
+  orca.panels.handle('relay.cancelConnectorJob', async ({ botId, id }) => {
+    const { url, token } = await relays.localRelay(botId)
+    return connectorJob(deps.sys.fetch, url, token, String(id), true)
   })
 
   orca.panels.handle('relay.saveSettings', (edit: SettingsEdit): Promise<View> => {

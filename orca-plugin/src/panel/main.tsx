@@ -77,26 +77,28 @@ store.subscribe(() => {
 // "5 min ago" stays true.
 setInterval(() => store.set({ now: Date.now() }), 30000)
 
-/** While the WhatsApp tab shows a connector waiting to pair, its QR code is fetched every few
- *  seconds (WhatsApp renews it). */
+/** The connectors of the tab on screen that wait to be linked. */
+const waiting = () => {
+  const { view: v, tab } = store.state
+  if ((tab !== 'whatsapp' && tab !== 'custom') || v?.focus !== 'bot' || !v.link) return []
+  return connectorsOn(v.relay, tab).filter((c) => c.enabled && c.state === 'pairing')
+}
+
+/** While a tab shows a connector waiting to be linked, its QR code or code is fetched every few
+ *  seconds (it is renewed). */
 let polling = false
 async function pollPairing(): Promise<void> {
-  const v = store.state.view
-  if (polling || document.visibilityState !== 'visible' || store.state.tab !== 'whatsapp' || v?.focus !== 'bot' || !v.link) return
+  if (polling || document.visibilityState !== 'visible') return
   polling = true
   try {
-    for (const c of connectorsOn(v.relay, 'whatsapp')) {
-      if (c.enabled && c.state === 'pairing') await store.loadPairing(c.id)
-    }
+    for (const c of waiting()) await store.loadPairing(c.id)
   } finally {
     polling = false
   }
 }
 setInterval(() => void pollPairing(), 3000)
 store.subscribe(() => {
-  const v = store.state.view
-  if (store.state.tab !== 'whatsapp' || v?.focus !== 'bot' || !v.link) return
-  if (connectorsOn(v.relay, 'whatsapp').some((c) => c.state === 'pairing' && !store.state.pairing[c.id])) void pollPairing()
+  if (waiting().some((c) => !store.state.pairing[c.id])) void pollPairing()
 })
 
 // The Settings tab asks Orca for the bot's webhooks the first time it shows.

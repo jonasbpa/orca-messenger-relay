@@ -80,3 +80,7 @@ allowed = ["<your phone number, digits with country code>"]
 # command = ["node", "connectors/baileys/src/main.js"]
 # [connector.settings]
 # allowed = ["15551234567"]
+#
+# A connector added in the Orca panel also has `name`, `folder`, `approved` (what you approved; it
+# does not run once that changed) and `secrets` (which settings are never shown). Leave them to the
+# panel; a connector written here by hand needs none of them.

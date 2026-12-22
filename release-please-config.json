@@ -25,7 +25,11 @@
       "extra-files": [
         { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
         { "type": "json", "path": "connectors/baileys/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "connectors/baileys/orca-connector.json", "jsonpath": "$.version" },
         { "type": "generic", "path": "connectors/baileys/src/connector.js" },
+        { "type": "json", "path": "connectors/template/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "connectors/template/orca-connector.json", "jsonpath": "$.version" },
+        { "type": "generic", "path": "connectors/template/src/connector.js" },
         { "type": "generic", "path": "connectors/whatsmeow/connector.go" },
         { "type": "json", "path": "orca-plugin.json", "jsonpath": "$.version" },
         { "type": "json", "path": "orca-plugin/package.json", "jsonpath": "$.version" },

@@ -117,10 +117,16 @@ func (c *connector) fixture(name string) (*events.Message, error) {
 		stranger := types.JID{User: fixtureStranger, Server: types.DefaultUserServer}
 		evt.Info.Chat, evt.Info.Sender = stranger, stranger
 		evt.Message = &waE2E.Message{Conversation: proto.String("let me in")}
-	case "group":
+	case "group", "groupMention":
 		evt.Info.Chat = types.JID{User: "120363000000000000", Server: types.GroupServer}
 		evt.Info.IsGroup = true
 		evt.Message = &waE2E.Message{Conversation: proto.String("group chatter")}
+		if name == "groupMention" {
+			evt.Message = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String("@bot, a question"),
+				ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{fixtureBot + "@s.whatsapp.net"}},
+			}}
+		}
 	case "sticker":
 		evt.Message = &waE2E.Message{StickerMessage: &waE2E.StickerMessage{Mimetype: proto.String("image/webp"), FileLength: proto.Uint64(23)}}
 	case "location":

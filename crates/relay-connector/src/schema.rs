@@ -11,7 +11,7 @@ fn entry<T: JsonSchema>() -> Value {
     schema.to_value()
 }
 
-/// `(file name, schema)` for every protocol message.
+/// `(file name, schema)` for every protocol message, and the connector manifest.
 pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
     vec![
         ("initialize.params.json", entry::<InitializeParams>()),
@@ -45,6 +45,8 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("health.result.json", entry::<Health>()),
         ("test.simulateInbound.params.json", entry::<SimulateInbound>()),
         ("test.simulateInbound.result.json", entry::<Simulated>()),
+        // Not a message: the file that describes a connector folder.
+        ("connector-manifest.json", entry::<crate::manifest::Manifest>()),
     ]
 }
 

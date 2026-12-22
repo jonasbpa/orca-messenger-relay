@@ -36,6 +36,7 @@ async fn sends_through_an_external_connector() {
         command: program.split_whitespace().map(String::from).collect(),
         settings: json!({"allowed": ["15551234567"]}),
         enabled: true,
+        ..Default::default()
     });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let done = tokio::spawn(relay_server::run(
@@ -122,6 +123,7 @@ async fn retries_a_connector_that_failed_to_start() {
         command: vec![late.to_string_lossy().into_owned()],
         settings: json!({"allowed": ["15551234567"]}),
         enabled: true,
+        ..Default::default()
     });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let done = tokio::spawn(relay_server::run(

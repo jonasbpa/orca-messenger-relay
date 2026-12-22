@@ -6,7 +6,8 @@ export type Shape = { d?: string; circle?: [number, number, number]; fill?: bool
 
 export const ICONS: Record<string, Shape[]> = {
   home: [{ d: 'M3 10.5 12 3l9 7.5' }, { d: 'M5.5 9v11h13V9' }, { d: 'M10 20v-6h4v6' }],
-  custom: [{ d: 'M4 4h7v7H4z' }, { d: 'M13 13h7v7h-7z' }, { d: 'M4 13h7v7H4z' }, { d: 'M16.5 3.5v7M13 7h7' }],
+  // A plug.
+  custom: [{ d: 'M8.5 3v5M15.5 3v5' }, { d: 'M5.5 8h13v3.5a6.5 6.5 0 0 1-13 0z' }, { d: 'M12 18v3.5' }],
   // The Service tab: a server.
   service: [{ d: 'M4 4h16v6H4zM4 14h16v6H4z' }, { d: 'M8 7h.01M8 17h.01' }],
   // The relay (the plugin's own icon): Lucide "waypoints" (ISC License, see THIRD_PARTY_NOTICES.md).
@@ -39,8 +40,8 @@ export const ICONS: Record<string, Shape[]> = {
   external: [{ d: 'M14 4h6v6M20 4l-9 9' }, { d: 'M18 14v6H4V6h6' }],
   link: [{ d: 'M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1' }, { d: 'M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1' }],
   unlink: [{ d: 'M15 9.5 18.5 6a3 3 0 0 0-4.2-4.2L11 5' }, { d: 'M9 14.5 5.5 18a3 3 0 0 0 4.2 4.2L13 19' }, { d: 'M3 3l18 18' }],
-  users: [{ circle: [9, 8, 3.5] }, { d: 'M2.5 20a6.5 6.5 0 0 1 13 0' }, { d: 'M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14a6.5 6.5 0 0 1 3.5 6' }],
-  group: [{ d: 'M4 5h16v11H9l-5 4z' }, { d: 'M8 9.5h8M8 12.5h5' }],
+  person: [{ circle: [12, 8, 4] }, { d: 'M4.5 20.5a7.5 7.5 0 0 1 15 0' }],
+  group: [{ circle: [9, 8, 3.5] }, { d: 'M2.5 20a6.5 6.5 0 0 1 13 0' }, { d: 'M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14a6.5 6.5 0 0 1 3.5 6' }],
   clock: [{ circle: [12, 12, 9] }, { d: 'M12 7v5l3.5 2' }],
   download: [{ d: 'M12 3.5v12M6.5 10l5.5 5.5 5.5-5.5' }, { d: 'M4 20h16' }],
   key: [{ circle: [7.5, 15.5, 4] }, { d: 'M10.5 12.5 20 3M16 7l3 3M14 9l2 2' }],
@@ -77,5 +78,5 @@ export const MARKS: Record<string, { color: string; glyph: string; filled: boole
       'M8.2 6.3h7.6a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3h-3.3l-3.6 3v-3h-.7a3 3 0 0 1-3-3V9.3a3 3 0 0 1 3-3zM8.3 9.2v1.5h7.4V9.2zM8.3 12.3v1.5h4.6v-1.5z',
     filled: true
   },
-  custom: { color: '#7C5CDB', glyph: 'M7 7h4v4H7zM13 13h4v4h-4zM7 13h4v4H7zM15 6.5v5M12.5 9h5', filled: false }
+  custom: { color: '#7C5CDB', glyph: 'M9.8 6v3.2M14.2 6v3.2M7.8 9.2h8.4v2.3a4.2 4.2 0 0 1-8.4 0zM12 15.7V18.5', filled: false }
 }

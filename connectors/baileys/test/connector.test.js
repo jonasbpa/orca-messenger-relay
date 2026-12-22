@@ -1,7 +1,7 @@
 // Drives the connector process over stdio, as the relay does, in conformance mode.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -108,4 +108,11 @@ test('commands succeed or fail with the right kind', async () => {
   assert.equal((await request('group.leave', { chat })).error.data.kind, 'invalid');
   assert.equal((await request('no.such', {})).error.code, -32601);
   assert.equal((await request('health')).result.connected, true);
+});
+
+test('the manifest names the versions this folder really uses', async () => {
+  const read = async (name) => JSON.parse(await readFile(new URL(`../${name}`, import.meta.url), 'utf8'));
+  const [manifest, pkg] = [await read('orca-connector.json'), await read('package.json')];
+  assert.equal(manifest.version, pkg.version);
+  assert.ok(manifest.install.command.includes(pkg.packageManager.split('+')[0]), 'the pinned pnpm');
 });

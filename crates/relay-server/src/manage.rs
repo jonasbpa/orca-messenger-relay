@@ -1,8 +1,8 @@
 //! Connector settings through the API: `GET /v1/connectors` lists them (no secret ever goes out,
 //! only whether one is set) and `PUT /v1/connectors/{id}` adds or changes one. This is what the
 //! Orca plugin panel uses. An edit is written to `relay.toml` in place (comments and layout
-//! kept), checked the way the relay loads its configuration, and then the relay restarts its
-//! connectors with the new file.
+//! kept), checked the way the relay loads its configuration, and then only the
+//! connector it touches starts again (`connectors.rs`).
 //!
 //! The endpoints are deliberately narrow: a new connector comes from a fixed preset, and only
 //! `enabled`, the allowlist, groups and the Telegram bot token can change. A connector of your
@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use relay_connector::manifest::{IdFormat, Manifest, SettingKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
@@ -59,7 +60,7 @@ fn secret_keys(kind: &str) -> &'static [&'static str] {
 }
 
 /// The body of `PUT /v1/connectors/{id}`. Every field is optional; what is left out stays.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Edit {
     /// Needed to add a connector: `telegram`, `whatsmeow` or `whatsapp-rust`.
@@ -67,6 +68,10 @@ pub struct Edit {
     pub enabled: Option<bool>,
     /// Who may talk: Telegram user ids, WhatsApp phone numbers (digits with country code).
     pub allowed: Option<Vec<String>>,
+    /// People to add to or take out of `allowed` as it is when the edit is written, so an
+    /// invite used meanwhile is not lost.
+    pub add_allowed: Option<Vec<String>>,
+    pub remove_allowed: Option<Vec<String>>,
     /// Telegram only: the bot token from @BotFather.
     pub token: Option<String>,
     /// Group chats: `off`, `mentions` (only messages that mention the bot or reply to it) or
@@ -74,6 +79,9 @@ pub struct Edit {
     pub groups: Option<String>,
     /// Group chat ids the bot takes part in.
     pub allowed_groups: Option<Vec<String>>,
+    /// Like `addAllowed` and `removeAllowed`, for `allowedGroups`.
+    pub add_groups: Option<Vec<String>>,
+    pub remove_groups: Option<Vec<String>>,
     /// Who may talk in those groups: `allowed` (the senders in `allowed`) or `anyone`.
     pub group_senders: Option<String>,
     /// Leave groups the owner has not allowed after a while (`autoLeave`), and after how many
@@ -85,12 +93,51 @@ pub struct Edit {
     /// ...and the program that runs it, with its arguments. The API takes these two only with
     /// the session token of the discovery file (a program on the relay's own machine).
     pub command: Option<Vec<String>>,
+    /// The digest of the review the owner approved (`POST /v1/custom/review`): adds that
+    /// connector, or approves it again after it changed. Session token only.
+    pub review: Option<String>,
+    /// The connector's own settings, as its manifest declares them; `null` or `""` clears one.
+    /// Session token only.
+    pub settings: Option<serde_json::Map<String, Value>>,
+    /// The review named by `review`, found and checked again by the API.
+    #[serde(skip)]
+    pub reviewed: Option<crate::custom::Review>,
+    /// The approved manifest of the connector being edited.
+    #[serde(skip)]
+    pub manifest: Option<Manifest>,
 }
 
 impl Edit {
     /// Whether the edit adds a connector of its own (a command line).
     pub fn custom(&self) -> bool {
         self.channel.is_some() || self.command.is_some()
+    }
+
+    fn adds_or_removes(&self) -> bool {
+        [&self.add_allowed, &self.remove_allowed, &self.add_groups, &self.remove_groups]
+            .iter()
+            .any(|l| l.is_some())
+    }
+
+    /// The same edit with whole lists, from what the connector has now.
+    fn resolved(&self, now: Option<&ConnectorConfig>) -> Self {
+        let allowed = now.map(|c| c.allowed()).unwrap_or_default();
+        let groups = now.map(|c| c.groups().allowed).unwrap_or_default();
+        Self {
+            allowed: with_changes(
+                self.allowed.as_ref(),
+                allowed,
+                self.add_allowed.as_ref(),
+                self.remove_allowed.as_ref(),
+            ),
+            allowed_groups: with_changes(
+                self.allowed_groups.as_ref(),
+                groups,
+                self.add_groups.as_ref(),
+                self.remove_groups.as_ref(),
+            ),
+            ..self.clone()
+        }
     }
 }
 
@@ -101,13 +148,7 @@ fn custom_connector(
     channel: Option<&str>,
     command: Option<&[String]>,
 ) -> Result<(String, Vec<String>), EditError> {
-    let channel = channel.map(str::trim).unwrap_or_default().to_ascii_lowercase();
-    if channel.is_empty()
-        || channel.len() > 40
-        || !channel.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-    {
-        return Err(invalid("channel: lowercase letters, digits, - or _ (up to 40)"));
-    }
+    let channel = channel_name(channel)?;
     let command = command.unwrap_or_default();
     if command.is_empty() || command[0].trim().is_empty() {
         return Err(invalid("command: the program that runs the connector, then its arguments"));
@@ -116,6 +157,17 @@ fn custom_connector(
         return Err(invalid(format!("command: at most {MAX_ARGS} arguments of 4096 characters")));
     }
     Ok((channel, command.to_vec()))
+}
+
+fn channel_name(channel: Option<&str>) -> Result<String, EditError> {
+    let channel = channel.map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    if channel.is_empty()
+        || channel.len() > 40
+        || !channel.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(invalid("channel: lowercase letters, digits, - or _ (up to 40)"));
+    }
+    Ok(channel)
 }
 
 /// Why an edit was refused: a bad request (400) or a conflict with how the relay is set up (409).
@@ -140,7 +192,7 @@ fn invalid(m: impl Into<String>) -> EditError {
 const MAX_ALLOWED: usize = 200;
 
 /// Checks and normalizes an allowlist for a channel.
-fn allowed_list(channel: &str, list: &[String]) -> Result<Vec<String>, EditError> {
+fn allowed_list(channel: &str, format: IdFormat, list: &[String]) -> Result<Vec<String>, EditError> {
     if list.len() > MAX_ALLOWED {
         return Err(invalid(format!("allowed: at most {MAX_ALLOWED} entries")));
     }
@@ -162,6 +214,14 @@ fn allowed_list(channel: &str, list: &[String]) -> Result<Vec<String>, EditError
                 let other = entry.chars().any(|c| !(c.is_ascii_digit() || " +-().".contains(c)));
                 if other || !(6..=20).contains(&digits.len()) {
                     return Err(invalid("allowed: WhatsApp numbers are digits with the country code"));
+                }
+                digits
+            }
+            _ if format == IdFormat::Digits => {
+                let digits: String = entry.chars().filter(char::is_ascii_digit).collect();
+                let other = entry.chars().any(|c| !(c.is_ascii_digit() || " +-().".contains(c)));
+                if other || digits.is_empty() || digits.len() > 40 {
+                    return Err(invalid("allowed: this connector's people are digits only"));
                 }
                 digits
             }
@@ -280,6 +340,48 @@ fn set_setting(table: &mut Table, key: &str, v: toml_edit::Value) -> Result<(), 
     Ok(())
 }
 
+/// Writes the settings a manifest declares. A key that was ever a secret stays one: a later
+/// manifest cannot make the relay show it.
+fn own_settings(
+    table: &mut Table,
+    manifest: Option<&Manifest>,
+    settings: &serde_json::Map<String, Value>,
+) -> Result<(), EditError> {
+    let mut secrets: Vec<String> = table
+        .get("secrets")
+        .and_then(Item::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    for (key, v) in settings {
+        let setting = manifest
+            .and_then(|m| m.setting(key))
+            .ok_or_else(|| invalid("settings: this connector has no such setting"))?;
+        if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+            if let Some(t) = table.get_mut("settings").and_then(Item::as_table_like_mut) {
+                t.remove(key);
+            }
+            continue;
+        }
+        let v = setting.value(v).map_err(|e| invalid(format!("{}: {e}", setting.label)))?;
+        let v: toml_edit::Value = match &v {
+            Value::Bool(b) => (*b).into(),
+            Value::Number(n) => match n.as_i64() {
+                Some(i) => i.into(),
+                None => n.as_f64().unwrap_or_default().into(),
+            },
+            other => other.as_str().unwrap_or_default().into(),
+        };
+        if setting.kind == SettingKind::Secret && !secrets.contains(key) {
+            secrets.push(key.clone());
+        }
+        set_setting(table, key, v)?;
+    }
+    if !secrets.is_empty() {
+        put(table, "secrets", toml_edit::Value::Array(string_array(&secrets)));
+    }
+    Ok(())
+}
+
 /// The new text of `relay.toml` with the edit applied. `existing` is the connector as the relay
 /// runs it (absent when it is added).
 pub fn apply(
@@ -301,7 +403,16 @@ pub fn apply(
             if edit.custom() {
                 return Err(invalid("command: a connector's command cannot change; add a new one instead"));
             }
+            if edit.reviewed.is_some() && (c.kind != "external" || preset_of(c).is_some()) {
+                return Err(invalid("review: this connector is one of the relay's own"));
+            }
             (c.kind.clone(), c.channel.clone())
+        }
+        None if edit.reviewed.is_some() => {
+            if edit.preset.is_some() || edit.command.is_some() {
+                return Err(invalid("review: not together with preset or command"));
+            }
+            ("external".to_string(), channel_name(edit.channel.as_deref())?)
         }
         None if edit.custom() => {
             if edit.preset.is_some() {
@@ -322,7 +433,9 @@ pub fn apply(
     if edit.token.is_some() && !secret_keys(&kind).contains(&"token") {
         return Err(invalid(format!("token: the {kind} connector takes no token")));
     }
-    let allowed = edit.allowed.as_deref().map(|l| allowed_list(&channel, l)).transpose()?;
+    let manifest = edit.reviewed.as_ref().and_then(|r| r.manifest.as_ref()).or(edit.manifest.as_ref());
+    let format = manifest.and_then(|m| m.people.as_ref()).map(|p| p.format).unwrap_or_default();
+    let allowed = edit.allowed.as_deref().map(|l| allowed_list(&channel, format, l)).transpose()?;
     let token = edit.token.as_deref().map(telegram_token).transpose()?;
     if edit.groups.as_deref().is_some_and(|g| config::GroupMode::parse(g).is_none()) {
         return Err(invalid("groups: off, mentions or all"));
@@ -338,7 +451,10 @@ pub fn apply(
         }
         let mut t = Table::new();
         t.insert("id", value(id));
-        if edit.custom() {
+        if edit.reviewed.is_some() {
+            t.insert("kind", value("external"));
+            t.insert("channel", value(channel.as_str()));
+        } else if edit.custom() {
             let (channel, command) = custom_connector(edit.channel.as_deref(), edit.command.as_deref())?;
             t.insert("kind", value("external"));
             t.insert("channel", value(channel));
@@ -362,6 +478,25 @@ pub fn apply(
         tables.push(t);
     }
     let table = find(&mut doc, id).expect("present");
+    if let Some(r) = &edit.reviewed {
+        put(table, "command", toml_edit::Value::Array(string_array(&r.command)));
+        put(table, "approved", r.digest.as_str().into());
+        match r.folder.as_ref().and_then(|f| f.to_str()) {
+            Some(f) => put(table, "folder", f.into()),
+            None => {
+                table.remove("folder");
+            }
+        }
+        match &r.manifest {
+            Some(m) => put(table, "name", m.name.as_str().into()),
+            None => {
+                table.remove("name");
+            }
+        }
+    }
+    if let Some(settings) = &edit.settings {
+        own_settings(table, manifest, settings)?;
+    }
     if let Some(enabled) = edit.enabled {
         put(table, "enabled", enabled.into());
     }
@@ -395,15 +530,53 @@ pub fn apply(
 }
 
 /// Applies an edit to the relay's `relay.toml`: refused for connectors the environment sets,
-/// checked as the relay would load it, then written (atomically, private). The caller restarts
-/// the relay.
-pub fn write(config: &Config, id: &str, edit: &Edit) -> Result<(), EditError> {
-    write_connector(config, id, |text, _, existing| apply(text, id, edit, existing))
+/// checked as the relay would load it, then written (atomically, private). `connectors` are the
+/// configured ones now. The caller applies the new file.
+pub fn write(
+    config: &Config,
+    connectors: &[ConnectorConfig],
+    id: &str,
+    edit: &Edit,
+) -> Result<(), EditError> {
+    write_connector(config, connectors, id, |text, file, existing| {
+        if !edit.adds_or_removes() {
+            return apply(text, id, edit, existing);
+        }
+        let current = config::parse(text, file, &config.managed_env.0, &config.base_dir)
+            .map_err(|_| EditError::Conflict("the current relay.toml could not be loaded".into()))?;
+        let connector = current.connectors.iter().find(|c| c.id == id);
+        apply(text, id, &edit.resolved(connector), existing)
+    })
+}
+
+/// `list` (or `now`, when the edit replaces nothing) with some entries added and others gone.
+fn with_changes(
+    list: Option<&Vec<String>>,
+    now: Vec<String>,
+    add: Option<&Vec<String>>,
+    remove: Option<&Vec<String>>,
+) -> Option<Vec<String>> {
+    if add.is_none() && remove.is_none() {
+        return list.cloned();
+    }
+    let mut out = list.cloned().unwrap_or(now);
+    out.retain(|x| !remove.is_some_and(|r| r.contains(x)));
+    for x in add.into_iter().flatten() {
+        if !out.contains(x) {
+            out.push(x.clone());
+        }
+    }
+    Some(out)
 }
 
 /// Adds an invited sender to the allowlist from disk, under the caller's edit lock.
-pub(crate) fn allow_invited_sender(config: &Config, id: &str, sender: &str) -> Result<(), EditError> {
-    write_connector(config, id, |text, file, _| {
+pub(crate) fn allow_invited_sender(
+    config: &Config,
+    connectors: &[ConnectorConfig],
+    id: &str,
+    sender: &str,
+) -> Result<(), EditError> {
+    write_connector(config, connectors, id, |text, file, _| {
         let current = config::parse(text, file, &config.managed_env.0, &config.base_dir)
             .map_err(|_| EditError::Conflict("the current relay.toml could not be loaded".into()))?;
         let connector = current
@@ -421,6 +594,7 @@ pub(crate) fn allow_invited_sender(config: &Config, id: &str, sender: &str) -> R
 
 fn write_connector(
     config: &Config,
+    connectors: &[ConnectorConfig],
     id: &str,
     update: impl FnOnce(&str, &Path, Option<&ConnectorConfig>) -> Result<String, EditError>,
 ) -> Result<(), EditError> {
@@ -429,7 +603,7 @@ fn write_connector(
             "this relay runs without a relay.toml; its connectors come from RELAY_* variables".into(),
         )
     })?;
-    let existing = config.connectors.iter().find(|c| c.id.eq_ignore_ascii_case(id));
+    let existing = connectors.iter().find(|c| c.id.eq_ignore_ascii_case(id));
     if let Some(c) = existing
         && c.id != id
     {
@@ -475,14 +649,14 @@ pub fn apply_remove(text: &str, id: &str) -> Result<String, EditError> {
 
 /// Removes a connector from the relay's `relay.toml` (refused for connectors the environment
 /// sets), checked and written like an edit. Its saved state (a WhatsApp session) stays in the
-/// state folder. The caller restarts the relay.
-pub fn remove(config: &Config, id: &str) -> Result<(), EditError> {
+/// state folder. The caller applies the new file.
+pub fn remove(config: &Config, connectors: &[ConnectorConfig], id: &str) -> Result<(), EditError> {
     let file = config.file.as_deref().ok_or_else(|| {
         EditError::Conflict(
             "this relay runs without a relay.toml; its connectors come from RELAY_* variables".into(),
         )
     })?;
-    if !config.connectors.iter().any(|c| c.id == id) {
+    if !connectors.iter().any(|c| c.id == id) {
         return Err(EditError::Conflict(format!("unknown connector {id}")));
     }
     if config.env_managed.iter().any(|m| m == id) {
@@ -891,9 +1065,11 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
     let secrets: serde_json::Map<String, Value> = secret_keys(&c.kind)
         .iter()
+        .copied()
+        .chain(c.secrets.iter().map(String::as_str))
         .map(|k| {
-            let set = c.settings.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
-            ((*k).to_string(), json!(set))
+            let set = c.settings.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            (k.to_string(), json!(set))
         })
         .collect();
     let groups = c.groups();
@@ -902,6 +1078,7 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
         "kind": c.kind,
         "channel": c.channel,
         "preset": preset_of(c),
+        "name": c.name,
         "enabled": c.enabled,
         "allowed": c.allowed(),
         "secrets": secrets,
@@ -912,6 +1089,42 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
             "senders": if groups.anyone { "anyone" } else { "allowed" },
         },
     })
+}
+
+/// What the panel shows of a connector of the owner's own: its manifest's texts and the values
+/// of its settings, never a secret's. `local` adds what it runs.
+pub fn describe_custom(c: &ConnectorConfig, manifest: Option<&Manifest>, local: bool) -> Value {
+    let settings: Vec<Value> = manifest
+        .iter()
+        .flat_map(|m| m.settings.iter())
+        .map(|s| {
+            let mut v = json!(s);
+            let kept = c.settings.get(&s.key);
+            if s.kind == SettingKind::Secret || c.secrets.contains(&s.key) {
+                v["type"] = json!("secret");
+                v["set"] = json!(kept.is_some());
+            } else {
+                v["value"] = json!(kept);
+            }
+            v
+        })
+        .collect();
+    let mut out = json!({
+        "approved": c.approved.is_some(),
+        "description": manifest.and_then(|m| m.description.as_ref()),
+        "version": manifest.and_then(|m| m.version.as_ref()),
+        "homepage": manifest.and_then(|m| m.homepage.as_ref()),
+        "icon": manifest.and_then(|m| m.icon.as_ref()),
+        "loginSteps": manifest.map(|m| m.login_steps.as_slice()).unwrap_or_default(),
+        "people": manifest.and_then(|m| m.people.as_ref()),
+        "groupIds": manifest.and_then(|m| m.groups.as_ref()),
+        "settings": settings,
+    });
+    if local {
+        out["command"] = json!(c.command);
+        out["folder"] = json!(c.folder);
+    }
+    out
 }
 
 /// Why the connectors cannot be edited through the API, if they cannot.
@@ -934,7 +1147,25 @@ mod tests {
             command: command.iter().map(|s| s.to_string()).collect(),
             settings: json!({}),
             enabled: true,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn adding_and_removing_keep_what_changed_meanwhile() {
+        let mut c = conn("signal", "external", "signal", &["signal"]);
+        c.settings = json!({"allowed": ["ana", "invited"], "allowedGroups": ["g1"]});
+        let list = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let edit = Edit {
+            add_allowed: list(&["bo", "ana"]),
+            remove_allowed: list(&["gone"]),
+            remove_groups: list(&["g1"]),
+            ..Edit::default()
+        };
+        let whole = edit.resolved(Some(&c));
+        assert_eq!(whole.allowed, list(&["ana", "invited", "bo"]));
+        assert_eq!(whole.allowed_groups, list(&[]));
+        assert_eq!(Edit::default().resolved(Some(&c)).allowed, None);
     }
 
     const FILE: &str = r#"# My relay. Keep this comment.
@@ -1243,11 +1474,12 @@ settings = { allowed = ["15550100"] }
         // Two enabled connectors for one channel: refused, and the file is unchanged.
         let before = std::fs::read_to_string(&file).unwrap();
         let edit = Edit { preset: Some("whatsapp-rust".into()), ..Edit::default() };
-        let err = write(&config, "wa2", &edit).unwrap_err();
+        let err = write(&config, &config.connectors, "wa2", &edit).unwrap_err();
         assert!(err.message().contains("two enabled connectors serve the channel whatsapp"), "{err:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 
-        write(&config, "whatsapp", &Edit { enabled: Some(false), ..Edit::default() }).unwrap();
+        write(&config, &config.connectors, "whatsapp", &Edit { enabled: Some(false), ..Edit::default() })
+            .unwrap();
         let after = config::load(Some(&file), &Env::new(), &dir).unwrap();
         assert!(!after.connectors[1].enabled);
         assert!(std::fs::read_to_string(&file).unwrap().contains("# My relay. Keep this comment."));
@@ -1255,11 +1487,20 @@ settings = { allowed = ["15550100"] }
         let env: Env = [("RELAY_TELEGRAM_ALLOWED_USERS".to_string(), "42".to_string())].into();
         let config = config::load(Some(&file), &env, &dir).unwrap();
         assert_eq!(config.env_managed, vec!["telegram".to_string()]);
-        assert!(matches!(write(&config, "telegram", &Edit::default()), Err(EditError::Conflict(_))));
-        assert!(matches!(write(&config, "TELEGRAM", &Edit::default()), Err(EditError::Conflict(_))));
+        assert!(matches!(
+            write(&config, &config.connectors, "telegram", &Edit::default()),
+            Err(EditError::Conflict(_))
+        ));
+        assert!(matches!(
+            write(&config, &config.connectors, "TELEGRAM", &Edit::default()),
+            Err(EditError::Conflict(_))
+        ));
 
         let no_file = config::load(None, &Env::new(), &dir).unwrap();
-        assert!(matches!(write(&no_file, "telegram", &Edit::default()), Err(EditError::Conflict(_))));
+        assert!(matches!(
+            write(&no_file, &no_file.connectors, "telegram", &Edit::default()),
+            Err(EditError::Conflict(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

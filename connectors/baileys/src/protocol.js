@@ -1,5 +1,6 @@
-// JSON-RPC 2.0 over newline-delimited JSON (docs/connector-protocol.md). stdout carries protocol
-// messages only; logs go to stderr.
+// JSON-RPC 2.0, one JSON message per line (docs/connector-protocol.md). stdout carries protocol
+// messages only; everything for people goes to stderr with `log`. Nothing here is about WhatsApp:
+// copy it as it is.
 import { createInterface } from 'node:readline';
 
 export const codes = {
@@ -30,6 +31,8 @@ export const unsupported = (what) => new RpcError(codes.unsupported, 'unsupporte
 export const notFound = (message) => new RpcError(codes.notFound, 'notFound', message);
 export const invalid = (message) => new RpcError(codes.invalid, 'invalid', message);
 export const tooLarge = (message) => new RpcError(codes.tooLarge, 'tooLarge', message);
+export const invalidRequest = (message) => new RpcError(codes.invalidRequest, 'invalid', message);
+export const methodNotFound = (method) => new RpcError(codes.methodNotFound, undefined, `method not found: ${method}`);
 export const notConnected = () => new RpcError(codes.notConnected, 'notConnected', 'not connected to WhatsApp');
 
 /** One end of the pipe: sends requests and notifications, serves incoming requests. */

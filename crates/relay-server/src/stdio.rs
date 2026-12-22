@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use relay_connector::rpc::{Incoming, RpcPeer};
 use relay_connector::{
     Answer, AuditEvent, Command, CommandResult, Connector, ConnectorContext, ConnectorError, ConnectorState,
-    Inbound, InitializeResult, LogLine, Pairing, Status,
+    Inbound, InitializeResult, LogLine, Pairing, Problem, Status,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -22,7 +22,8 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::process::{find_on_path, without_secrets};
+use crate::custom::Launch;
+use crate::process::{find_on_path, kill_tree, own_group, without_secrets};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Uploads to a platform can take a while.
@@ -41,8 +42,7 @@ struct Running {
 
 pub struct StdioConnector {
     id: String,
-    command: Vec<String>,
-    base_dir: PathBuf,
+    launch: Launch,
     current: Arc<Mutex<Option<Running>>>,
     peer: Arc<std::sync::Mutex<Option<RpcPeer>>>,
     stopping: Arc<AtomicBool>,
@@ -54,12 +54,17 @@ pub struct StdioConnector {
 }
 
 impl StdioConnector {
-    /// `command[0]` is resolved next to the relay binary, then against `base_dir`, then on PATH.
+    /// A command from relay.toml: `command[0]` is resolved next to the relay binary, then
+    /// against `base_dir`, then on PATH.
     pub fn new(id: &str, command: Vec<String>, base_dir: PathBuf) -> Self {
+        Self::approved(id, Launch { command, dir: base_dir, folder: None, approved: None })
+    }
+
+    /// A connector the owner approved: run only while the approval holds.
+    pub fn approved(id: &str, launch: Launch) -> Self {
         Self {
             id: id.into(),
-            command,
-            base_dir,
+            launch,
             current: Arc::default(),
             peer: Arc::default(),
             stopping: Arc::default(),
@@ -134,19 +139,108 @@ fn dispatch(
     false
 }
 
-/// Starts the process and runs the handshake.
+/// The secret-looking values of a connector's settings, never copied into the log or an error.
+/// Every text setting counts: the relay does not know which one a hand-written connector keeps
+/// secret.
+fn redactions(settings: &Value) -> Vec<String> {
+    let Some(map) = settings.as_object() else { return Vec::new() };
+    let mut out: Vec<String> = map
+        .iter()
+        .filter(|(k, _)| !relay_connector::manifest::RESERVED_SETTINGS.contains(&k.as_str()))
+        .filter_map(|(_, v)| v.as_str())
+        .filter(|v| v.len() >= 8)
+        .map(String::from)
+        .collect();
+    // The longest first, so a value inside another does not leave the rest of it.
+    out.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    out
+}
+
+fn redact(line: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(line.to_string(), |l, s| l.replace(s.as_str(), "********"))
+}
+
+/// Adds the defaults of the settings the owner left alone, and names a required one that is
+/// missing.
+fn fill_settings(
+    manifest: &relay_connector::manifest::Manifest,
+    settings: &mut Value,
+) -> Result<(), Problem> {
+    if !settings.is_object() {
+        *settings = Value::Object(Default::default());
+    }
+    for s in &manifest.settings {
+        let empty = settings.get(&s.key).is_none_or(|v| v.is_null() || v.as_str() == Some(""));
+        if !empty {
+            continue;
+        }
+        match &s.default {
+            Some(d) => settings[&s.key] = d.clone(),
+            None if s.required => {
+                return Err(Problem::new("settings", format!("Fill in “{}” to connect.", s.label)));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Starts the connector and tells the relay why it could not, in words the owner can act on.
 async fn launch(
     id: &str,
-    command: &[String],
-    base_dir: &Path,
+    launch: &Launch,
     ctx: &ConnectorContext,
     invalid: Arc<AtomicU64>,
 ) -> Result<(Running, InitializeResult), ConnectorError> {
-    let program = command.first().ok_or_else(|| ConnectorError::invalid("empty connector command"))?;
-    let program = resolve_program(program, base_dir);
+    let result = try_launch(id, launch, ctx, invalid).await;
+    match result {
+        Ok(r) => Ok(r),
+        Err((e, problem)) => {
+            ctx.events.problem(problem).await;
+            Err(e)
+        }
+    }
+}
+
+/// Starts the process and runs the handshake.
+async fn try_launch(
+    id: &str,
+    launch: &Launch,
+    ctx: &ConnectorContext,
+    invalid: Arc<AtomicU64>,
+) -> Result<(Running, InitializeResult), (ConnectorError, Problem)> {
+    let plain = |code: &str, e: ConnectorError| {
+        let p = Problem::new(code, e.message.clone());
+        (e, p)
+    };
+    // What runs is what the owner approved, checked before every start.
+    let checked = launch.clone();
+    let verified = tokio::task::spawn_blocking(move || checked.verify())
+        .await
+        .unwrap_or_else(|_| Err(Problem::new("crashed", "The connector's files could not be checked.")));
+    let mut params = ctx.params.clone();
+    let ready = verified.and_then(|m| match m {
+        Some(m) => fill_settings(&m, &mut params.settings),
+        None => Ok(()),
+    });
+    if let Err(p) = ready {
+        // An approval or a setting does not come back by itself; anything else may be put right
+        // meanwhile.
+        let e = if matches!(p.code.as_str(), "needsReview" | "settings") {
+            ConnectorError::invalid(p.message.clone())
+        } else {
+            ConnectorError::failed(p.message.clone())
+        };
+        return Err((e, p));
+    }
+    let command = &launch.command;
+    let program = command
+        .first()
+        .ok_or_else(|| plain("missingProgram", ConnectorError::invalid("empty connector command")))?;
+    let program = resolve_program(program, &launch.dir);
     let mut cmd = Process::new(&program);
     cmd.args(&command[1..])
-        .current_dir(base_dir)
+        .current_dir(&launch.dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -155,24 +249,35 @@ async fn launch(
     if ctx.params.conformance {
         cmd.env("RELAY_CONFORMANCE", "1");
     }
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    own_group(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
-        ConnectorError::failed(format!("connector {id}: cannot start {}: {e}", program.display()))
+        let code = if e.kind() == std::io::ErrorKind::NotFound { "missingProgram" } else { "crashed" };
+        plain(
+            code,
+            ConnectorError::failed(format!("connector {id}: cannot start {}: {e}", program.display())),
+        )
     })?;
-    let stdin = child.stdin.take().ok_or_else(|| ConnectorError::failed("no stdin"))?;
-    let stdout = child.stdout.take().ok_or_else(|| ConnectorError::failed("no stdout"))?;
-    let stderr = child.stderr.take().ok_or_else(|| ConnectorError::failed("no stderr"))?;
+    let no_pipe = |what: &str| plain("crashed", ConnectorError::failed(format!("no {what}")));
+    let stdin = child.stdin.take().ok_or_else(|| no_pipe("stdin"))?;
+    let stdout = child.stdout.take().ok_or_else(|| no_pipe("stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| no_pipe("stderr"))?;
     let peer = RpcPeer::new(stdin);
 
-    // stderr → the relay's log.
+    // stderr → the relay's log, without the connector's own secrets. The last line explains a
+    // start that failed.
     let tag = id.to_string();
-    tokio::spawn(async move {
+    let last_line: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let said = last_line.clone();
+    let secrets = redactions(&ctx.params.settings);
+    let stderr_done = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let line = line.trim_end();
+            let line = redact(line.trim_end(), &secrets);
             if !line.is_empty() {
                 info!(target: "connector", "[{tag}] {line}");
+                if let Ok(mut l) = said.lock() {
+                    *l = Some(telling_line(l.take(), line));
+                }
             }
         }
     });
@@ -236,33 +341,84 @@ async fn launch(
         reader_peer.close().await;
     });
 
-    let params = serde_json::to_value(&ctx.params).unwrap_or(Value::Null);
+    let params = serde_json::to_value(&params).unwrap_or(Value::Null);
     let result = peer.request("initialize", params, HANDSHAKE_TIMEOUT).await;
     let result = match result {
-        Ok(v) => serde_json::from_value::<InitializeResult>(v)
-            .map_err(|e| ConnectorError::failed(format!("connector {id}: invalid initialize result: {e}")))?,
+        Ok(v) => serde_json::from_value::<InitializeResult>(v).map_err(|e| {
+            plain(
+                "protocol",
+                ConnectorError::failed(format!("connector {id}: invalid initialize result: {e}")),
+            )
+        })?,
         Err(e) => {
-            let _ = child.start_kill();
+            // One that ended by itself says how; one still running is ended here.
+            let status = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            end_with_children(&mut child).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), stderr_done).await;
             // A refusal of the protocol is permanent; anything else (a crash) is retried.
             let kind = if e.kind == relay_connector::ErrorKind::Invalid {
                 relay_connector::ErrorKind::Invalid
             } else {
                 relay_connector::ErrorKind::Failed
             };
-            return Err(ConnectorError::new(kind, format!("connector {id}: handshake failed: {e}")));
+            let mut problem = match (&status, &kind) {
+                (_, relay_connector::ErrorKind::Invalid) => {
+                    Problem::new("protocol", "The connector refused this relay's protocol version.")
+                }
+                (Ok(Ok(s)), _) => Problem::new(
+                    "crashed",
+                    match s.code() {
+                        Some(c) => format!("The connector stopped while starting (exit code {c})."),
+                        None => "The connector stopped while starting.".into(),
+                    },
+                ),
+                _ => Problem::new("crashed", "The connector did not answer when it started."),
+            };
+            problem.detail =
+                last_line.lock().ok().and_then(|l| l.clone()).or_else(|| Some(e.message.clone()));
+            return Err((
+                ConnectorError::new(kind, format!("connector {id}: handshake failed: {e}")),
+                problem,
+            ));
         }
     };
     if relay_connector::negotiate(&result.protocol).is_none() {
-        let _ = child.start_kill();
-        return Err(ConnectorError::invalid(format!(
-            "connector {id} speaks protocol {} (this relay speaks {})",
-            result.protocol,
-            relay_connector::PROTOCOL_VERSION
-        )));
+        end_with_children(&mut child).await;
+        return Err(plain(
+            "protocol",
+            ConnectorError::invalid(format!(
+                "connector {id} speaks protocol {} (this relay speaks {})",
+                result.protocol,
+                relay_connector::PROTOCOL_VERSION
+            )),
+        ));
     }
     let _ = open_gate.send(());
     let _ = peer.notify("initialized", Value::Object(Default::default())).await;
     Ok((Running { peer, child, overloaded }, result))
+}
+
+/// Ends a connector that could not be used, with what it started. Nothing happens to one that
+/// already ended.
+async fn end_with_children(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        kill_tree(pid).await;
+        let _ = child.start_kill();
+    }
+}
+
+/// Which stderr line says most about a crash: an error message rather than the stack trace or
+/// the version banner that runtimes print after it.
+pub(crate) fn telling_line(kept: Option<String>, new: String) -> String {
+    let says_error = |l: &str| {
+        let l = l.trim_start();
+        !l.starts_with("at ") && (l.contains("Error") || l.contains("error:") || l.starts_with("ERROR"))
+    };
+    let cut = |l: &str| l.trim().chars().filter(|c| !c.is_control()).take(300).collect::<String>();
+    match kept {
+        Some(k) if says_error(&k) && !says_error(&new) => k,
+        _ => cut(&new),
+    }
 }
 
 /// A request from the connector.
@@ -326,7 +482,7 @@ impl Connector for StdioConnector {
     }
 
     async fn start(&self, ctx: ConnectorContext) -> Result<InitializeResult, ConnectorError> {
-        let first = launch(&self.id, &self.command, &self.base_dir, &ctx, self.invalid_lines.clone()).await;
+        let first = launch(&self.id, &self.launch, &ctx, self.invalid_lines.clone()).await;
         let result = match first {
             Ok((running, result)) => {
                 *self.peer.lock().map_err(|_| ConnectorError::failed("poisoned"))? =
@@ -340,8 +496,7 @@ impl Connector for StdioConnector {
         };
         let supervisor = Supervisor {
             id: self.id.clone(),
-            command: self.command.clone(),
-            base_dir: self.base_dir.clone(),
+            launch: self.launch.clone(),
             current: self.current.clone(),
             peer: self.peer.clone(),
             stopping: self.stopping.clone(),
@@ -383,6 +538,10 @@ impl Connector for StdioConnector {
             && tokio::time::timeout(SHUTDOWN_TIMEOUT, running.child.wait()).await.is_err()
         {
             warn!("connector {} did not exit in time; killing it", self.id);
+            // What it started goes with it.
+            if let Some(pid) = running.child.id() {
+                kill_tree(pid).await;
+            }
             let _ = running.child.kill().await;
         }
         Ok(())
@@ -393,8 +552,7 @@ impl Connector for StdioConnector {
 /// that failed), and tells the relay each new handshake, whose capabilities may differ.
 struct Supervisor {
     id: String,
-    command: Vec<String>,
-    base_dir: PathBuf,
+    launch: Launch,
     current: Arc<Mutex<Option<Running>>>,
     peer: Arc<std::sync::Mutex<Option<RpcPeer>>>,
     stopping: Arc<AtomicBool>,
@@ -473,7 +631,7 @@ impl Supervisor {
                 if self.stopping.load(Ordering::SeqCst) {
                     return;
                 }
-                match launch(&self.id, &self.command, &self.base_dir, &self.ctx, self.invalid.clone()).await {
+                match launch(&self.id, &self.launch, &self.ctx, self.invalid.clone()).await {
                     // The relay stopped during the handshake: dropping it ends the process.
                     Ok(_) if self.stopping.load(Ordering::SeqCst) => return,
                     Ok((r, result)) => {
@@ -611,6 +769,27 @@ mod tests {
         .await;
         assert_eq!(replaced, Ok(true), "the overloaded connector was not replaced");
         tokio::time::timeout(Duration::from_secs(60), connector.shutdown()).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_crash_is_explained_by_its_error_line_and_never_by_a_secret() {
+        let node = [
+            "node:internal/modules/package_json_reader:301",
+            "  throw new ERR_MODULE_NOT_FOUND(packageName);",
+            "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'baileys'",
+            "    at packageResolve (node:internal/x:1:2)",
+            "}",
+            "Node.js v24.20.0",
+        ];
+        let said = node.iter().fold(None, |k, l| Some(telling_line(k, l.to_string()))).unwrap();
+        assert!(said.contains("Cannot find package"), "{said}");
+        let secrets = redactions(&serde_json::json!({
+            "token": "s3cret-value", "longer": "s3cret-value-2", "n": 1, "allowed": "15550100000"
+        }));
+        assert_eq!(
+            redact("bad s3cret-value-2 and s3cret-value for 15550100000", &secrets),
+            "bad ******** and ******** for 15550100000"
+        );
     }
 
     #[tokio::test]

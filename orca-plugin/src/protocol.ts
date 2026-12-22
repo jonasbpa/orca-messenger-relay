@@ -24,7 +24,7 @@ export type Connector = {
   preset: Preset | null
   enabled: boolean
   allowed: string[]
-  secrets: { token?: boolean }
+  secrets: Record<string, boolean | undefined>
   envManaged: boolean
   groups: { mode: GroupMode; allowed: string[]; senders: 'allowed' | 'anyone' }
   /** Started connectors: whether the connector can take part in groups. */
@@ -46,6 +46,89 @@ export type Connector = {
   invites?: InviteItem[]
   /** Names the relay saw for senders, by ID (Telegram user ID, WhatsApp number). */
   contacts?: Record<string, { name?: string; username?: string }>
+  /** Newer relays: the name the owner sees, and the platform the connector says it serves. */
+  name?: string | null
+  platform?: string | null
+  /** Why the connector cannot run, when the relay knows. */
+  problem?: Problem | null
+  /** A connector of the owner's own, as its manifest describes it. */
+  custom?: CustomInfo | null
+}
+
+/** What is wrong, in the relay's words; `detail` is the connector's own last line (untrusted). */
+export type Problem = { code: string; message: string; detail?: string }
+
+/** How a platform names a person or a group (from a manifest, untrusted text). */
+export type IdField = { label: string; hint?: string; placeholder?: string; format?: 'text' | 'digits' }
+
+export type ManifestIcon = { path: string; color?: string; filled?: boolean }
+
+/** A setting a connector declares. A secret only says whether it is `set`. */
+export type ConnectorSetting = {
+  key: string
+  label: string
+  type: 'text' | 'secret' | 'number' | 'switch' | 'choice' | 'file' | 'folder'
+  hint?: string
+  placeholder?: string
+  required?: boolean
+  default?: string | number | boolean | null
+  options?: { value: string; label: string }[]
+  value?: string | number | boolean | null
+  set?: boolean
+}
+
+export type CustomInfo = {
+  /** The owner reviewed it (connectors added by hand in relay.toml have no review). */
+  approved: boolean
+  description: string | null
+  version: string | null
+  homepage: string | null
+  icon: ManifestIcon | null
+  loginSteps: string[]
+  people: IdField | null
+  groupIds: IdField | null
+  settings: ConnectorSetting[]
+  /** Why the approval no longer holds: it changed, or its folder is gone. */
+  problem?: Problem | null
+  /** Only for the panel on the relay's own computer. */
+  command?: string[]
+  folder?: string | null
+}
+
+/** What adding a connector would run, exactly, as the relay read it. */
+export type Review = {
+  digest: string
+  /** The files whose change asks for a new review; `entry` is false when none of them is code. */
+  watched?: { files: string[]; entry: boolean }
+  folder: string | null
+  dir: string
+  manifest: {
+    name: string
+    description?: string
+    version?: string
+    homepage?: string
+    icon?: ManifestIcon
+    settings?: ConnectorSetting[]
+  } | null
+  command: string[]
+  needs: { name: string; min?: string; url?: string; path?: string | null }[]
+  install: { command: string[]; found: boolean; done: boolean } | null
+}
+
+export type ReviewAnswer =
+  | { review: Review; suggest: { id: string; channel: string }; returning: boolean }
+  | { problem: Problem }
+
+/** An install or a quick check the relay runs while a connector is added. */
+export type Job = {
+  id: string
+  kind: 'install' | 'check'
+  review: string
+  state: 'running' | 'done' | 'failed' | 'cancelled'
+  problem?: Problem
+  output: string[]
+  failed: { name: string; detail?: string | null }[]
+  checks: number
 }
 
 /** Someone not allowed who wrote to the bot, or a group it is in. `preview` is untrusted. */
@@ -206,6 +289,11 @@ export type ConnectorEdit = {
   preset?: Preset
   enabled?: boolean
   allowed?: string[]
+  /** People and groups to add or take out, whatever the lists hold when the relay saves. */
+  addAllowed?: string[]
+  removeAllowed?: string[]
+  addGroups?: string[]
+  removeGroups?: string[]
   /** Telegram bot token; left out keeps the saved one. */
   token?: string
   groups?: GroupMode
@@ -213,9 +301,12 @@ export type ConnectorEdit = {
   groupSenders?: 'allowed' | 'anyone'
   autoLeave?: boolean
   autoLeaveMinutes?: number
-  /** Adding a connector of your own (instead of `preset`): its channel and the program that runs
-   *  it. Only a relay on this machine takes it. */
-  custom?: { channel: string; command: string[] }
+  /** The digest of a review the owner approved: adds that connector on `channel`, or approves a
+   *  changed one again. Only a relay on this machine takes it, and `settings` too. */
+  review?: string
+  channel?: string
+  /** The connector's own settings that change; `null` clears one. */
+  settings?: Record<string, string | number | boolean | null>
 }
 
 type BotInput = { botId: string }
@@ -248,6 +339,14 @@ declare module 'orca' {
     'relay.stop': { input: BotInput; output: View }
     /** Adds or changes a channel on the bot's relay, then waits for the relay to come back. */
     'relay.saveConnector': { input: ConnectorEdit; output: View }
+    /** Shows the system's dialog for a connector's folder or program, or a path setting. */
+    'relay.pickConnectorPath': { input: BotInput & { kind: 'folder' | 'program' }; output: { path: string | null; supported: boolean } }
+    /** Reads a connector folder or program, and says what it would run. Runs nothing. */
+    'relay.reviewConnector': { input: BotInput & { path: string; args?: string[] }; output: ReviewAnswer }
+    /** Installs a reviewed connector's dependencies, or checks that it works. */
+    'relay.startConnectorJob': { input: BotInput & { kind: Job['kind']; review: string }; output: Job }
+    'relay.connectorJob': { input: BotInput & { id: string }; output: Job }
+    'relay.cancelConnectorJob': { input: BotInput & { id: string }; output: Job }
     /** Changes relay-wide behavior, then waits for the relay to come back. */
     'relay.saveSettings': { input: SettingsEdit; output: View }
     'relay.transcriptionHost': { input: BotInput & { directory?: string }; output: TranscriptionHost }

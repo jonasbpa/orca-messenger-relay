@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jonasbpa/orca-messenger-relay/main/schema/v1/connector-manifest.json",
+  "manifestVersion": 1,
+  "id": "paper-planes",
+  "name": "Paper Planes",
+  "description": "A made-up channel: messages are text files in a folder. Copy it to start your own connector.",
+  "version": "0.3.0",
+  "channel": "paper-planes",
+  "icon": { "path": "M12 2.5 21 20.5 12 16.5 3 20.5zM12 2.5v14", "color": "#c2571a" },
+  "command": ["node", "src/main.js"],
+  "requires": [
+    { "name": "Node.js", "command": "node", "versionArgs": ["--version"], "min": "24", "url": "https://nodejs.org" }
+  ],
+  "people": { "label": "Pilot", "hint": "The name before -- in their file names", "placeholder": "amelia" },
+  "settings": [
+    { "key": "passphrase", "label": "Passphrase", "type": "secret", "required": true, "hint": "Any 4 characters or more" },
+    { "key": "folder", "label": "Hangar", "type": "folder", "hint": "Where planes land. Empty: a folder of the relay's own" },
+    {
+      "key": "paper", "label": "Paper", "type": "choice", "default": "plain",
+      "options": [{ "value": "plain", "label": "Plain" }, { "value": "signed", "label": "Signed by the bot" }]
+    }
+  ],
+  "check": { "sender": "amelia" }
+}

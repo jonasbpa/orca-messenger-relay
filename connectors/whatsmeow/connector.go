@@ -389,6 +389,7 @@ func (c *connector) initialize(raw json.RawMessage) (any, error) {
 	}
 	c.allowedGroups = listFrom(c.init.Settings, "allowedGroups")
 	c.anyGroupSender = settingString(c.init.Settings, "groupSenders") == "anyone"
+	c.authors.open(c.init.StateDir)
 	if c.init.Conformance || os.Getenv("RELAY_CONFORMANCE") == "1" {
 		c.init.Conformance = true
 		c.platform = newFakePlatform()
