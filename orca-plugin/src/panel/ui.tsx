@@ -48,7 +48,7 @@ export function Mark({ channel, size = 20 }: { channel: string; size?: number })
     <svg class="mark" width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
       <circle cx={12} cy={12} r={12} fill={m.color} />
       {m.filled ? (
-        <path d={m.glyph} fill="#fff" />
+        <path d={m.glyph} fill="#fff" fill-rule="evenodd" />
       ) : (
         <path d={m.glyph} fill="none" stroke="#fff" stroke-width={1.8} stroke-linecap="round" stroke-linejoin="round" />
       )}
