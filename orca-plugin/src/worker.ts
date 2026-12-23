@@ -34,6 +34,7 @@ import {
   type Instance,
   type Managed
 } from './local'
+import { plain } from './plain'
 import type { Bot, BotAvatar, ConnectorEdit, LeftRelay, LinkInfo, LocalRelayBuild, SettingsEdit, Setup, View } from './protocol'
 import {
   checkTelegramToken,
@@ -597,7 +598,7 @@ class Relays {
   async removeLeft(botId: string): Promise<string | null> {
     const m = (await this.managed())[botId]
     if (!m) throw new RelayError('This relay is already removed.', 'conflict')
-    if (!this.leftWhy(botId, m)) throw new RelayError('Orca has the bot of this relay: select it and remove the relay in Settings.', 'conflict')
+    if (!this.leftWhy(botId, m)) throw new RelayError('Orca has the bot of this relay: select it and remove the relay on the Service tab.', 'conflict')
     const where = await this.bots.now(botId)
     if (where === 'here') {
       this.waiting.delete(botId)
@@ -940,6 +941,9 @@ let active: Relays | null = null
 export default function activate(orca: OrcaWorkerApi): void {
   const relays = new Relays(orca)
   active = relays
+  // Orca refuses an answer that is not plain JSON, when the work is already done.
+  const handle = ((name: never, handler: (input: never, context: never) => unknown) =>
+    orca.panels.handle(name, (async (input: never, context: never) => plain(await handler(input, context))) as never)) as typeof orca.panels.handle
   const localReviews = new Map<string, {
     offer: LocalRelayBuild
     initial: Awaited<ReturnType<Relays['upgradeTarget']>>
@@ -984,10 +988,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     return rest
   }
 
-  orca.panels.handle('relay.view', () => relays.view())
+  handle('relay.view', () => relays.view())
 
   // In line with new relays and with removing the program.
-  orca.panels.handle('relay.install', ({ botId }) => oneRelayEdit(botId, () => {
+  handle('relay.install', ({ botId }) => oneRelayEdit(botId, () => {
     const install = creation.then(async () => {
       const bot = await relays.selected(botId)
       const live = await instances(deps.sys)
@@ -1028,7 +1032,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return install
   }))
 
-  orca.panels.handle('relay.removeProgram', ({ botId }) => {
+  handle('relay.removeProgram', ({ botId }) => {
     // In line with new relays: one must not be set up while its program goes.
     const removal = creation.then(async () => {
       const bot = await relays.selected(botId)
@@ -1046,15 +1050,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return removal
   })
 
-  orca.panels.handle('relay.checkUpgrade', async ({ botId }) => {
+  handle('relay.checkUpgrade', async ({ botId }) => {
     const { running } = await relays.upgradeTarget(botId)
     const release = await relayUpgradeRelease(deps.sys, running.version, await pluginVersion(), isLocalBuild(running))
     return release ? { version: release.version, running: running.version } : null
   })
-  orca.panels.handle('relay.upgrade', ({ botId, version, running }) =>
+  handle('relay.upgrade', ({ botId, version, running }) =>
     oneRelayEdit(botId, () => relays.upgrade(botId, version, running)))
 
-  orca.panels.handle('relay.reviewLocalBuild', async ({ botId, path }, context) => {
+  handle('relay.reviewLocalBuild', async ({ botId, path }, context) => {
     const panel = relayPanel(context)
     const initial = await relays.upgradeTarget(botId)
     const file = await inspectLocalRelay(deps.sys, path)
@@ -1064,13 +1068,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return offer
   })
 
-  orca.panels.handle('relay.pickLocalBuild', async ({ botId }, context) => {
+  handle('relay.pickLocalBuild', async ({ botId }, context) => {
     relayPanel(context)
     await relays.upgradeTarget(botId)
     return pickOnce(() => deps.sys.pickFile('relay', context.signal))
   })
 
-  orca.panels.handle('relay.useLocalBuild', ({ botId, reviewId, trusted }, context) => oneRelayEdit(botId, async () => {
+  handle('relay.useLocalBuild', ({ botId, reviewId, trusted }, context) => oneRelayEdit(botId, async () => {
     const panel = relayPanel(context)
     const reviewed = localReviews.get(botId)
     if (trusted !== true || !reviewed || reviewed.panel !== panel || reviewed.offer.reviewId !== reviewId ||
@@ -1081,7 +1085,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.useLocalBuild(reviewed.initial, reviewed.offer, context.signal)
   }))
 
-  orca.panels.handle('relay.create', ({ botId, mode }) => oneRelayEdit(botId, () => {
+  handle('relay.create', ({ botId, mode }) => oneRelayEdit(botId, () => {
     const create = creation.then(async () => {
       const { bot, home } = await relays.selectedFocus(botId)
       if ((await relays.reach(bot)) || (await relays.managed())[bot.id]) {
@@ -1105,7 +1109,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return create
   }))
 
-  orca.panels.handle('relay.pair', async ({ botId, url }) => {
+  handle('relay.pair', async ({ botId, url }) => {
     const bot = await relays.selected(botId)
     const inst = (await instances(deps.sys)).find((i) => i.url === url)
     if (!inst) throw new RelayError('That relay is not running any more.', 'conflict')
@@ -1116,7 +1120,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   })
 
-  orca.panels.handle('relay.linkRemote', ({ botId, url, token }) => oneRelayEdit(botId, async () => {
+  handle('relay.linkRemote', ({ botId, url, token }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const base = relayUrl(url)
     const secret = checkToken(token)
@@ -1138,7 +1142,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   }))
 
-  orca.panels.handle('relay.unlink', ({ botId }) => oneRelayEdit(botId, async () => {
+  handle('relay.unlink', ({ botId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     if ((await relays.managed())[bot.id]) {
       throw new RelayError('This panel set this relay up for the bot: stop it instead.', 'conflict')
@@ -1156,7 +1160,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   }))
 
-  orca.panels.handle('relay.setMode', ({ botId, mode }) => oneRelayEdit(botId, async () => {
+  handle('relay.setMode', ({ botId, mode }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'switched')
     const { serviceLeft, ...plain } = m
@@ -1258,7 +1262,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   }))
 
-  orca.panels.handle('relay.start', ({ botId }) => oneRelayEdit(botId, async () => {
+  handle('relay.start', ({ botId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'started')
     await relays.start(bot.id, m)
@@ -1268,7 +1272,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   }))
 
-  orca.panels.handle('relay.stop', ({ botId }) => oneRelayEdit(botId, async () => {
+  handle('relay.stop', ({ botId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'stopped')
     await relays.stop(bot.id, m)
@@ -1277,7 +1281,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   }))
 
-  orca.panels.handle('relay.saveConnector', async (edit: ConnectorEdit): Promise<View> => {
+  handle('relay.saveConnector', async (edit: ConnectorEdit): Promise<View> => {
     const { botId, ...rest } = edit
     if (rest.review !== undefined || rest.channel !== undefined || rest.settings) await relays.localRelay(botId)
     return relays.edited(botId, (url, token) => saveConnector(deps.sys.fetch, url, token, rest))
@@ -1285,35 +1289,35 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Adding a connector of the owner's own. The relay does the reading and the running, with the
   // session token only this computer has; the worker passes on what the owner chose.
-  orca.panels.handle('relay.pickConnectorPath', async ({ botId, kind }, context) => {
+  handle('relay.pickConnectorPath', async ({ botId, kind }, context) => {
     await relays.localRelay(botId)
     if (kind !== 'folder' && kind !== 'program') throw new RelayError('Unknown path kind.', 'invalid_params')
     return pickOnce(() => deps.sys.pickFile(kind === 'folder' ? 'connector' : 'program', context.signal))
   })
-  orca.panels.handle('relay.reviewConnector', async ({ botId, path, args }) => {
+  handle('relay.reviewConnector', async ({ botId, path, args }) => {
     const { url, token } = await relays.localRelay(botId)
     return reviewConnector(deps.sys.fetch, url, token, String(path ?? ''), (args ?? []).map(String))
   })
-  orca.panels.handle('relay.startConnectorJob', async ({ botId, kind, review }) => {
+  handle('relay.startConnectorJob', async ({ botId, kind, review }) => {
     const { url, token } = await relays.localRelay(botId)
     return startJob(deps.sys.fetch, url, token, kind, String(review))
   })
-  orca.panels.handle('relay.connectorJob', async ({ botId, id }) => {
+  handle('relay.connectorJob', async ({ botId, id }) => {
     const { url, token } = await relays.localRelay(botId)
     return connectorJob(deps.sys.fetch, url, token, String(id))
   })
-  orca.panels.handle('relay.cancelConnectorJob', async ({ botId, id }) => {
+  handle('relay.cancelConnectorJob', async ({ botId, id }) => {
     const { url, token } = await relays.localRelay(botId)
     return connectorJob(deps.sys.fetch, url, token, String(id), true)
   })
 
-  orca.panels.handle('relay.saveSettings', (edit: SettingsEdit): Promise<View> => {
+  handle('relay.saveSettings', (edit: SettingsEdit): Promise<View> => {
     const { botId, ...rest } = edit
     if (rest.clearOrcaHook !== undefined) throw new RelayError('Use Delete webhook to clear a binding.', 'conflict')
     return oneRelayEdit(botId, () => relays.edited(botId, (url, token) => saveSettings(deps.sys.fetch, url, token, rest)))
   })
 
-  orca.panels.handle('relay.transcriptionHost', async ({ botId, directory }) => {
+  handle('relay.transcriptionHost', async ({ botId, directory }) => {
     const { transcription, instance } = await relays.localTranscription(botId)
     const [host, agent] = await Promise.all([
       inspectTranscription(deps.sys, transcription, directory),
@@ -1322,55 +1326,55 @@ export default function activate(orca: OrcaWorkerApi): void {
     ])
     return agent ? { ...host, agent } : host
   })
-  orca.panels.handle('relay.transcriptionAcceleration', async ({ botId }) => {
+  handle('relay.transcriptionAcceleration', async ({ botId }) => {
     const { transcription } = await relays.localTranscription(botId)
     return inspectAcceleration(deps.sys, transcription)
   })
-  orca.panels.handle('relay.checkTranscriptionPath', async ({ botId, kind, path }) => {
+  handle('relay.checkTranscriptionPath', async ({ botId, kind, path }) => {
     await relays.localTranscription(botId)
     if (!['ffmpeg', 'whisper', 'model'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
     return checkTranscriptionPath(deps.sys, kind, String(path ?? ''))
   })
   // The dialog closes with the request (the panel's timeout, or the panel closing).
-  orca.panels.handle('relay.pickTranscriptionPath', async ({ botId, kind }, context) => {
+  handle('relay.pickTranscriptionPath', async ({ botId, kind }, context) => {
     await relays.localTranscription(botId)
     if (!['ffmpeg', 'whisper', 'model', 'folder'].includes(kind)) throw new RelayError('Unknown path kind.', 'invalid_params')
     return pickOnce(() => deps.sys.pickFile(kind, context.signal))
   })
-  orca.panels.handle('relay.downloadModel', ({ botId, model, directory }) => relays.downloadModel(botId, model, directory))
-  orca.panels.handle('relay.modelDownload', async ({ botId }) => {
+  handle('relay.downloadModel', ({ botId, model, directory }) => relays.downloadModel(botId, model, directory))
+  handle('relay.modelDownload', async ({ botId }) => {
     await relays.selected(botId)
     return relays.modelDownload(botId)
   })
-  orca.panels.handle('relay.cancelModelDownload', async ({ botId }) => {
+  handle('relay.cancelModelDownload', async ({ botId }) => {
     await relays.selected(botId)
     return relays.cancelModel(botId)
   })
 
-  orca.panels.handle('relay.removeConnector', ({ botId, id }) =>
+  handle('relay.removeConnector', ({ botId, id }) =>
     relays.edited(botId, (url, token) => removeConnector(deps.sys.fetch, url, token, id))
   )
 
-  orca.panels.handle('relay.pairing', async ({ botId, id }) => {
+  handle('relay.pairing', async ({ botId, id }) => {
     const bot = await relays.selected(botId)
     const reach = await relays.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
     return pairing(deps.sys.fetch, reach.url, reach.token, id)
   })
 
-  orca.panels.handle('relay.webhooks', async ({ botId }) => {
+  handle('relay.webhooks', async ({ botId }) => {
     const info = await listWebhooks(deps.sys, (await relays.selected(botId)).id)
     if (info.error) orca.log(`orca webhooks list failed: ${info.error}`)
     return info
   })
 
-  orca.panels.handle('relay.deleteWebhook', ({ botId, hookId }) => oneRelayEdit(botId, async () => {
+  handle('relay.deleteWebhook', ({ botId, hookId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const { deleted, notice } = await relays.deleteBoundWebhook(botId, hookId)
     return { ...(await relays.viewFor(bot)), deleted, ...(notice ? { notice } : {}) }
   }))
 
-  orca.panels.handle('relay.removeRelay', ({ botId, keepWebhook, expectedHookId }) => oneRelayEdit(botId, async () => {
+  handle('relay.removeRelay', ({ botId, keepWebhook, expectedHookId }) => oneRelayEdit(botId, async () => {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'removed')
     try {
@@ -1385,12 +1389,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }))
 
-  orca.panels.handle('relay.removeLeft', ({ botId }) => oneRelayEdit(botId, async () => {
+  handle('relay.removeLeft', ({ botId }) => oneRelayEdit(botId, async () => {
     const notice = await relays.removeLeft(botId)
     return { ...(await relays.view()), ...(notice ? { notice } : {}) }
   }))
 
-  orca.panels.handle('relay.test', async ({ botId }) => {
+  handle('relay.test', async ({ botId }) => {
     const bot = await relays.selected(botId)
     const reach = await relays.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
@@ -1398,7 +1402,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { via }
   })
 
-  orca.panels.handle('relay.invite', async ({ botId, id }) => {
+  handle('relay.invite', async ({ botId, id }) => {
     const bot = await relays.selected(botId)
     const reach = await relays.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
@@ -1407,7 +1411,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return invite
   })
 
-  orca.panels.handle('relay.revokeInvite', async ({ botId, id, invite }) => {
+  handle('relay.revokeInvite', async ({ botId, id, invite }) => {
     const bot = await relays.selected(botId)
     const reach = await relays.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
@@ -1415,7 +1419,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   })
 
-  orca.panels.handle('relay.markRequest', async ({ botId, id, kind, request, action }) => {
+  handle('relay.markRequest', async ({ botId, id, kind, request, action }) => {
     const bot = await relays.selected(botId)
     const reach = await relays.reach(bot)
     if (!reach) throw new RelayError('This bot has no running relay.', 'conflict')
@@ -1424,7 +1428,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return relays.viewFor(bot)
   })
 
-  orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
+  handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
 
   checkBots = () => relays.checkBots(oneRelayEdit)
   void relays.startAll().then(() => { if (deps.botsEveryMs > 0) void checkBots() })

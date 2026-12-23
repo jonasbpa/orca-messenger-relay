@@ -8,10 +8,12 @@ import { cp, mkdtemp, mkdir, copyFile, readdir, readFile, writeFile, rm } from '
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, mockHost, test } from 'orca/testing'
 import type { Connector, RelayInfo } from './protocol'
+import { mountStrict } from './strict-host'
 import { realSys, relayPaths, type Sys } from './system'
 import * as main from './worker'
+import { Store } from './panel/store'
 
 const bin = process.env.RELAY_PLUGIN_E2E_BIN
 
@@ -80,7 +82,7 @@ async function scene(bots?: () => unknown) {
       'statusBar.update': { ok: true }
     }
   } as Parameters<typeof mockHost>[0])
-  return { root, sys, env, cli, botHome, rows, host, worker: await mountWorker(main, { host }) }
+  return { root, sys, env, cli, botHome, rows, host, worker: await mountStrict(main, { host }) }
 }
 
 optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () => {
@@ -228,6 +230,30 @@ optIn('the running relay of a deleted bot goes with its connector and files, and
     await worker.deactivate()
     webhook.close()
     if (stray && alive(stray)) process.kill(stray, 'SIGKILL')
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})
+
+optIn('the panel removes a running relay with no channel left, through Orca’s own checks', { skip }, async () => {
+  const { root, sys, host, worker } = await scene()
+  try {
+    const request = worker.request as (name: string, input?: unknown) => Promise<unknown>
+    const panel = new Store({ request: (name, input) => request(name, input) })
+    // Both invented, and nothing is sent to them. The second is not a webhook of Orca's.
+    for (const webhookUrl of ['https://connector.orca.dev/hooks/wh_A1b2C3d4E5f6G7h8/invented', 'https://hooks.example.invalid/x']) {
+      await request('relay.create', { botId: 'e2e-bot', mode: 'orca' })
+      await request('relay.saveSettings', { botId: 'e2e-bot', webhookUrl })
+      await panel.refresh()
+      const v = panel.state.view
+      assert.ok(v?.focus === 'bot' && v.link?.running && 'relay' in v && v.relay?.webhook.configured && v.relay.connectors.length === 0, JSON.stringify(v))
+      panel.askRemove()
+      assert.ok(await panel.removeRelay(), panel.state.removeError ?? '')
+      assert.deepEqual(host.data().storage.managed, {})
+      const { configDir, dataDir } = relayPaths(sys)
+      for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
+    }
+  } finally {
+    await worker.deactivate()
   }
   await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })

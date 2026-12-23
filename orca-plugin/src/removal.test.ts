@@ -1,10 +1,12 @@
 // Removing a bot's relay: every step, each way it can fail, and trying again. Orca, the machine
 // and the relay are stand-ins; the settings file is TOML, as the relay writes it.
-import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, mockHost, test } from 'orca/testing'
 import { ADMIN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys } from './fake-sys'
 import { instanceName } from './local'
+import { mountStrict } from './strict-host'
 import * as main from './worker'
+import { Store } from './panel/store'
 
 const BOT = { id: 'bot-1', name: 'Nova' }
 const HOME = '/home/u/.orca/bots/nova'
@@ -58,7 +60,9 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
     removeFails: false,
     /** Orca deletes the automation, but its answer is lost. */
     answerLost: false,
-    toolFails: false
+    toolFails: false,
+    /** What Orca says when it has no connection to its webhook service. */
+    offline: false
   }
   const state = { service: mode === 'service', steps: [] as string[], locked: null as { path: string; times: number } | null }
   const fake = sys.run
@@ -66,6 +70,7 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
   const refuse = { code: 1, stdout: '{"ok":false,"error":{"message":"not now"}}', stderr: '' }
   sys.run = async (program, args, timeout, env) => {
     if (program === CLI) {
+      if (args[0] === 'webhooks' && orca.offline) return { code: 1, stdout: '{"ok":false,"error":{"code":"runtime_error","message":"webhooks_unavailable"}}', stderr: '' }
       if (args[1] === 'show') {
         return orca.hooks.some((h) => h.hookId === args[3]) ? answer({ hook: { hookId: args[3], botId: orca.hooks.find((h) => h.hookId === args[3])?.botId } })
           : { code: 1, stdout: '{"ok":false,"error":{"code":"runtime_error","message":"webhook_not_found"}}', stderr: '' }
@@ -129,7 +134,7 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
       'statusBar.update': { ok: true }
     }
   })
-  const worker = await mountWorker(main, { host })
+  const worker = await mountStrict(main, { host })
   stop = () => worker.deactivate()
   const records = () => host.data().storage.managed as Record<string, Record<string, unknown>>
   const left = () => records()[BOT.id]
@@ -832,4 +837,53 @@ test('a logon service of a program that was missing is registered again with the
     assert.ok(s.records()['bot-2'].needsServiceInstall)
     await stop?.()
   }
+})
+
+/** The panel's own state over this worker, with Orca's checks between the two. */
+async function panelOf(s: Awaited<ReturnType<typeof scene>>): Promise<Store> {
+  const request = s.worker.request as (name: string, input?: unknown) => Promise<unknown>
+  const panel = new Store({ request: (name, input) => request(name, input) })
+  await panel.refresh()
+  return panel
+}
+
+test('the panel removes a relay through Orca’s checks: running or stopped, with or without channels, whatever its webhook', async () => {
+  const elsewhere = 'https://hooks.example.invalid/x'
+  for (const mode of ['orca', 'service'] as const) {
+    for (const running of [true, false]) {
+      for (const channels of [true, false]) {
+        for (const hookUrl of [undefined, elsewhere, null]) {
+          for (const keep of [false, true]) {
+            const s = await scene({ mode, running, ...(hookUrl === undefined ? {} : { hookUrl }) })
+            if (!channels) s.relay.info.connectors = []
+            const panel = await panelOf(s)
+            panel.askRemove()
+            panel.set({ keepWebhook: keep })
+            const what = JSON.stringify({ mode, running, channels, hookUrl, keep })
+            assert.ok(await panel.removeRelay(), `${what}: ${panel.state.removeError}`)
+            s.gone()
+            assert.equal(s.bound(), keep || hookUrl !== undefined, what)
+            await stop?.()
+          }
+        }
+      }
+    }
+  }
+})
+
+test('with Orca’s webhook service out of reach the panel says so, changes nothing, and Keep webhook goes on', async () => {
+  const s = await scene()
+  s.orca.offline = true
+  const before = JSON.stringify([s.left(), [...s.sys.files]])
+  const panel = await panelOf(s)
+  panel.askRemove()
+  assert.ok(!(await panel.removeRelay()))
+  assert.match(panel.state.removeError ?? '', /Orca cannot reach its webhook service right now\. .*select Keep webhook/)
+  assert.ok(!/webhooks_unavailable/.test(panel.state.removeError ?? ''))
+  assert.equal(JSON.stringify([s.left(), [...s.sys.files]]), before)
+  assert.deepEqual(s.state.steps, [])
+  panel.set({ keepWebhook: true })
+  assert.ok(await panel.removeRelay(), panel.state.removeError ?? '')
+  s.gone()
+  assert.ok(s.bound())
 })

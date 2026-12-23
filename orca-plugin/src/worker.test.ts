@@ -1,7 +1,8 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host, a fake machine and a fake relay.
-import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, test } from 'orca/testing'
 import { ADMIN, BOT_TOKEN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys, type FakeSys } from './fake-sys'
+import { mountStrict } from './strict-host'
 import * as main from './worker'
 import { installBinary, instanceName, removePrograms } from './local'
 
@@ -70,7 +71,7 @@ afterEach(async () => {
 })
 
 async function mount(h: ReturnType<typeof host>) {
-  const worker = await mountWorker(main, { host: h })
+  const worker = await mountStrict(main, { host: h })
   stop = () => worker.deactivate()
   return worker
 }
@@ -78,7 +79,7 @@ async function mount(h: ReturnType<typeof host>) {
 test('outside a bot there is nothing to show; an unknown focus is not a bot', async () => {
   setUp()
   for (const focus of ['project', 'none'] as const) {
-    const worker = await mountWorker(main, { host: host(focus) })
+    const worker = await mountStrict(main, { host: host(focus) })
     assert.deepEqual(await worker.request('relay.view'), { focus: 'none' })
     await worker.deactivate()
   }
@@ -240,7 +241,7 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   })
   startsRelays(sys, BOT.id)
   const h = host('bot', { storage: { managed: { [BOT.id]: { instance: 'nova-bot1', configFile: config, port: 7781, mode: 'orca' } } } })
-  const worker = await mountWorker(main, { host: h })
+  const worker = await mountStrict(main, { host: h })
   // The worker starts it by itself.
   for (let i = 0; i < 20 && sys.children.length === 0; i++) await new Promise((r) => setTimeout(r, 10))
   assert.equal(sys.children.length, 1)

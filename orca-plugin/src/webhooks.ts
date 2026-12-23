@@ -61,7 +61,8 @@ export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutat
     try {
       const out = JSON.parse(r.stdout) as { ok?: boolean; result?: unknown; error?: { message?: string } }
       if (out.ok) return { ok: true, result: out.result }
-      const error = out.error?.message ?? 'Orca refused.'
+      const said = out.error?.message ?? 'Orca refused.'
+      const error = said === 'webhooks_unavailable' ? 'Orca cannot reach its webhook service right now.' : said
       return { ok: false, error, ...(error.startsWith('Unknown command') ? { unsupported: true } : {}) }
     } catch {
       // Not Orca's answer: try the next program, and say what this one printed if none works.

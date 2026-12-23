@@ -1,9 +1,10 @@
 // The relay of a bot that was deleted in Orca: when it goes by itself, when it must not, and
 // removing it by hand. Orca, the machine and the clock are stand-ins.
-import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, test } from 'orca/testing'
 import { ADMIN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys } from './fake-sys'
 import { instanceName } from './local'
+import { mountStrict } from './strict-host'
 import { descendants } from './system'
 import * as main from './worker'
 
@@ -111,7 +112,7 @@ async function scene({ mode = 'orca', running = false, record, others, folderKep
       }
     }
   } as Parameters<typeof mockHost>[0])
-  const worker = await mountWorker(main, { host })
+  const worker = await mountStrict(main, { host })
   stop = () => worker.deactivate()
   /** One look for the bots, that many minutes after the last. */
   const check = async (minutes = 5) => {

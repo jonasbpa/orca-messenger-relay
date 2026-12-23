@@ -3,6 +3,7 @@ import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
 import { shown } from './panel/logic'
 import { Store, type State } from './panel/store'
+import { refuseNonJson } from './strict-host'
 import type { Connector, CustomInfo, Job, Review, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
@@ -23,6 +24,7 @@ function store(answers: Record<string, (input: never) => unknown>, bridge: { loc
   const s = new Store({
     ...bridge,
     request: async (name, input) => {
+      refuseNonJson(input)
       asked.push([name, input])
       const a = answers[name]
       if (!a) throw new Error(`unexpected ${name}`)
@@ -372,6 +374,7 @@ test('delivery: a test message, the webhook prompt, and the signing secret Orca 
   const asked: [string, unknown][] = []
   const s = new Store({
     request: async (name, input) => {
+      refuseNonJson(input)
       asked.push([name, input])
       if (name === 'relay.view' || name === 'relay.saveSettings') return linked([])
       if (name === 'relay.test') return { via: 'outbox' }
@@ -524,7 +527,7 @@ test('removes a stopped relay with its webhook, without having to keep it first'
   s.askRemove()
   assert.equal(s.state.keepWebhook, false)
   assert.ok(await s.removeRelay())
-  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { botId: 'bot-1', keepWebhook: false, expectedHookId: undefined }])
+  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { botId: 'bot-1', keepWebhook: false }])
   assert.ok(!s.state.confirmRemove)
   assert.equal(s.state.toast?.text, 'The relay was removed from Nova.')
 })
@@ -555,6 +558,21 @@ test('a removal that stops halfway keeps the confirmation open with the reason, 
   // Why the webhook stayed is not a passing remark.
   const toast = s.state.toast as State['toast']
   assert.ok(toast?.stays && /left/.test(toast.text))
+})
+
+test('an error of Orca’s own in passing a message on is said in plain words', async () => {
+  for (const [said, shown] of [
+    ['input: Invalid input', /refused this request .* before it ran, so nothing was changed.*relay\.removeRelay, input: Invalid input/],
+    ['relay.removeRelay answered with a non-JSON value', /may have worked: check what the panel shows now/],
+    ['internal: malformed plugin.request result', /may have worked: check what the panel shows now/],
+    ['The relay did not answer.', /^The relay did not answer\.$/]
+  ] as const) {
+    const { s } = store({ 'relay.view': () => linked([]), 'relay.removeRelay': () => { throw new Error(said) } })
+    await s.refresh()
+    s.askRemove()
+    assert.ok(!(await s.removeRelay()))
+    assert.match(s.state.removeError ?? '', shown)
+  }
 })
 
 test('a relay without a bot is removed with no bot selected; a failure keeps the confirmation', async () => {

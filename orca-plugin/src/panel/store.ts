@@ -22,6 +22,7 @@ import {
   type TabId
 } from './logic'
 import { webhookPrompt } from '../inbox'
+import { plain } from '../plain'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -167,6 +168,18 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+/** An error of Orca itself, from passing a request or its answer on, in words that say what it means. */
+function refusal(name: string, err: unknown): unknown {
+  const text = message(err)
+  if (/^(input|name|timeoutMs)\b[^:]*: /.test(text)) {
+    return new Error(`Orca refused this request of the panel before it ran, so nothing was changed. This is a fault in the plugin: please report it (${name}, ${text}).`)
+  }
+  if (/answered with a non-JSON value|malformed plugin\.request/.test(text)) {
+    return new Error(`Orca could not pass on the answer, so this may have worked: check what the panel shows now before you try again. This is a fault in the plugin: please report it (${name}).`)
+  }
+  return err
+}
+
 const botKey = (v: View | null) => (v?.focus === 'bot' ? v.bot.id : (v?.focus ?? ''))
 
 export class Store {
@@ -176,7 +189,11 @@ export class Store {
   /** The changes on their way, by `<bot id>:<connector id>`. */
   private saving = new Map<string, Draft>()
 
-  constructor(private bridge: Bridge, private wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))) {}
+  private bridge: Bridge
+
+  constructor(bridge: Bridge, private wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))) {
+    this.bridge = { ...bridge, request: (name, input, options) => bridge.request(name, plain(input), options).catch((err) => { throw refusal(name, err) }) }
+  }
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn)

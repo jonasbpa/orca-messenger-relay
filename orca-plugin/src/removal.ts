@@ -216,7 +216,9 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
       notice = 'The webhook is not one of this Orca’s, so it was left alone.'
     } else if (hookId) {
       const use = { sys, botId, ownConfig: m.configFile, others: running.filter((i) => i !== live), otherConfigs: r.otherConfigs, webhookOf: r.webhookOf }
-      ;({ automation, notice } = await webhookToDelete(use, hookId).catch((err) => { throw failed('check the webhook automation in Orca', err) }))
+      ;({ automation, notice } = await webhookToDelete(use, hookId).catch((err) => {
+        throw failed('check the webhook automation in Orca', `${message(err)} To remove the relay without it, select Keep webhook, and delete the webhook in Orca later`)
+      }))
     }
     if (!automation) done('webhook automation')
   }
