@@ -52,6 +52,8 @@ pub struct Bot {
     pub(crate) debouncer: Debouncer<Item>,
     seen: Mutex<(VecDeque<String>, HashSet<String>)>,
     stopping: AtomicBool,
+    /// Taken out of the relay: nothing is sent any more, not even what waits.
+    discarded: AtomicBool,
     pub(crate) last_webhook: Mutex<Option<(i64, crate::forward::Delivery)>>,
     /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
     pub outbox: crate::outbox::Outbox,
@@ -120,6 +122,7 @@ impl Bot {
                 debouncer,
                 seen: Mutex::default(),
                 stopping: AtomicBool::new(false),
+                discarded: AtomicBool::new(false),
                 last_webhook: Mutex::default(),
                 outbox: crate::outbox::Outbox::default(),
                 uploads_dir,
@@ -170,6 +173,16 @@ impl Bot {
     /// From now on nothing is retried or waited for: what is not delivered stays buffered.
     pub(crate) fn begin_stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// The bot leaves the relay: what waits is dropped, and nobody is told anything in its name.
+    pub(crate) fn discard(&self) {
+        self.discarded.store(true, Ordering::SeqCst);
+        self.begin_stop();
+    }
+
+    pub(crate) fn discarded(&self) -> bool {
+        self.discarded.load(Ordering::SeqCst)
     }
 
     /// Flushes every open batch (one short attempt each).
@@ -418,6 +431,9 @@ impl Bot {
 
     /// Sends a short notice to the owner (best effort).
     pub(crate) async fn tell(&self, channel: &str, chat: &str, text: &str, reply_to: Option<String>) {
+        if self.discarded() {
+            return;
+        }
         if let Err(e) = self.try_tell(channel, chat, text, reply_to).await {
             warn!("could not tell the owner: {e}");
         }

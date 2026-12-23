@@ -719,20 +719,20 @@ fn one_name_per_bot(connectors: &mut [ConnectorConfig], central: &mut Central) {
     }
 }
 
-/// What the connector gets: every person, every group with a bot, and the widest reading any
-/// group asks for. The hub then applies each group's own rule.
+/// What the connector gets: every person, every listed group, and the widest reading any group
+/// asks for. The hub then applies each group's own rule, also that nobody answers there: a bot
+/// that comes or goes must not reconnect the account.
 pub(crate) fn combine(c: &mut ConnectorConfig) {
     let Some(route) = &c.route else { return };
-    let active: Vec<&GroupRoute> = route.groups.iter().filter(|g| g.bot.is_some()).collect();
-    let mode = if active.is_empty() {
+    let mode = if route.groups.is_empty() {
         GroupMode::Off
-    } else if active.iter().any(|g| g.mode == GroupMode::All) {
+    } else if route.groups.iter().any(|g| g.mode == GroupMode::All) {
         GroupMode::All
     } else {
         GroupMode::Mentions
     };
-    let ids: Vec<&str> = active.iter().map(|g| g.id.as_str()).collect();
-    let senders = if active.iter().any(|g| g.anyone) { "anyone" } else { "allowed" };
+    let ids: Vec<&str> = route.groups.iter().map(|g| g.id.as_str()).collect();
+    let senders = if route.groups.iter().any(|g| g.anyone) { "anyone" } else { "allowed" };
     c.settings["groups"] = json!(mode.as_str());
     c.settings["allowedGroups"] = json!(ids);
     c.settings["groupSenders"] = json!(senders);
@@ -808,9 +808,9 @@ id = "120300000000000003@g.us"
         assert_eq!(wa.allowed(), ["15550100100"]);
         let route = wa.route.as_ref().unwrap();
         assert_eq!(route.bots(), ["nova", "atlas"]);
-        // The connector gets the widest rule; a group without a bot is not among them.
+        // The connector gets the widest rule and every listed group; the hub refuses the one without a bot.
         let groups = wa.groups();
-        assert_eq!((groups.mode, groups.anyone, groups.allowed.len()), (GroupMode::All, true, 2));
+        assert_eq!((groups.mode, groups.anyone, groups.allowed.len()), (GroupMode::All, true, 3));
         assert!(route.group("120300000000000003@g.us").unwrap().bot.is_none());
         assert!(c.database.ends_with("shared/connections.db"));
     }

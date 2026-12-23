@@ -72,6 +72,9 @@ pub async fn run(
         Some(_) => crate::recovery::open_connections(&config.database)?,
         None => Store::open(&config.database)?,
     };
+    if config.central.is_some() {
+        crate::bots::clear_removed(&config.state_dir);
+    }
     for bot in config.bots() {
         report(&bot, config.central.is_some());
     }

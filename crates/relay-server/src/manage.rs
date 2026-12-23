@@ -1103,6 +1103,115 @@ pub fn apply_bot(text: &str, id: &str, edit: &SettingsEdit) -> Result<String, Ed
     Ok(doc.to_string())
 }
 
+/// The body of `POST /v1/bots`: a bot added to a relay with several.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct NewBot {
+    /// The bot's id in Orca.
+    pub id: String,
+    pub name: Option<String>,
+}
+
+fn central_doc(text: &str) -> Result<DocumentMut, EditError> {
+    let doc: DocumentMut =
+        text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    if !several(&doc) {
+        return Err(EditError::Conflict("this relay serves one bot only".into()));
+    }
+    Ok(doc)
+}
+
+/// The new text of `relay.toml` with one more bot, which has no connection yet.
+pub fn apply_add_bot(text: &str, bot: &NewBot) -> Result<String, EditError> {
+    let mut doc = central_doc(text)?;
+    let id = bot.id.trim();
+    if id.is_empty() {
+        return Err(invalid("id: missing"));
+    }
+    if entry(&mut doc, "bot", id).is_some() {
+        return Err(EditError::Conflict("this relay has that bot already".into()));
+    }
+    let mut table = Table::new();
+    table.insert("id", value(id));
+    if let Some(name) = bot.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        table.insert("name", value(name));
+    }
+    doc.entry("bot")
+        .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| EditError::Conflict("relay.toml: `bot` is not a list of tables".into()))?
+        .push(table);
+    Ok(doc.to_string())
+}
+
+/// The new text of `relay.toml` without a bot. Its connections stay, with nobody who answers
+/// there, and so do its groups: they are not given to another bot by leaving them out.
+pub fn apply_remove_bot(text: &str, id: &str) -> Result<String, EditError> {
+    let mut doc = central_doc(text)?;
+    let is_it = |t: &dyn toml_edit::TableLike, key: &str| {
+        t.get(key).and_then(Item::as_str).map(str::trim) == Some(id)
+    };
+    let gone = || EditError::Conflict("that bot is not in relay.toml".into());
+    let bots = doc.get_mut("bot").and_then(Item::as_array_of_tables_mut).ok_or_else(gone)?;
+    let before = bots.len();
+    bots.retain(|t| !is_it(t, "id"));
+    if bots.len() == before {
+        return Err(gone());
+    }
+    if bots.is_empty() {
+        doc.remove("bot");
+    }
+    let connections = doc.get_mut("connection").and_then(Item::as_array_of_tables_mut);
+    for connection in connections.into_iter().flat_map(|c| c.iter_mut()) {
+        if is_it(connection, "bot") {
+            connection.remove("bot");
+        }
+        match connection.get_mut("group") {
+            Some(Item::ArrayOfTables(groups)) => {
+                for group in groups.iter_mut().filter(|g| is_it(*g, "bot")) {
+                    group.remove("bot");
+                }
+            }
+            Some(Item::Value(toml_edit::Value::Array(groups))) => {
+                for group in groups.iter_mut().filter_map(toml_edit::Value::as_inline_table_mut) {
+                    if is_it(group, "bot") {
+                        group.remove("bot");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Writes `relay.toml` with a bot more. The caller applies the file.
+pub fn add_bot(config: &Config, bot: &NewBot) -> Result<(), EditError> {
+    write_bots(config, |text| apply_add_bot(text, bot))
+}
+
+/// Writes `relay.toml` with a bot less. The caller applies the file.
+pub fn remove_bot(config: &Config, id: &str) -> Result<(), EditError> {
+    write_bots(config, |text| apply_remove_bot(text, id))
+}
+
+fn write_bots(
+    config: &Config,
+    update: impl FnOnce(&str) -> Result<String, EditError>,
+) -> Result<(), EditError> {
+    let file = config
+        .file
+        .as_deref()
+        .ok_or_else(|| EditError::Conflict("this relay runs without a relay.toml".into()))?;
+    let file = &std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
+    let next = update(&text)?;
+    checked(config, file, &text, &next)?;
+    write_private(file, &next)
+        .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
+}
+
 /// Changes settings in the table that holds them: the whole file, or a bot's section.
 fn settings_in(doc: &mut Table, edit: &SettingsEdit, name_key: &str) -> Result<(), EditError> {
     if let Some(expected) = &edit.clear_orca_hook {

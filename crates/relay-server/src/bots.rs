@@ -16,6 +16,7 @@ use crate::bot::Bot;
 use crate::central::{Central, within};
 use crate::config::BotConfig;
 use crate::core::{Core, random_hex};
+use crate::manage::EditError;
 use crate::recovery::{HELD, Held, Kind};
 
 /// How long a chat is not told again that its bot is off.
@@ -231,12 +232,40 @@ impl Bots {
 type Before = Option<Arc<Bot>>;
 type After = Option<Arc<Bot>>;
 
+/// In a folder whose bot was taken out of the relay while something still used it. What is there
+/// belongs to nobody: it goes at the next start, or before that bot is added again.
+const REMOVED: &str = "removed";
+
+/// Deletes the folders of bots that were taken out, as far as nothing uses them.
+pub(crate) fn clear_removed(relay_dir: &Path) {
+    let Ok(folders) = std::fs::read_dir(relay_dir.join("bots")) else { return };
+    for dir in folders.flatten().map(|f| f.path()).filter(|p| p.join(REMOVED).is_file()) {
+        if let Err(e) = delete_folder(&dir) {
+            tracing::warn!("the data of a removed bot could not be deleted yet: {e}");
+        }
+    }
+}
+
+/// Deletes a folder marked with [`REMOVED`], the marker last.
+fn delete_folder(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten().filter(|e| e.file_name() != REMOVED) {
+        match entry.file_type()?.is_dir() {
+            true => std::fs::remove_dir_all(entry.path())?,
+            false => std::fs::remove_file(entry.path())?,
+        }
+    }
+    std::fs::remove_dir_all(dir)
+}
+
 /// Opens a bot's data and builds its part.
 fn open(
     config: &BotConfig,
     events: &tokio::sync::broadcast::Sender<Value>,
     queue: &Arc<Semaphore>,
 ) -> anyhow::Result<Arc<Bot>> {
+    if config.state_dir.join(REMOVED).is_file() {
+        delete_folder(&config.state_dir)?;
+    }
     std::fs::create_dir_all(&config.state_dir)?;
     std::fs::create_dir_all(&config.inbox_dir)?;
     let store = Store::open(&config.database)?;
@@ -292,6 +321,43 @@ impl Core {
             }
         });
         Ok(())
+    }
+
+    /// Takes a bot out: what waits for it is dropped, not sent, and its folder goes. The
+    /// connections and the other bots do not notice. Returns the folder when the relay did not
+    /// make it (whoever set the bot up there deletes it). The caller holds the edit lock.
+    pub(crate) async fn drop_bot(self: &Arc<Self>, id: &str) -> Result<Option<PathBuf>, EditError> {
+        let slot = self.bots.get(id);
+        crate::manage::remove_bot(&self.config, id)?;
+        let dir = slot.as_ref().and_then(|s| s.config.as_ref()).map(|c| c.state_dir.clone());
+        let made_here = dir.as_ref().is_some_and(|d| d.parent() == Some(&self.config.state_dir.join("bots")));
+        if let Some(dir) = dir.as_ref().filter(|d| made_here && d.is_dir()) {
+            let _ = std::fs::write(dir.join(REMOVED), "");
+        }
+        let bot = slot.as_ref().and_then(|s| s.running().cloned());
+        if let Some(bot) = &bot {
+            bot.discard();
+        }
+        self.reload_connectors()?;
+        drop(slot);
+        let Some(dir) = dir else { return Ok(None) };
+        if !made_here {
+            return Ok(Some(dir));
+        }
+        // What the bot was doing ends first: Windows deletes no open file.
+        for _ in 0..50 {
+            if bot.as_ref().is_none_or(|b| Arc::strong_count(b) == 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        drop(bot);
+        if dir.is_dir()
+            && let Err(e) = delete_folder(&dir)
+        {
+            tracing::warn!("bot {id}: its data goes at the next start: {e}");
+        }
+        Ok(None)
     }
 
     /// Whether a file is out of a bot's reach whatever its settings allow: another bot's data,

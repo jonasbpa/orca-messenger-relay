@@ -189,7 +189,8 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/custom/jobs", post(start_job))
         .route("/v1/custom/jobs/{id}", get(show_job).delete(cancel_job))
         .route("/v1/settings", axum::routing::put(edit_settings))
-        .route("/v1/bots/{id}", axum::routing::put(edit_bot))
+        .route("/v1/bots", post(add_bot))
+        .route("/v1/bots/{id}", axum::routing::put(edit_bot).delete(remove_bot))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
         .route("/v1/connectors/{id}/invites", post(new_invite))
@@ -971,6 +972,49 @@ async fn edit_bot(
     crate::manage::write_bot(&core.config, &id, &edit).map_err(not_edited)?;
     core.audit.write("bot-edited", json!({"bot": id}));
     applied(&core)
+}
+
+/// Adds a bot to a relay with several. Nothing else starts again.
+async fn add_bot(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let bot: crate::manage::NewBot =
+        serde_json::from_value(parse_json(&body)?).map_err(|_| bad("expected {id, name?}"))?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::add_bot(&core.config, &bot).map_err(not_edited)?;
+    core.audit.write("bot-added", json!({"bot": bot.id.trim()}));
+    applied(&core)
+}
+
+/// Takes a bot out of a relay with several: its section, its data and the messages that wait.
+/// The connections stay, with nobody who answers there. `folder` names a data folder the relay
+/// did not make, which is left.
+async fn remove_bot(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    if core.central() && core.bots.get(&id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "this relay does not have that bot".into()));
+    }
+    let folder = core.drop_bot(&id).await.map_err(not_edited)?;
+    core.audit.write("bot-removed", json!({"bot": id}));
+    let mut out = json!({"ok": true, "restarting": false});
+    if let Some(folder) = folder.filter(|_| session(&core, &headers)) {
+        out["folder"] = json!(folder);
+    }
+    Ok(Json(out))
 }
 
 fn not_edited(e: crate::manage::EditError) -> ApiError {

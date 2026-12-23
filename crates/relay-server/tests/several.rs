@@ -376,7 +376,7 @@ async fn each_chat_reaches_its_own_bot() {
     // The connector gets the widest rule of its groups; the hub applies each group's own.
     let s = tg.settings.lock().unwrap().clone();
     assert_eq!(s["allowed"], json!(["42"]));
-    assert_eq!(s["allowedGroups"], json!([NOVA_GROUP, ATLAS_GROUP]));
+    assert_eq!(s["allowedGroups"], json!([NOVA_GROUP, ATLAS_GROUP, "-1003"]));
     assert_eq!((&s["groups"], &s["groupSenders"]), (&json!("all"), &json!("anyone")));
 
     assert!(tg.send(message("1", "42", "42", "private")).await.unwrap().accepted);
@@ -1091,6 +1091,83 @@ async fn an_edit_that_says_everything_opens_a_closed_group() {
         assert_eq!(view["problems"], json!([]), "{mistake}");
         relay.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_comes_and_goes_without_the_others_noticing() {
+    // Nova has no webhook, so its messages wait.
+    let relay =
+        relay_with("come", |t| t.replacen("[bot.webhook]\nurl", "[bot.webhook]\n# url", 1), |_| {}).await;
+    let (tg, wa) = (&relay.mocks["tg"], &relay.mocks["wa"]);
+    let owner = relay.key("");
+    let atlas = relay.key("atlas");
+    let new = json!({"id": "comet", "name": "Comet"});
+    // Only the owner adds one, and only once.
+    assert_eq!(relay.call(&atlas, None, "POST /v1/bots", Some(new.clone())).await.0, 403);
+    let (status, body) = relay.call(&owner, None, "POST /v1/bots", Some(new.clone())).await;
+    assert_eq!((status, &body["restarting"]), (200, &json!(false)), "{body}");
+    assert_eq!(relay.call(&owner, None, "POST /v1/bots", Some(new)).await.0, 409);
+    assert_eq!(relay.call(&owner, None, "POST /v1/bots", Some(json!({"id": " "}))).await.0, 400);
+    // Its tools find a key, and it answers where the owner puts it.
+    assert_ne!(relay.key("comet"), atlas);
+    let route = json!({"routes": [{"id": FREE_GROUP, "bot": "comet"}]});
+    assert_eq!(relay.call(&owner, None, "PUT /v1/connectors/tg", Some(route)).await.0, 200);
+
+    // Nova leaves with a message waiting: it reaches nobody, and nobody is told.
+    tg.send(message("1", "42", "42", "for nova")).await.unwrap();
+    let nova_dir = relay.dir.join("bots").join("nova");
+    assert!(nova_dir.join("relay.db").exists());
+    assert_eq!(relay.call(&atlas, None, "DELETE /v1/bots/nova", None).await.0, 403);
+    let (status, body) = relay.call(&owner, None, "DELETE /v1/bots/nova", None).await;
+    assert_eq!((status, body), (200, json!({"ok": true, "restarting": false})));
+    assert!(!nova_dir.exists());
+    assert_eq!(relay.call(&owner, None, "DELETE /v1/bots/nova", None).await.0, 404);
+    let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+    let bots: Vec<&str> =
+        view["bots"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(bots, ["atlas", "comet"]);
+    assert_eq!(view["problems"], json!([]));
+    let of =
+        |id: &str| view["connectors"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!(of("tg")["bot"], Value::Null);
+    let routes = of("tg")["routes"].clone();
+    let bot_in = |g: &str| routes.as_array().unwrap().iter().find(|r| r["id"] == g).unwrap()["bot"].clone();
+    assert_eq!(
+        (bot_in(NOVA_GROUP), bot_in(ATLAS_GROUP), bot_in(FREE_GROUP)),
+        (Value::Null, json!("atlas"), json!("comet"))
+    );
+    // Its chats are nobody's now, not another bot's.
+    let _ = tg.send(message("2", "42", "42", "anyone?")).await;
+    tg.send(in_group(message("3", ATLAS_GROUP, "42", "still here"), true)).await.unwrap();
+    assert_eq!(relay.atlas.wait(1).await[0]["text"], "still here");
+    assert!(relay.nova.calls().is_empty() && tg.texts().is_empty());
+    assert_eq!((tg.starts.load(Ordering::SeqCst), wa.starts.load(Ordering::SeqCst)), (1, 1));
+
+    // Added again, it starts with nothing of before.
+    let again = json!({"id": "nova", "name": "Nova"});
+    assert_eq!(relay.call(&owner, None, "POST /v1/bots", Some(again)).await.0, 200);
+    let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+    let nova = view["bots"].as_array().unwrap().iter().find(|b| b["id"] == "nova").unwrap();
+    assert_eq!((&nova["running"], &nova["pending"]["buffered"]), (&json!(true), &json!(0)));
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_the_relay_did_not_make_stays_when_its_bot_goes() {
+    let elsewhere =
+        |t: String| t.replacen("name = \"Atlas\"", "name = \"Atlas\"\nstate_dir = \"elsewhere\"", 1);
+    // A folder left from a removal that could not finish goes at the start.
+    let left = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("bots/old/inbox")).unwrap();
+        std::fs::write(dir.join("bots/old/removed"), "").unwrap();
+        std::fs::write(dir.join("bots/old/inbox/a.txt"), "x").unwrap();
+    };
+    let relay = relay_with("folder", elsewhere, left).await;
+    assert!(!relay.dir.join("bots/old").exists());
+    let (status, body) = relay.call(&relay.key(""), None, "DELETE /v1/bots/atlas", None).await;
+    assert_eq!((status, &body["folder"]), (200, &json!(relay.dir.join("elsewhere"))));
+    assert!(relay.dir.join("elsewhere/relay.db").exists());
+    relay.stop().await;
 }
 
 /// The starts of a relay that ended unexpectedly three times just now.

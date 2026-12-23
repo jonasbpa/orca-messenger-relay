@@ -570,6 +570,9 @@ impl Bot {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
             }
+            if self.discarded() {
+                return Delivery::Failed;
+            }
             let timeout = if self.stopping() { SHUTDOWN_POST_TIMEOUT } else { POST_TIMEOUT };
             let mut req = self
                 .http
