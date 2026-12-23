@@ -220,6 +220,8 @@ export type LinkInfo = {
   programMissing?: boolean
   /** Run inside Orca, with a logon service a failed switch may have left registered. */
   serviceLeft?: boolean
+  /** Runs now, but its logon service is not registered, or with a program that is gone. */
+  serviceMissing?: boolean
 }
 
 /** What the panel needs to set a relay up for a bot. */

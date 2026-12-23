@@ -38,7 +38,7 @@ export type Managed = {
   removal?: { serviceRemoved?: boolean; webhook?: { deleted: true } | { notice: string } }
   /** Run inside Orca, with a logon service that a failed switch may have left registered. */
   serviceLeft?: boolean
-  /** Service setup was interrupted and must complete before Start can use it. */
+  /** The logon service is not registered, or with a program that is gone: Start registers it. */
   needsServiceInstall?: boolean
 }
 
@@ -605,6 +605,8 @@ export async function createRelay(sys: Sys, bin: string, bot: Bot, botHome: stri
 }
 
 export async function installService(sys: Sys, bin: string, m: Managed): Promise<void> {
+  // One registered before goes first: launchd refuses to load a service that it still has.
+  await uninstallService(sys, bin, m).catch(() => undefined)
   await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'install'], 'Installing the service')
   await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'start'], 'Starting the service')
 }

@@ -948,7 +948,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
                 <Button icon="stop" busy="stop" onClick={() => s.stop()}>
                   Stop
                 </Button>
-              ) : (
+              ) : link.programMissing ? null : (
                 <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
                   Start
                 </Button>
@@ -980,6 +980,16 @@ function Service({ v }: { v: Linked | Unlinked }) {
                 <div class="row">
                   <Button icon="trash" variant="danger" busy="leftService" onClick={() => s.removeLeftService()}>
                     Remove logon service
+                  </Button>
+                </div>
+              </>
+            ) : null}
+            {link.serviceMissing ? (
+              <>
+                <Note tone="warn">This relay runs now, but it is not set up to start at your next logon.</Note>
+                <div class="row">
+                  <Button icon="power" variant="primary" busy="registerService" onClick={() => s.registerService()}>
+                    Set up logon service
                   </Button>
                 </div>
               </>

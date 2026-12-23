@@ -274,7 +274,8 @@ class Relays {
       canUpgrade: ours && mine.mode === 'orca' && !!releaseTarget(deps.sys.platform, deps.sys.arch) &&
         !!this.supervisor.binaryFor(bot.id, reach.instance?.pid ?? 0),
       ...(ours && !setup.binary ? { programMissing: true } : {}),
-      ...(ours && mine.serviceLeft ? { serviceLeft: true } : {})
+      ...(ours && mine.serviceLeft ? { serviceLeft: true } : {}),
+      ...(ours && mine.mode === 'service' && mine.needsServiceInstall ? { serviceMissing: true } : {})
     }
     this.follow(bot.id, reach)
     if (ours) void this.ensureTool(bot.id, reach.instance).catch((err) => this.orca.log(`could not give bot ${bot.id} its relay tools: ${message(err)}`))
@@ -863,6 +864,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!missing && (live.length || await relays.reach(bot, live) || Object.keys(managed).length)) {
         throw new RelayError('Use Update relay on the linked bot, or update the shared program from its installer.', 'conflict')
       }
+      // A logon service holds the path of the program it was registered with, so the next Start
+      // registers it again: this bot's, and those of others that ran the missing shared program.
+      if (missing) {
+        for (const [id, other] of Object.entries(managed)) {
+          if (other.mode === 'service' && (id === botId || !other.binary)) await setRecord(orca, MANAGED, id, { ...other, needsServiceInstall: true })
+        }
+      }
       const version = await pluginVersion()
       const shared = missing && m?.binary ? await findBinary(deps.sys) : null
       const found = shared ? await binaryVersion(deps.sys, shared) : null
@@ -876,7 +884,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (missing && m?.binary) {
         // Its own program is gone: from now on it runs the installed one.
         const { binary: _binary, binaryVersion: _version, binarySha256: _digest, ...rest } = m
-        await setRecord(orca, MANAGED, botId, rest)
+        await setRecord(orca, MANAGED, botId, { ...rest, ...(m.mode === 'service' ? { needsServiceInstall: true } : {}) })
       }
       relays.notify()
       return relays.viewFor(bot)
@@ -1017,10 +1025,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     const bot = await relays.selected(botId)
     const m = await managedOf(bot.id, 'switched')
     const { serviceLeft, ...plain } = m
-    if (m.mode === mode && !(mode === 'orca' && serviceLeft)) return relays.viewFor(bot)
+    // The same mode again only repairs its logon service: one left behind, or one that is missing.
+    const live = await relays.runningAs(m)
+    if (m.mode === mode && !(mode === 'orca' ? serviceLeft : m.needsServiceInstall && live)) return relays.viewFor(bot)
     const save = (next: Managed) => setRecord(orca, MANAGED, bot.id, next)
     const bin = await relays.binary(m)
     await verifyManagedRelay(deps.sys, bin, botId, m)
+    if (m.mode === mode && mode === 'service') {
+      await relays.stop(bot.id, m)
+      const still = await relays.runningAs(m)
+      if (still && !(await stopRunning(deps.sys, still, m.port))) {
+        throw new RelayError('The relay did not stop, so its logon service was not set up. End orca-relay, then press Start.', 'conflict')
+      }
+      await relays.start(bot.id, plain)
+      await relays.waitForManaged(bot.id, plain)
+      await save({ ...plain, stopped: false, needsServiceInstall: false })
+      relays.notify()
+      return relays.viewFor(bot)
+    }
     if (m.mode === mode) {
       // The service an earlier switch left behind goes, with what it runs.
       await uninstallService(deps.sys, bin, m)
@@ -1073,25 +1095,29 @@ export default function activate(orca: OrcaWorkerApi): void {
           await relays.stop(bot.id, previous).catch(() => undefined)
         }
       }
-      const live = await relays.runningAs(m)
-      if (!failures.length && !(m.stopped && live)) {
+      const now = await relays.runningAs(m)
+      if (!failures.length && !(m.stopped && now)) {
         await save({ ...plain, ...(removedPreviousService && m.stopped ? { needsServiceInstall: true } : {}) })
         relays.notify()
         throw err
       }
       // What is really there now, not what was asked for or was there before.
-      const byService = !!live && !relays.supervised(botId, live)
-      const now: Managed = byService
-        ? { ...plain, mode: 'service', stopped: false, needsServiceInstall: false }
-        : { ...plain, stopped: !live, needsServiceInstall: m.mode === 'service', ...(left ? { serviceLeft: true } : {}) }
-      await save(now)
+      const outside = !!now && !relays.supervised(botId, now)
+      // A relay can run on without the logon service that started it.
+      const registered = m.mode === 'service' ? !removedPreviousService : left
+      const real: Managed = outside
+        ? { ...plain, mode: 'service', stopped: false, needsServiceInstall: !registered }
+        : { ...plain, stopped: !now, needsServiceInstall: m.mode === 'service', ...(left ? { serviceLeft: true } : {}) }
+      await save(real)
       relays.notify()
-      const sentence = (e: unknown) => message(e).trim().replace(/[.!]?$/, '.')
-      const state = byService ? 'It runs at logon now.'
-        : (live ? 'It runs inside Orca now.' : `It is stopped now: Start runs it ${now.mode === 'service' ? 'at logon' : 'inside Orca'} again.`) +
-          (left ? ' Its logon service may still be registered: remove it under How it runs.' : '')
-      throw new RelayError(`Could not switch how the relay runs. ${state} Reason: ${sentence(err)}` +
-        (failures.length ? ` Going back did not fully work: ${failures.map(sentence).join(' ')}` : ''), 'conflict')
+      for (const e of failures) orca.log(`going back after a failed switch of bot ${bot.id}: ${message(e)}`)
+      const state = outside
+        ? registered ? 'It runs at logon now.' : 'It still runs, but it is not set up to start at logon: see How it runs.'
+        : (now ? 'It runs inside Orca now.' : `It is stopped now: Start runs it ${real.mode === 'service' ? 'at logon' : 'inside Orca'} again.`) +
+          (left ? ' Its logon service may still be registered: see How it runs.' : '')
+      // Short enough to be read whole in the panel; the rest is in the log.
+      const why = message(err).trim()
+      throw new RelayError(`Could not switch how the relay runs. ${state} Reason: ${why.length > 120 ? `${why.slice(0, 119)}…` : why.replace(/[.!]?$/, '.')}`, 'conflict')
     }
     relays.notify()
     return relays.viewFor(bot)

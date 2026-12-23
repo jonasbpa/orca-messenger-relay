@@ -428,6 +428,13 @@ export class Store {
     return this.act('leftService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'orca' }, SLOW), 'The logon service was removed.')
   }
 
+  /** Registers the logon service of a relay that runs without one. */
+  registerService(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('registerService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'service' }, SLOW), 'The relay starts at logon now.')
+  }
+
   // --- Channels -----------------------------------------------------------------------------
 
   private save(key: string, edit: Omit<ConnectorEdit, 'botId'>, done: string): Promise<boolean> {

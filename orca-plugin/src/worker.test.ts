@@ -163,7 +163,9 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   const after = await worker.request('relay.setMode', { botId: BOT.id, mode: 'service' })
   assert.ok(child.inputClosed)
   const service = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
+  // One of that name registered before goes first, whatever program it ran.
   assert.deepEqual(service, [
+    ['--instance', INSTANCE, 'uninstall'],
     ['--instance', INSTANCE, 'install'],
     ['--instance', INSTANCE, 'start']
   ])

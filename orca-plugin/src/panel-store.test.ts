@@ -585,3 +585,10 @@ test('a logon service left by a failed switch can be removed on its own', async 
   assert.ok(await s.removeLeftService())
   assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'orca' }])
 })
+
+test('a relay that would not start at logon can be set up to', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
+  await s.refresh()
+  assert.ok(await s.registerService())
+  assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'service' }])
+})
