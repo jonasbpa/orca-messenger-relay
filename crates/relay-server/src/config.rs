@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 /// How long the bot name, labels and tokens may be.
-const MIN_TOKEN: usize = 32;
+pub(crate) const MIN_TOKEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -42,6 +42,9 @@ pub struct Config {
     /// The `RELAY_*` variables of settings the API edits (connectors, transcript echo, debounce),
     /// so an edit is checked with them and refused where a variable decides.
     pub managed_env: ManagedEnv,
+    /// The bots of a relay that serves several (`version = 2`, see `central.rs`). `None`: this
+    /// file describes one bot, and the settings above are its own.
+    pub central: Option<crate::central::Central>,
 }
 
 /// The environment variables of settings the API edits. They can hold a bot token: the debug
@@ -61,8 +64,16 @@ impl std::fmt::Debug for ManagedEnv {
 /// treats messages.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BotConfig {
+    /// Names the bot inside the relay: its Orca bot id (empty for the only bot of a file that
+    /// links none).
+    pub id: String,
     /// The bot's name in the relay's own notices.
     pub name: String,
+    /// The bot's own API token, besides the key the relay makes for it at each start.
+    pub token: Option<String>,
+    /// Names this bot uses for connections whose own name another of its connections has, by
+    /// connection id.
+    pub channels: std::collections::BTreeMap<String, String>,
     pub orca_bot_id: Option<String>,
     pub state_dir: PathBuf,
     pub inbox_dir: PathBuf,
@@ -169,6 +180,45 @@ pub struct ConnectorConfig {
     pub secrets: Vec<String>,
     pub settings: Value,
     pub enabled: bool,
+    /// The platform it serves, for one whose kind does not say it (`[[connection]]` only).
+    pub platform: Option<String>,
+    /// Which bot answers where (`[[connection]]` only). `None`: the relay has one bot, which
+    /// answers everywhere the settings allow.
+    pub route: Option<Route>,
+}
+
+/// Which bot answers in the chats of a connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Route {
+    /// The bot of the private chats; `None`: nobody answers there.
+    pub bot: Option<String>,
+    pub groups: Vec<GroupRoute>,
+}
+
+/// One group: whose it is and what is read there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupRoute {
+    pub id: String,
+    pub bot: Option<String>,
+    pub mode: GroupMode,
+    pub anyone: bool,
+}
+
+impl Route {
+    pub fn group(&self, chat: &str) -> Option<&GroupRoute> {
+        self.groups.iter().find(|g| g.id == chat)
+    }
+
+    /// The bots that answer somewhere on the connection, the one of the private chats first.
+    pub fn bots(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for id in self.bot.iter().chain(self.groups.iter().filter_map(|g| g.bot.as_ref())) {
+            if !out.contains(&id.as_str()) {
+                out.push(id);
+            }
+        }
+        out
+    }
 }
 
 /// Whether the bot takes part in group chats, and how (`settings.groups`).
@@ -240,9 +290,32 @@ impl ConnectorConfig {
         }
     }
 
+    /// The platform behind the connection. In a file for one bot the channel name says it, as
+    /// it always did; with several bots two WhatsApp numbers have different names.
+    pub fn platform(&self) -> &str {
+        if self.route.is_none() {
+            return &self.channel;
+        }
+        match (&self.platform, self.kind.as_str()) {
+            (Some(p), _) => p,
+            (None, "telegram") => "telegram",
+            (None, "whatsapp-rust") => "whatsapp",
+            (None, _) if self.runs_whatsmeow() => "whatsapp",
+            (None, _) => &self.channel,
+        }
+    }
+
+    /// Whether its program is the relay's own WhatsApp connector.
+    pub fn runs_whatsmeow(&self) -> bool {
+        self.command.first().is_some_and(|p| {
+            let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            name.trim_end_matches(".exe") == "whatsmeow-connector"
+        })
+    }
+
     /// Sender ids the relay accepts from this connector (checked again after the connector).
     pub fn allowed(&self) -> Vec<String> {
-        let digits_only = self.channel == "whatsapp";
+        let digits_only = self.platform() == "whatsapp";
         let normalize = |s: &str| {
             let s = s.trim();
             if digits_only { s.chars().filter(char::is_ascii_digit).collect() } else { s.to_string() }
@@ -283,23 +356,23 @@ struct FileConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct FileApi {
+pub(crate) struct FileApi {
     listen: Option<String>,
-    token: Option<String>,
-    token_file: Option<String>,
+    pub(crate) token: Option<String>,
+    pub(crate) token_file: Option<String>,
     admin_token: Option<String>,
     admin_token_file: Option<String>,
     allow_non_loopback: Option<bool>,
     public_url: Option<String>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
-    send_dirs: Vec<String>,
-    restrict_files: Option<bool>,
+    pub(crate) send_dirs: Vec<String>,
+    pub(crate) restrict_files: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct FileWebhook {
+pub(crate) struct FileWebhook {
     url: Option<String>,
     token: Option<String>,
     token_file: Option<String>,
@@ -311,7 +384,7 @@ struct FileWebhook {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct FileDebounce {
+pub(crate) struct FileDebounce {
     quiet_ms: Option<u64>,
     max_wait_ms: Option<u64>,
     answer_quiet_ms: Option<u64>,
@@ -320,7 +393,7 @@ struct FileDebounce {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct FileTranscription {
+pub(crate) struct FileTranscription {
     enabled: Option<bool>,
     ffmpeg: Option<String>,
     whisper: Option<String>,
@@ -331,23 +404,23 @@ struct FileTranscription {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct FileQuestions {
-    all_label: Option<String>,
+pub(crate) struct FileQuestions {
+    pub(crate) all_label: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct FileConnector {
-    id: String,
-    kind: String,
-    channel: Option<String>,
-    command: Vec<String>,
-    name: Option<String>,
-    folder: Option<String>,
-    approved: Option<String>,
-    secrets: Vec<String>,
-    enabled: Option<bool>,
-    settings: Option<toml::Table>,
+pub(crate) struct FileConnector {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) channel: Option<String>,
+    pub(crate) command: Vec<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) folder: Option<String>,
+    pub(crate) approved: Option<String>,
+    pub(crate) secrets: Vec<String>,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) settings: Option<toml::Table>,
 }
 
 // -- loading ----------------------------------------------------------------------------------------
@@ -359,10 +432,10 @@ pub fn process_env() -> Env {
     std::env::vars().collect()
 }
 
-struct Errors(Vec<String>);
+pub(crate) struct Errors(pub(crate) Vec<String>);
 
 impl Errors {
-    fn add(&mut self, key: &str, message: impl std::fmt::Display) {
+    pub(crate) fn add(&mut self, key: &str, message: impl std::fmt::Display) {
         self.0.push(format!("{key}: {message}"));
     }
 }
@@ -416,7 +489,7 @@ fn env_ms(env: &Env, key: &str, errors: &mut Errors) -> Option<u64> {
     v.parse::<u64>().map_err(|_| errors.add(key, "expected a non-negative integer (milliseconds)")).ok()
 }
 
-fn absolute(base: &Path, p: &str) -> PathBuf {
+pub(crate) fn absolute(base: &Path, p: &str) -> PathBuf {
     let p = Path::new(p);
     if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
 }
@@ -429,12 +502,11 @@ fn valid_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host().is_some())
 }
 
-/// A TOML parse error by its place only: the parser's own text quotes the offending line (a
-/// pasted token or signing key), and its message can quote a value.
-fn toml_error(text: &str, e: &toml::de::Error) -> String {
+/// A parser's message without what it quotes, which can be a secret's value.
+pub(crate) fn without_values(text: &str) -> String {
     let mut message = String::new();
     let mut quoted = false;
-    for c in e.message().chars() {
+    for c in text.chars() {
         match c {
             '"' | '`' => {
                 if !quoted && !message.ends_with('…') {
@@ -446,6 +518,13 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
             _ => {}
         }
     }
+    message
+}
+
+/// A TOML parse error by its place only: the parser's own text quotes the offending line (a
+/// pasted token or signing key), and its message can quote a value.
+pub(crate) fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    let message = without_values(e.message());
     match e.span() {
         Some(span) => {
             let before = text.get(..span.start).unwrap_or(text);
@@ -472,13 +551,16 @@ pub fn load(file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String
 
 /// [`load`] for the text of `file` (the API checks an edit before it writes it).
 pub fn parse(text: &str, file: &Path, env: &Env, cwd: &Path) -> Result<Config, String> {
+    if let Some(table) = crate::central::is_central(text)? {
+        return crate::central::parse(table, file, env, cwd);
+    }
     let fc: FileConfig =
         toml::from_str(text).map_err(|e| format!("invalid {}: {}", file.display(), toml_error(text, &e)))?;
     build(fc, Some(file), env, cwd)
 }
 
 /// A secret given in the file, or read from the file it names.
-fn file_secret(
+pub(crate) fn file_secret(
     cwd: &Path,
     inline: Option<String>,
     file: Option<String>,
@@ -492,7 +574,7 @@ fn file_secret(
     })
 }
 
-fn api_config(file: FileApi, env: &Env, cwd: &Path, errors: &mut Errors) -> ApiConfig {
+pub(crate) fn api_config(file: FileApi, env: &Env, cwd: &Path, errors: &mut Errors) -> ApiConfig {
     let host = env_str(env, "RELAY_HOST");
     let port = env_str(env, "RELAY_PORT");
     let listen = match (file.listen, host, port) {
@@ -556,7 +638,7 @@ fn api_config(file: FileApi, env: &Env, cwd: &Path, errors: &mut Errors) -> ApiC
     }
 }
 
-fn webhook_config(file: FileWebhook, env: &Env, cwd: &Path, errors: &mut Errors) -> WebhookConfig {
+pub(crate) fn webhook_config(file: FileWebhook, env: &Env, cwd: &Path, errors: &mut Errors) -> WebhookConfig {
     let url = env_str(env, "RELAY_WEBHOOK_URL").or(file.url);
     if url.as_deref().is_some_and(|u| !valid_url(u)) {
         errors.add("RELAY_WEBHOOK_URL", "must be an http(s) URL");
@@ -595,7 +677,7 @@ fn webhook_config(file: FileWebhook, env: &Env, cwd: &Path, errors: &mut Errors)
 }
 
 /// The cap of a batch is never shorter than the quiet time.
-fn debounce_config(file: FileDebounce, env: &Env, errors: &mut Errors) -> DebounceConfig {
+pub(crate) fn debounce_config(file: FileDebounce, env: &Env, errors: &mut Errors) -> DebounceConfig {
     let quiet_ms = env_ms(env, "RELAY_DEBOUNCE_MS", errors).or(file.quiet_ms).unwrap_or(8_000);
     let max_wait_ms =
         env_ms(env, "RELAY_DEBOUNCE_MAX_WAIT_MS", errors).or(file.max_wait_ms).unwrap_or(30_000);
@@ -612,7 +694,7 @@ fn debounce_config(file: FileDebounce, env: &Env, errors: &mut Errors) -> Deboun
     }
 }
 
-fn transcription_config(
+pub(crate) fn transcription_config(
     file: FileTranscription,
     env: &Env,
     cwd: &Path,
@@ -634,7 +716,7 @@ fn transcription_config(
 }
 
 /// One connector of the file; `at` names it in errors.
-fn connector_config(c: FileConnector, at: &str, errors: &mut Errors) -> ConnectorConfig {
+pub(crate) fn connector_config(c: FileConnector, at: &str, errors: &mut Errors) -> ConnectorConfig {
     if c.id.is_empty() || !c.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
         errors.add(&format!("{at}.id"), "must be letters, digits, - or _");
     }
@@ -667,6 +749,8 @@ fn connector_config(c: FileConnector, at: &str, errors: &mut Errors) -> Connecto
         secrets: c.secrets,
         settings,
         enabled: c.enabled.unwrap_or(true),
+        platform: None,
+        route: None,
     }
 }
 
@@ -765,6 +849,7 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ),
+        central: None,
     })
 }
 
@@ -806,7 +891,7 @@ fn env_managed(env: &Env, connectors: &[ConnectorConfig]) -> Vec<String> {
         .collect()
 }
 
-fn default_channel(kind: &str, id: &str) -> String {
+pub(crate) fn default_channel(kind: &str, id: &str) -> String {
     match kind {
         "telegram" => "telegram".into(),
         "whatsapp-rust" => "whatsapp".into(),
@@ -926,10 +1011,21 @@ fn apply_whatsapp_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: 
 }
 
 impl Config {
-    /// The bot these settings describe.
-    pub fn bot(&self) -> BotConfig {
+    /// The bots this relay serves.
+    pub fn bots(&self) -> Vec<BotConfig> {
+        match &self.central {
+            Some(c) => c.bots.clone(),
+            None => vec![self.bot()],
+        }
+    }
+
+    /// The bot a file without bots of its own describes.
+    pub(crate) fn bot(&self) -> BotConfig {
         BotConfig {
+            id: self.orca_bot_id.clone().unwrap_or_default(),
             name: self.bot_name.clone(),
+            token: self.api.token.clone(),
+            channels: Default::default(),
             orca_bot_id: self.orca_bot_id.clone(),
             state_dir: self.state_dir.clone(),
             inbox_dir: self.inbox_dir.clone(),

@@ -38,14 +38,7 @@ pub fn preset_of(c: &ConnectorConfig) -> Option<&'static str> {
     match c.kind.as_str() {
         "telegram" => Some("telegram"),
         "whatsapp-rust" => Some("whatsapp-rust"),
-        "external" if c.channel == "whatsapp" => {
-            let program = c.command.first().map(|p| {
-                let name =
-                    Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                name.trim_end_matches(".exe").to_string()
-            });
-            (program.as_deref() == Some("whatsmeow-connector")).then_some("whatsmeow")
-        }
+        "external" if c.platform() == "whatsapp" => c.runs_whatsmeow().then_some("whatsmeow"),
         _ => None,
     }
 }

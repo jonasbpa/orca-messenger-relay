@@ -6,6 +6,7 @@ pub mod api;
 pub mod app;
 pub mod audit;
 pub mod bot;
+pub mod central;
 pub mod config;
 mod connectors;
 pub mod core;
