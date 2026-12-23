@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. From 0.2.0 on, entries are written by [Release Please](https://github.com/googleapis/release-please) from the [Conventional Commits](https://www.conventionalcommits.org/) on `main`.
 
+## [0.4.1](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.4.0...v0.4.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **plugin:** make removing a relay recoverable, also when its bot was deleted ([#29](https://github.com/jonasbpa/orca-messenger-relay/issues/29)) ([5279b37](https://github.com/jonasbpa/orca-messenger-relay/commit/5279b375b806c806050aab8955a852a5eb033395))
+
 ## [0.4.0](https://github.com/jonasbpa/orca-messenger-relay/compare/v0.3.0...v0.4.0) (2026-12-22)
 
 
