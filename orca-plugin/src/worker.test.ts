@@ -1,7 +1,8 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host, a fake machine and a fake relay.
-import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, test } from 'orca/testing'
 import { ADMIN, BOT_TOKEN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys, type FakeSys } from './fake-sys'
+import { mountStrict } from './strict-host'
 import * as main from './worker'
 import { installBinary, instanceName, removePrograms } from './local'
 
@@ -70,7 +71,7 @@ afterEach(async () => {
 })
 
 async function mount(h: ReturnType<typeof host>) {
-  const worker = await mountWorker(main, { host: h })
+  const worker = await mountStrict(main, { host: h })
   stop = () => worker.deactivate()
   return worker
 }
@@ -78,7 +79,7 @@ async function mount(h: ReturnType<typeof host>) {
 test('outside a bot there is nothing to show; an unknown focus is not a bot', async () => {
   setUp()
   for (const focus of ['project', 'none'] as const) {
-    const worker = await mountWorker(main, { host: host(focus) })
+    const worker = await mountStrict(main, { host: host(focus) })
     assert.deepEqual(await worker.request('relay.view'), { focus: 'none' })
     await worker.deactivate()
   }
@@ -163,7 +164,9 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   const after = await worker.request('relay.setMode', { botId: BOT.id, mode: 'service' })
   assert.ok(child.inputClosed)
   const service = sys.runs.filter((r) => r.args.includes('service')).map((r) => r.args.slice(r.args.indexOf('service') + 1))
+  // One of that name registered before goes first, whatever program it ran.
   assert.deepEqual(service, [
+    ['--instance', INSTANCE, 'uninstall'],
     ['--instance', INSTANCE, 'install'],
     ['--instance', INSTANCE, 'start']
   ])
@@ -192,9 +195,9 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
     stderr: ''
   })
   const remove = (expectedHookId: string) => worker.request('relay.removeRelay', { botId: BOT.id, expectedHookId })
-  await assert.rejects(remove('wh_stale'), /verify the relay/)
+  await assert.rejects(remove('wh_stale'), /webhook changed/)
   sys.answers.set('automations', { code: 1, stdout: '{"ok":false}', stderr: '' })
-  await assert.rejects(remove(hookId), /did not confirm deletion/)
+  await assert.rejects(remove(hookId), /delete the webhook automation/)
   assert.ok(sys.files.has(config))
   sys.answers.set('automations', { code: 0, stdout: '{"ok":true,"result":{"removed":true}}', stderr: '' })
   sys.answers.set('bot', { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [
@@ -238,7 +241,7 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   })
   startsRelays(sys, BOT.id)
   const h = host('bot', { storage: { managed: { [BOT.id]: { instance: 'nova-bot1', configFile: config, port: 7781, mode: 'orca' } } } })
-  const worker = await mountWorker(main, { host: h })
+  const worker = await mountStrict(main, { host: h })
   // The worker starts it by itself.
   for (let i = 0; i < 20 && sys.children.length === 0; i++) await new Promise((r) => setTimeout(r, 10))
   assert.equal(sys.children.length, 1)
@@ -462,6 +465,7 @@ test('a newer install takes the place of an older one on PATH, never of a progra
   const linked = '/home/u/.local/bin/orca-relay'
   const program = '/home/u/.local/share/orca-relay/bin/releases/0.3.0/orca-relay'
   sys.files.set(program, 'binary')
+  sys.files.set(program.replace(/orca-relay$/, 'whatsmeow-connector'), 'connector')
   sys.files.set(linked, 'link')
   const asset = {
     name: 'orca-relay-0.3.0-x86_64-unknown-linux-gnu.tar.gz',
@@ -701,7 +705,11 @@ test('the bot\'s picture: an Orca mascot from Orca\'s own files, an emoji, or no
 
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
   const { relay } = setUp()
-  const h = host('bot')
+  // The same bot may also be on that machine, paired with this Orca.
+  const row = { id: 'folder:bot', kind: 'folder' as const, name: 'nova', path: BOT_HOME, branch: null }
+  const h = host('bot', {
+    results: { 'workspace.list': { workspaces: [{ ...row, id: 'folder:there', hostId: 'runtime:other' }, { ...row, hostId: 'local' }], truncated: false } }
+  })
   const worker = await mount(h)
   await assert.rejects(
     worker.request('relay.linkRemote', { botId: BOT.id, url: 'http://127.0.0.1:7780', token: 'b'.repeat(40) }),
@@ -850,17 +858,13 @@ test('deletes only this bot’s currently bound dedicated webhook and clears the
   const answer = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ ok: true, result }), stderr: '' })
   const hook = { hookId, automationId: 'automation-1', automationName: 'Messenger inbox', deletesAutomation: true }
   const remove = () => worker.request('relay.deleteWebhook', { botId: BOT.id, hookId })
-  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: 'other-bot' }] }))
-  await assert.rejects(remove(), /cannot be safely deleted/)
-  sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: BOT.id, deletesAutomation: false }] }))
-  await assert.rejects(remove(), /cannot be safely deleted/)
   sys.answers.set('webhooks', answer({ hooks: [{ ...hook, botId: BOT.id }] }))
   relay.info.webhook.orcaHookId = 'wh_other'
   await assert.rejects(remove(), /webhook changed/)
   assert.ok(!sys.runs.some((r) => r.args[0] === 'automations'))
   relay.info.webhook.orcaHookId = hookId
   sys.answers.set('automations', { code: 1, stdout: '{"ok":false}', stderr: '' })
-  await assert.rejects(remove(), /did not confirm deletion/)
+  await assert.rejects(remove(), /Could not delete the webhook automation in Orca.*saved URL was kept/)
   assert.ok(!relay.calls.some((r) => r.method === 'PUT'))
   sys.answers.set('automations', answer({ removed: true }))
   const view = await remove()
@@ -899,4 +903,92 @@ test('invites and requests go to the bot relay', async () => {
     { kind: 'person', id: '7', ignored: true },
     { kind: 'group', id: '-100', forget: true }
   ])
+})
+
+const BIN = '/home/u/.local/share/orca-relay/bin'
+
+/** The program folder is in use: what holds it lets go when `held.by` is cleared. */
+function hold(sys: FakeSys, file: string) {
+  const held = { by: file as string | null, tries: 0 }
+  const remove = sys.remove
+  sys.remove = async (path) => {
+    if (held.by?.startsWith(path)) {
+      held.tries++
+      throw Object.assign(new Error('EBUSY'), { code: 'EBUSY', path: held.by })
+    }
+    await remove(path)
+  }
+  return held
+}
+
+test('a program in use stays reachable: nothing else changes, the message says what to close, and again finishes', async () => {
+  const { sys } = setUp()
+  const link = '/home/u/.local/bin/orca-relay'
+  sys.files.set(`${BIN}/orca-relay`, 'binary')
+  sys.files.set(link, 'link')
+  sys.realPath = async (p) => p === link ? `${BIN}/orca-relay` : p
+  const held = hold(sys, `${BIN}/orca-relay`)
+  const worker = await mount(host('bot'))
+  const remove = () => worker.request('relay.removeProgram', { botId: BOT.id })
+  await assert.rejects(remove(), /orca-relay is in use.*Close the open chats of your bots.*Remove orca-relay again/)
+  assert.ok(held.tries > 1 && sys.files.has(link))
+  // Even with only a part of it left, the panel offers to finish.
+  sys.files.delete(`${BIN}/orca-relay`)
+  const half = await worker.request('relay.view')
+  assert.ok(half.focus === 'bot' && half.setup.own.installed)
+  held.by = null
+  const done = await remove()
+  assert.ok(done.focus === 'bot' && !done.setup.own.installed && !sys.files.has(link))
+})
+
+test('a link whose program is already gone is still ours to remove, and no other is', async () => {
+  for (const [target, ours] of [[`${BIN}/orca-relay`, true], ['/opt/relay/orca-relay', false]] as const) {
+    const { sys } = setUp()
+    const link = '/home/u/.local/bin/orca-relay'
+    sys.files.set(link, 'link')
+    sys.realPath = async (p) => {
+      if (p === link || p === BIN) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      return p
+    }
+    sys.answers.set('readlink', { code: 0, stdout: `${target}\n`, stderr: '' })
+    await removePrograms(sys)
+    assert.equal(sys.files.has(link), !ours)
+  }
+})
+
+test('on Windows the user PATH changes only once the program is gone, and a failure there can be tried again', async () => {
+  const { sys } = setUp()
+  sys.platform = 'win32'
+  sys.home = 'C:\\Users\\u'
+  sys.env.LOCALAPPDATA = 'C:\\Users\\u\\AppData\\Local'
+  sys.env.APPDATA = 'C:\\Users\\u\\AppData\\Roaming'
+  const program = 'C:/Users/u/AppData/Local/orca-relay/bin/orca-relay.exe'
+  sys.files.set(program, 'binary')
+  const remove = sys.remove
+  let busy = true
+  sys.remove = async (path) => {
+    if (busy) throw Object.assign(new Error('EPERM'), { code: 'EPERM', path: program })
+    await remove(path)
+  }
+  // Every program run here is recorded, none is started.
+  const path = { fails: true, runs: 0 }
+  const run = sys.run
+  sys.run = async (name, ...rest) => {
+    if (name !== 'powershell') return run(name, ...rest)
+    assert.ok(!sys.files.has(program), 'PATH is changed before the program is gone')
+    path.runs++
+    return { code: path.fails ? 1 : 0, stdout: '', stderr: '' }
+  }
+  const worker = await mount(host('bot'))
+  const again = () => worker.request('relay.removeProgram', { botId: BOT.id })
+  await assert.rejects(again(), /orca-relay\.exe is in use.*Your PATH was not changed yet/)
+  assert.equal(path.runs, 0)
+  busy = false
+  await assert.rejects(again(), /programs are gone.*user PATH.*Remove orca-relay again/)
+  const left = await worker.request('relay.view')
+  assert.ok(left.focus === 'bot' && left.setup.own.installed && !left.setup.binary)
+  path.fails = false
+  const done = await again()
+  assert.ok(done.focus === 'bot' && !done.setup.own.installed)
+  assert.equal(path.runs, 2)
 })

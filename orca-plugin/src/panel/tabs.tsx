@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 // The panel's views: the header, the tab bar and one view per tab (Home, WhatsApp, Telegram,
 // Custom, Service, Settings). They read the store's state and call its actions.
-import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
+import type { Connector, GroupMode, LeftRelay, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
 import { Groups, ConnectorHead, InviteCard, Locks, pending, People, Pairing, Problem, RemoveChannel, Requests } from './channel'
 import { Custom } from './custom'
 import { OptionalTranscription, Transcription } from './transcription'
@@ -113,7 +113,7 @@ function TabBar() {
       {TABS.map((t) => {
         const on = s.state.tab === t.id
         const hl = t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? tabHealth(relay, t.id) : null
-        const flag = hl?.tone ?? (t.id === 'settings' && relay && !relay.webhook.configured ? 'warn' : null)
+        const flag = hl?.tone ?? (t.id === 'settings' && relay && !relay.webhook.configured ? 'warn' : t.id === 'service' && v?.left ? 'warn' : null)
         const waiting =
           t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? connectorsOn(relay, t.id).reduce((n, c) => n + pending(c).length, 0) : 0
         return (
@@ -149,12 +149,13 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
   const { setup } = v
   const missing = !setup.binary
   const update = (!!setup.binary && !setup.binaryVersion) || !!setup.updateAvailable
-  if (v.link) return null
-  if (!missing && !update) return null
+  // A linked relay is updated in its own card: here only for a program that is gone.
+  if (v.link ? !v.link.programMissing : !missing && !update) return null
   return (
     <Card title={missing ? 'Install orca-relay' : 'Update orca-relay'} icon="download">
       <div class="stack">
         <p class="muted">
+          {v.link ? `The program ${v.bot.name}’s relay runs is missing on this computer. ` : ''}
           {missing
             ? `One click downloads release ${setup.version} from GitHub, checks its SHA-256 and installs it for your user.`
             : `The plugin requires orca-relay v${setup.version} or newer${setup.binaryVersion ? ` (found v${setup.binaryVersion})` : ''}.`}
@@ -163,7 +164,7 @@ function InstallCard({ v }: { v: Unlinked | Linked }) {
           <p class="muted small">
             Goes in <span class="mono" style={{ overflowWrap: 'anywhere' }}>{setup.own.folder}</span>
             {setup.own.path.includes('PATH') ? ', which is added to your user PATH.' : <> with a link at <span class="mono">{setup.own.path}</span>.</>}{' '}
-            The Service tab can remove it again.
+            {v.link ? 'Relays that run now are not touched.' : 'The Service tab can remove it again.'}
           </p>
         ) : null}
         {setup.canInstall ? (
@@ -408,6 +409,7 @@ function logHint(v: Linked): string {
 }
 
 function RelayDown({ v }: { v: Linked }) {
+  if (v.link.programMissing && !v.link.running) return <InstallCard v={v} />
   if (v.link.upgradeNeeded) return <RelayUpgradeCard v={v} />
   const s = useStore()
   const down = relayTone(v)
@@ -483,12 +485,13 @@ function Home({ v }: { v: Linked }) {
           <h2>{summary.title}</h2>
           <p>{summary.text}</p>
         </div>
-        {!relay && v.link.mode && !v.link.upgradeNeeded ? (
+        {!relay && v.link.mode && !v.link.upgradeNeeded && !v.link.programMissing ? (
           <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
             Start
           </Button>
         ) : null}
       </div>
+      <InstallCard v={v} />
       <RelayUpgradeCard v={v} />
       {relay && !relay.webhook.configured && !waitingForChannel ? <FinishWebhook v={v} /> : null}
       {relay && !hasChannel(relay) ? <ConnectChannel /> : null}
@@ -924,6 +927,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
         <InstallCard v={v} />
         <Program v={v} />
         <NeedRelay what="Running the relay" />
+        <LeftRelays />
       </div>
     )
   }
@@ -945,7 +949,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
                 <Button icon="stop" busy="stop" onClick={() => s.stop()}>
                   Stop
                 </Button>
-              ) : (
+              ) : link.programMissing ? null : (
                 <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
                   Start
                 </Button>
@@ -962,12 +966,35 @@ function Service({ v }: { v: Linked | Unlinked }) {
           {lv.error ? <Note tone="danger">{lv.error}</Note> : null}
         </div>
       </Card>
+      <InstallCard v={lv} />
       <RelayUpgradeCard v={lv} />
       {link.mode ? (
         <Card title="How it runs" icon="power">
           <div class="stack">
             <Choices label="How the relay runs" options={MODES} value={link.mode} onChange={(m) => s.setMode(m)} busyPrefix="mode:" />
             <p class="muted small">Switching moves the same relay: same channels, same settings.</p>
+            {link.serviceLeft ? (
+              <>
+                <Note tone="warn">
+                  A switch did not finish, and this relay’s logon service may still be registered. It would start the relay at logon too.
+                </Note>
+                <div class="row">
+                  <Button icon="trash" variant="danger" busy="leftService" onClick={() => s.removeLeftService()}>
+                    Remove logon service
+                  </Button>
+                </div>
+              </>
+            ) : null}
+            {link.serviceMissing ? (
+              <>
+                <Note tone="warn">This relay runs now, but it is not set up to start at your next logon.</Note>
+                <div class="row">
+                  <Button icon="power" variant="primary" busy="registerService" onClick={() => s.registerService()}>
+                    Set up logon service
+                  </Button>
+                </div>
+              </>
+            ) : null}
           </div>
         </Card>
       ) : (
@@ -988,6 +1015,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
       )}
       <Program v={v} />
       {link.mode ? <RemoveRelayCard v={lv} /> : null}
+      <LeftRelays />
     </div>
   )
 }
@@ -1036,15 +1064,84 @@ function ConfirmRemove() {
         </label>
         <p class="muted small">
           {s.state.removeHookId === undefined
-            ? 'Start this bot’s relay to verify its webhook, or select Keep webhook.'
+            ? `If its webhook is one of ${name}’s in this Orca, removal also deletes that automation and its run history unless you keep it.`
             : 'Removal also deletes the bound webhook automation and its run history unless you keep it.'}
         </p>
+        {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
         <div class="row end">
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: false })}>
             Cancel
           </Button>
-          <Button icon="trash" variant="danger" busy="removeRelay"
-            disabled={!s.state.keepWebhook && s.state.removeHookId === undefined} onClick={() => s.removeRelay()}>
+          <Button icon="trash" variant="danger" busy="removeRelay" onClick={() => s.removeRelay()}>
+            Remove relay
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Why a relay whose bot Orca does not have was not removed by itself. */
+function whyLeft(l: LeftRelay): string {
+  if (l.why === 'failed') return `${l.bot} is not in Orca any more, and removing its relay did not finish. ${l.error ?? ''}`
+  if (l.why === 'waiting') {
+    return `${l.bot} was deleted in Orca. Its relay was not removed by itself, because messages ${l.sends ? 'are' : 'may be'} waiting in it and stopping it sends them to its webhook.`
+  }
+  return `Orca does not list ${l.bot} as a bot of this computer. That list may be incomplete, or the bot may belong to another Orca profile, so its relay here was not removed by itself.`
+}
+
+/** The relays without a bot, on the Service tab and where no bot is selected. */
+function LeftRelays() {
+  const s = useStore()
+  return (
+    <>
+      {(s.state.view?.left ?? []).map((l) => (
+        <Card key={l.botId} title="Relay without a bot" icon="trash">
+          <div class="stack">
+            <Note tone={l.why === 'failed' ? 'danger' : 'warn'}>{whyLeft(l)}</Note>
+            <div class="row">
+              <Button icon="trash" variant="danger" onClick={() => s.askRemoveLeft(l.botId)}>
+                Remove relay of {l.bot}…
+              </Button>
+            </div>
+          </div>
+        </Card>
+      ))}
+    </>
+  )
+}
+
+function ConfirmRemoveLeft() {
+  const s = useStore()
+  const l = s.leftToRemove
+  if (!l) return null
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="remove-left-title">
+        <h2 id="remove-left-title">
+          <Icon name="trash" />
+          Remove the relay of {l.bot}?
+        </h2>
+        <p>This cannot be undone. On this computer only, it:</p>
+        <ul class="list-plain">
+          <li>stops the relay and removes its {l.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
+          <li>deletes its settings and its data, with the WhatsApp session and history{l.sends === undefined ? ', and messages still waiting' : ''}.</li>
+        </ul>
+        <p class="muted small">Nothing changes on other computers, and accounts and webhooks are left as they are: a copy of this bot there keeps working.</p>
+        {l.why === 'unlisted' ? <Note tone="warn">If {l.bot} still exists on this computer, such as in another Orca profile, it loses this relay.</Note> : null}
+        {l.sends === undefined ? null : (
+          <Note tone="warn">
+            {l.sends
+              ? `${l.sends} ${l.sends === 1 ? 'message is' : 'messages are'} waiting. Stopping the relay still sends ${l.sends === 1 ? 'it' : 'them'} to its webhook.`
+              : 'Stopping the relay still sends any message that waits then to its webhook.'}
+          </Note>
+        )}
+        {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
+        <div class="row end">
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmLeft: null })}>
+            Cancel
+          </Button>
+          <Button icon="trash" variant="danger" busy="removeLeft" onClick={() => s.removeLeft()}>
             Remove relay
           </Button>
         </div>
@@ -1056,21 +1153,23 @@ function ConfirmRemove() {
 function Program({ v }: { v: Linked | Unlinked }) {
   const s = useStore()
   const { setup } = v
-  if (!setup.binary) return null
+  // Half removed, it still offers to finish.
+  const removable = !v.link && setup.own.installed
+  if (!setup.binary && !removable) return null
   return (
     <Card title="orca-relay program" icon="terminal">
       <Facts
         items={[
           {
             label: 'Installed',
-            value: setup.binaryVersion ? `v${setup.binaryVersion}` : 'too old',
+            value: setup.binaryVersion ? `v${setup.binaryVersion}` : setup.binary ? 'too old' : 'partly removed',
             tone: setup.binaryVersion && !setup.updateAvailable ? 'ok' : 'warn'
           },
           { label: 'Panel version', value: `v${setup.version}` },
-          { label: 'Path', value: <span class="mono small">{setup.binary}</span> }
+          { label: 'Path', value: <span class="mono small">{setup.binary ?? setup.own.folder}</span> }
         ]}
       />
-      {!v.link && setup.own.installed ? (
+      {removable ? (
         <div class="row" style={{ marginTop: '10px' }}>
           <Button icon="trash" variant="danger" busy="removeProgram" onClick={() => s.set({ confirmProgram: true })}>
             Remove orca-relay…
@@ -1275,11 +1374,24 @@ function WebhookAutomation({ v }: { v: Linked }) {
   const { status, info } = s.state.hooks
   const boundId = v.relay?.webhook.orcaHookId
   const hook = shownWebhook(v, info?.hooks)
-  const canDelete = !!hook?.deletable && hook.id === boundId && v.link.kind === 'local' && v.relay?.editable &&
-    !v.relay.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))
+  const canClear = v.link.kind === 'local' && !!v.relay?.editable && !v.relay.settings.envManaged.some((key) => key.startsWith('RELAY_WEBHOOK'))
+  const canDelete = canClear && !!hook?.deletable && hook.id === boundId
+  const unlisted = savedWebhookUnlisted(v, info)
   return (
     <div class="stack">
       <Step n={1} done={!!hook} title="Webhook automation in Orca" />
+      {status === 'ready' && unlisted ? (
+        <>
+          <Note tone="warn">The webhook this relay has saved is not among {v.bot.name}’s webhooks in Orca, so messages may not arrive.</Note>
+          {canClear ? (
+            <div class="row">
+              <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.set({ confirmWebhookId: boundId ?? null })}>
+                Clear saved webhook…
+              </Button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
       {status !== 'ready' ? (
         <div class="field-hint">
           <Spinner small />
@@ -1315,17 +1427,25 @@ function shownWebhook(v: Linked, hooks: import('../protocol').WebhookHook[] | un
   return hooks?.find((hook) => hook.id === boundId) ?? hooks?.find((hook) => hook.automation === 'Messenger inbox')
 }
 
+/** Orca listed the bot's webhooks, and the one the relay has saved is not there. */
+function savedWebhookUnlisted(v: Linked, info: import('../protocol').WebhookInfo | null): boolean {
+  const boundId = v.relay?.webhook.orcaHookId
+  return !!boundId && !!info?.available && !info.hooks.some((hook) => hook.id === boundId)
+}
+
 function ConfirmWebhookDelete() {
   const s = useStore()
   if (!s.state.confirmWebhookId || !s.bot) return null
+  const v = s.state.view
+  const clear = v?.focus === 'bot' && !!v.link && savedWebhookUnlisted(v as Linked, s.state.hooks.info)
   return (
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-hook-title">
-        <h2 id="delete-hook-title">Delete {s.bot.name}’s webhook automation?</h2>
-        <p>Orca deletes this automation and its run history. The relay keeps incoming messages until you set another webhook.</p>
+        <h2 id="delete-hook-title">{clear ? `Clear ${s.bot.name}’s saved webhook?` : `Delete ${s.bot.name}’s webhook automation?`}</h2>
+        <p>{clear ? 'The relay forgets the webhook URL and its signing secret.' : 'Orca deletes this automation and its run history.'} The relay keeps incoming messages until you set another webhook.</p>
         <div class="row end">
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmWebhookId: null })}>Cancel</Button>
-          <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.deleteWebhook()}>Delete webhook</Button>
+          <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.deleteWebhook()}>{clear ? 'Clear webhook' : 'Delete webhook'}</Button>
         </div>
       </div>
     </div>
@@ -1469,8 +1589,16 @@ function Body() {
   const s = useStore()
   const v = s.state.view
   if (v === null) return <Loading />
-  if (v.focus === 'none') return <Empty art={<Icon name="bot" size={30} />} title="Select a bot" text="Pick a bot in the left sidebar to connect it to WhatsApp and your other channels." />
-  if (v.focus === 'unknown') return <ErrorState title="No bot selected" text={v.reason} onRetry={() => s.refresh()} />
+  if (v.focus !== 'bot') {
+    return (
+      <>
+        {v.focus === 'none'
+          ? <Empty art={<Icon name="bot" size={30} />} title="Select a bot" text="Pick a bot in the left sidebar to connect it to WhatsApp and your other channels." />
+          : <ErrorState title="No bot selected" text={v.reason} onRetry={() => s.refresh()} />}
+        {v.left ? <div class="body stack-lg"><LeftRelays /></div> : null}
+      </>
+    )
+  }
   const tab = s.state.tab
   let content
   if (!v.link) {
@@ -1511,6 +1639,7 @@ export function App() {
         <Body />
       </div>
       <ConfirmRemove />
+      <ConfirmRemoveLeft />
       <ConfirmProgram />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />

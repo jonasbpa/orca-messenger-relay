@@ -216,6 +216,12 @@ export type LinkInfo = {
   /** The worker owns this running process and can restart it by itself. */
   canUpgrade?: boolean
   upgradeNeeded?: boolean
+  /** The orca-relay program this relay runs is not on this computer any more. */
+  programMissing?: boolean
+  /** Run inside Orca, with a logon service a failed switch may have left registered. */
+  serviceLeft?: boolean
+  /** Runs now, but its logon service is not registered, or with a program that is gone. */
+  serviceMissing?: boolean
 }
 
 /** What the panel needs to set a relay up for a bot. */
@@ -254,12 +260,27 @@ export type WebhookInfo = { available: boolean; hooks: WebhookHook[]; error: str
 /** A Telegram bot token checked with Telegram (getMe). */
 export type TokenCheck = { ok: true; username: string; name: string } | { ok: false; reason: string }
 
-/** What the panel shows. No token is ever part of it. */
-export type View =
+/** A relay the panel set up whose bot Orca does not have (any more), to remove by hand. */
+export type LeftRelay = {
+  botId: string
+  bot: string
+  /** Why it was not removed by itself: Orca does not list the bot on this computer, and it may be
+   *  another profile's; messages wait that stopping it would send; or removing it failed. */
+  why: 'unlisted' | 'waiting' | 'failed'
+  /** What failed. */
+  error?: string
+  mode: RelayMode
+  /** Stopping this one sends the messages that wait to its webhook: how many (null: not known). */
+  sends?: number | null
+}
+
+/** What the panel shows. No token is ever part of it. `left`: only when there are any. */
+export type View = { left?: LeftRelay[] } & (
   | { focus: 'none' }
   | { focus: 'unknown'; reason: string }
   | { focus: 'bot'; bot: Bot; link: null; setup: Setup }
   | { focus: 'bot'; bot: Bot; link: LinkInfo; relay: RelayInfo | null; error: string | null; setup: Setup }
+)
 
 export type RelaySettings = {
   echo: boolean
@@ -364,9 +385,15 @@ declare module 'orca' {
     'relay.pairing': { input: BotInput & { id: string }; output: Pairing }
     /** The selected bot's webhooks in Orca (`orca webhooks list`). */
     'relay.webhooks': { input: BotInput; output: WebhookInfo }
-    'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View }
-    /** Removes the relay the panel set up for the selected bot: service, config and data. */
-    'relay.removeRelay': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View }
+    /** Clears the relay's saved webhook, and deletes its automation in Orca when it is only for
+     *  this relay (`deleted`); `notice` says why it was left. */
+    'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View & { deleted: boolean; notice?: string } }
+    /** Removes the relay the panel set up for the selected bot: webhook automation (unless kept),
+     *  service, tool, data and settings. `expectedHookId` is the webhook the confirmation named
+     *  (null: none, absent: not known). `notice` says why a webhook was left. */
+    'relay.removeRelay': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View & { notice?: string } }
+    /** Removes, on this computer only, a relay in `left`: no bot has to be selected. */
+    'relay.removeLeft': { input: BotInput; output: View & { notice?: string } }
     /** Sends a test message through the path messages take now. */
     'relay.test': { input: BotInput; output: { via: string } }
     /** A one-time invite for a channel. */

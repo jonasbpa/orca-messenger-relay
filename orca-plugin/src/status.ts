@@ -12,6 +12,8 @@ export type BotRelay =
   | { bot: string; state: 'not answering' }
   | { bot: string; state: 'not starting' }
   | { bot: string; state: 'stopped' }
+  /** Not running, and Orca does not have its bot. */
+  | { bot: string; state: 'no bot' }
 
 export type StatusItem = { text: string; tone: 'neutral' | 'success' | 'warning' | 'danger'; tooltip: string }
 
@@ -35,6 +37,8 @@ function line(r: BotRelay): string {
       return `${r.bot}: relay not starting`
     case 'stopped':
       return `${r.bot}: stopped`
+    case 'no bot':
+      return `${r.bot}: not in Orca any more, its relay is left`
   }
 }
 
@@ -42,17 +46,19 @@ export function statusItem(relays: BotRelay[]): StatusItem {
   const running = relays.filter((r) => ['healthy', 'issues', 'starting', 'setup', 'not answering'].includes(r.state)).length
   const stopped = relays.filter((r) => r.state === 'stopped').length
   const failing = relays.filter((r) => r.state === 'not starting').length
+  const left = relays.filter((r) => r.state === 'no bot').length
   const bad = relays.some((r) => r.state === 'issues' || r.state === 'not answering' || r.state === 'not starting')
   const parts = [running === 0 ? 'No relay running' : `${plural(running, 'relay', 'relays')} running`]
   if (failing) parts.push(`${failing} not starting`)
   if (stopped) parts.push(`${stopped} stopped`)
+  if (left) parts.push(`${left} without a bot`)
   // Orca shows the tooltip on one line (it ignores line breaks): bots that need a look first,
   // worst first, healthy last, joined with a dot.
-  const order: BotRelay['state'][] = ['not starting', 'not answering', 'issues', 'setup', 'stopped', 'starting', 'healthy']
+  const order: BotRelay['state'][] = ['not starting', 'not answering', 'issues', 'setup', 'no bot', 'stopped', 'starting', 'healthy']
   const sorted = [...relays].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.bot.localeCompare(b.bot))
   return {
     text: parts.join(' · '),
-    tone: bad ? 'danger' : stopped || relays.some((r) => r.state === 'setup' || r.state === 'starting') ? 'warning' : running ? 'success' : 'neutral',
+    tone: bad ? 'danger' : stopped || left || relays.some((r) => r.state === 'setup' || r.state === 'starting') ? 'warning' : running ? 'success' : 'neutral',
     tooltip: sorted.length ? sorted.map(line).join(' · ') : 'No relay serves a bot on this computer.'
   }
 }

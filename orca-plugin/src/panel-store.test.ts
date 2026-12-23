@@ -2,7 +2,8 @@
 import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
 import { shown } from './panel/logic'
-import { Store } from './panel/store'
+import { Store, type State } from './panel/store'
+import { refuseNonJson } from './strict-host'
 import type { Connector, CustomInfo, Job, Review, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
@@ -23,6 +24,7 @@ function store(answers: Record<string, (input: never) => unknown>, bridge: { loc
   const s = new Store({
     ...bridge,
     request: async (name, input) => {
+      refuseNonJson(input)
       asked.push([name, input])
       const a = answers[name]
       if (!a) throw new Error(`unexpected ${name}`)
@@ -372,6 +374,7 @@ test('delivery: a test message, the webhook prompt, and the signing secret Orca 
   const asked: [string, unknown][] = []
   const s = new Store({
     request: async (name, input) => {
+      refuseNonJson(input)
       asked.push([name, input])
       if (name === 'relay.view' || name === 'relay.saveSettings') return linked([])
       if (name === 'relay.test') return { via: 'outbox' }
@@ -515,4 +518,121 @@ test('panel preferences are kept per bot in the plugin storage', async () => {
   const bare = new Store({ request: async () => linked([]) })
   assert.equal(await bare.pref('model-folder', 'bot-1'), null)
   await bare.setPref('model-folder', 'bot-1', '/x')
+})
+
+test('removes a stopped relay with its webhook, without having to keep it first', async () => {
+  const stopped = { ...linked([]), link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'service', running: false }, relay: null } as View
+  const { s, asked } = store({ 'relay.view': () => stopped, 'relay.removeRelay': () => ({ focus: 'bot', bot, link: null, setup }) })
+  await s.refresh()
+  s.askRemove()
+  assert.equal(s.state.keepWebhook, false)
+  assert.ok(await s.removeRelay())
+  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { botId: 'bot-1', keepWebhook: false }])
+  assert.ok(!s.state.confirmRemove)
+  assert.equal(s.state.toast?.text, 'The relay was removed from Nova.')
+})
+
+test('a removal that stops halfway keeps the confirmation open with the reason, and the next press goes on', async () => {
+  const running = linked([]) as Extract<View, { relay: unknown }>
+  running.relay!.webhook.orcaHookId = 'wh_A1b2C3d4E5f6G7h8'
+  let view: View = running
+  let fail = true
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.removeRelay': () => {
+      if (!fail) return { focus: 'bot', bot, link: null, setup, notice: 'Its webhook was left.' }
+      // It stopped before the step that failed: what the panel knew of the webhook is out of date.
+      view = { ...running, link: { ...running.link, running: false }, relay: null }
+      throw new Error('Could not delete the relay’s data: in use. Still there: data and settings.')
+    }
+  })
+  await s.refresh()
+  s.askRemove()
+  assert.ok(!(await s.removeRelay()))
+  assert.ok(s.state.confirmRemove)
+  assert.match(s.state.removeError ?? '', /Still there: data and settings/)
+  assert.equal(s.state.toast, null)
+  fail = false
+  assert.ok(await s.removeRelay())
+  assert.deepEqual(asked.filter(([n]) => n === 'relay.removeRelay').map(([, i]) => (i as { expectedHookId?: string }).expectedHookId), ['wh_A1b2C3d4E5f6G7h8', undefined])
+  // Why the webhook stayed is not a passing remark.
+  const toast = s.state.toast as State['toast']
+  assert.ok(toast?.stays && /left/.test(toast.text))
+})
+
+test('an error of Orca’s own in passing a message on is said in plain words', async () => {
+  for (const [said, shown] of [
+    ['input: Invalid input', /refused this request .* before it ran, so nothing was changed.*relay\.removeRelay, input: Invalid input/],
+    ['relay.removeRelay answered with a non-JSON value', /may have worked: check what the panel shows now/],
+    ['internal: malformed plugin.request result', /may have worked: check what the panel shows now/],
+    ['The relay did not answer.', /^The relay did not answer\.$/]
+  ] as const) {
+    const { s } = store({ 'relay.view': () => linked([]), 'relay.removeRelay': () => { throw new Error(said) } })
+    await s.refresh()
+    s.askRemove()
+    assert.ok(!(await s.removeRelay()))
+    assert.match(s.state.removeError ?? '', shown)
+  }
+})
+
+test('a relay without a bot is removed with no bot selected; a failure keeps the confirmation', async () => {
+  let view: View = { focus: 'none', left: [{ botId: 'bot-9', bot: 'Lyra', why: 'unlisted', mode: 'orca' }] }
+  let fail = true
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.removeLeft': () => {
+      if (fail) {
+        view = { focus: 'none', left: [{ botId: 'bot-9', bot: 'Lyra', why: 'failed', error: 'Still there: data.', mode: 'orca' }] }
+        throw new Error('Still there: data.')
+      }
+      return (view = { focus: 'none' })
+    }
+  })
+  await s.refresh()
+  s.askRemoveLeft('bot-9')
+  assert.equal(s.leftToRemove?.bot, 'Lyra')
+  assert.ok(!(await s.removeLeft()))
+  assert.equal(s.leftToRemove?.why, 'failed')
+  assert.equal(s.state.removeError, 'Still there: data.')
+  fail = false
+  assert.ok(await s.removeLeft())
+  assert.deepEqual(asked.filter(([n]) => n === 'relay.removeLeft').at(-1), ['relay.removeLeft', { botId: 'bot-9' }])
+  assert.equal(s.leftToRemove, undefined)
+  assert.equal(s.state.toast?.text, 'The relay of Lyra was removed.')
+})
+
+test('clearing a webhook says what happened to its automation, and a reason to keep it stays on screen', async () => {
+  const why = 'Its webhook belongs to another bot, so it was left in Orca.'
+  for (const [answer, text, stays] of [
+    [{ deleted: true }, 'Webhook automation deleted.', undefined],
+    [{ deleted: false }, 'The webhook was already gone in Orca. The saved URL was cleared.', undefined],
+    [{ deleted: false, notice: why }, `The saved webhook URL was cleared. ${why}`, true]
+  ] as const) {
+    const { s, asked } = store({
+      'relay.view': () => linked([]),
+      'relay.webhooks': () => ({ available: true, hooks: [] }),
+      'relay.deleteWebhook': () => ({ ...linked([]), ...answer })
+    })
+    await s.refresh()
+    s.set({ confirmWebhookId: 'wh_A1b2C3d4E5f6G7h8' })
+    await s.deleteWebhook()
+    assert.equal(s.state.toast?.text, text)
+    assert.equal(s.state.toast?.stays, stays)
+    assert.ok(asked.some(([name]) => name === 'relay.deleteWebhook'))
+    assert.equal(s.state.confirmWebhookId, null)
+  }
+})
+
+test('a logon service left by a failed switch can be removed on its own', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
+  await s.refresh()
+  assert.ok(await s.removeLeftService())
+  assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'orca' }])
+})
+
+test('a relay that would not start at logon can be set up to', async () => {
+  const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
+  await s.refresh()
+  assert.ok(await s.registerService())
+  assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'service' }])
 })
