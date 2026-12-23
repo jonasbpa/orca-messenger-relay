@@ -13,7 +13,7 @@ use tracing::{error, info};
 
 use crate::audit::Audit;
 use crate::bot::Bot;
-use crate::central::Central;
+use crate::central::{Central, within};
 use crate::config::BotConfig;
 use crate::core::{Core, random_hex};
 use crate::recovery::{HELD, Held, Kind};
@@ -74,6 +74,9 @@ pub(crate) struct Bots {
     /// Bots that start again hand over one at a time, in order.
     turnover: Arc<tokio::sync::Mutex<()>>,
     held: Arc<Held>,
+    /// Every place a bot's data was in this run, with the bot's id; `None`: named by a section
+    /// that cannot be used. A bot keeps its places while its section has a mistake.
+    places: Mutex<Vec<(Option<String>, PathBuf)>>,
 }
 
 impl Bots {
@@ -92,6 +95,7 @@ impl Bots {
             queue: Arc::new(Semaphore::new(1)),
             turnover: Arc::default(),
             held: Arc::default(),
+            places: Mutex::default(),
         }
     }
 
@@ -105,6 +109,7 @@ impl Bots {
             queue: Arc::new(Semaphore::new(1)),
             turnover: Arc::default(),
             held,
+            places: Mutex::default(),
         };
         let slots = bots.build(central, events)?;
         *bots.list.write().unwrap_or_else(|e| e.into_inner()) = slots.into_iter().map(|(s, _)| s).collect();
@@ -118,6 +123,7 @@ impl Bots {
         central: &Central,
         events: &tokio::sync::broadcast::Sender<Value>,
     ) -> anyhow::Result<Vec<(Arc<BotSlot>, bool)>> {
+        self.note_places(central);
         let mut out = Vec::new();
         for config in &central.bots {
             let old = self.get(&config.id);
@@ -169,6 +175,26 @@ impl Bots {
             ));
         }
         Ok(out)
+    }
+
+    fn note_places(&self, central: &Central) {
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        places.retain(|(bot, _)| bot.is_some());
+        let named = central
+            .bots
+            .iter()
+            .flat_map(|b| b.private_paths().map(|p| (Some(b.id.clone()), p.to_path_buf())));
+        for place in named.chain(central.off_paths.iter().map(|p| (None, p.clone()))) {
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+    }
+
+    /// The places of the data of every bot but this one.
+    fn places_of_others(&self, bot: &str) -> Vec<PathBuf> {
+        let places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        places.iter().filter(|(who, _)| who.as_deref() != Some(bot)).map(|(_, p)| p.clone()).collect()
     }
 
     pub fn all(&self) -> Vec<Arc<BotSlot>> {
@@ -266,13 +292,15 @@ impl Core {
     /// Whether a file is out of a bot's reach whatever its settings allow: another bot's data,
     /// the relay's own, or a file with keys.
     pub(crate) fn kept_from(&self, bot: &str, real: &Path) -> bool {
-        let mut closed: Vec<PathBuf> = Vec::new();
-        for slot in self.bots.all().iter().filter(|s| s.id != bot) {
-            if let Some(c) = &slot.config {
-                closed.extend(c.private_paths().map(Path::to_path_buf));
-            }
-        }
         let own = &self.config.state_dir;
+        let slot = self.bots.get(bot);
+        let mine: Vec<&Path> =
+            slot.iter().filter_map(|s| s.config.as_ref()).flat_map(|c| c.private_paths()).collect();
+        // The folder of all bots is closed as a whole: the relay may not know whose a folder in
+        // it is. Of two places that hold the file, the inner one says whose it is.
+        let mut closed = self.bots.places_of_others(bot);
+        closed.push(own.join("bots"));
+        closed.retain(|p| !mine.iter().any(|m| within(real, m) && within(m, p)));
         closed.extend([own.join("connectors"), self.config.inbox_dir.clone(), self.config.database.clone()]);
         closed.extend(self.config.file.clone());
         closed.extend(self.discovery_dir());

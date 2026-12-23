@@ -359,7 +359,7 @@ A `[[bot]]` also takes `token` or `token_file` (for a bot on another computer), 
 **Keys.** The relay makes a key for each bot at each start and writes it to [`shared.json`](#the-discovery-file). A bot's key (or its `token`) opens `send`, `react`, `typing`, `edit`, `delete`, `history` and `files`, for that bot only:
 
 - It writes only where it answers. The bot of a connection's private chats may also write first to anyone there, but not to another bot's group. When other bots have groups on that connection, it must give a chat's ID as the webhook body writes it: a number on Telegram, not `@name`.
-- It sends only files it received, uploaded or has in its `send_dirs`, and never one from another bot's folders or the relay's own, whatever `send_dirs` says.
+- It sends only files it received, uploaded or has in its `send_dirs`, and never one from another bot's folders or the relay's own, whatever `send_dirs` says. That covers all of `bots` in the relay's `state_dir` but its own folder, and the folders of a bot whose section has a mistake.
 - A refusal is the same whether the chat or channel belongs to another bot or to nobody.
 
 The admin and session tokens open no bot by themselves: with one, those calls, `/v1/outbox` and `/v1/test` need the header `x-relay-bot: <bot id>`. A bot's key with that header naming another bot is refused with `403`.

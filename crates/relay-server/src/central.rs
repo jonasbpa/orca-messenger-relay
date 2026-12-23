@@ -28,6 +28,8 @@ pub struct Central {
     pub bots: Vec<BotConfig>,
     /// Sections that are switched off, and why.
     pub problems: Vec<SectionProblem>,
+    /// Folders and files the `[[bot]]` sections that are off name for their data.
+    pub(crate) off_paths: Vec<PathBuf>,
 }
 
 /// A part of the file that cannot be used as written.
@@ -130,6 +132,17 @@ fn plain_name(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Where the section of a bot says its data is, as far as it can be read. The default folders
+/// are all in the relay's `bots`.
+fn named_paths(v: &toml::Value, relay_dir: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let text = |key: &str| v.get(key).and_then(toml::Value::as_str);
+    let state_dir = text("state_dir").map(|p| absolute(cwd, p));
+    let base = state_dir.clone().unwrap_or_else(|| relay_dir.join("bots"));
+    let inbox = text("inbox_dir").map(|p| absolute(cwd, p));
+    let database = text("database").map(|p| absolute(&base, p));
+    [state_dir, inbox, database].into_iter().flatten().collect()
+}
+
 /// The folder of a bot that names none: its id, or a digest of an id that is no folder name.
 fn bot_folder(id: &str) -> String {
     if plain_name(id) {
@@ -168,6 +181,11 @@ fn comparable(path: &Path) -> PathBuf {
 pub(crate) fn overlap(a: &Path, b: &Path) -> bool {
     let (a, b) = (comparable(a), comparable(b));
     a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Whether a path is a folder or in it.
+pub(crate) fn within(path: &Path, folder: &Path) -> bool {
+    comparable(path).starts_with(comparable(folder))
 }
 
 impl BotConfig {
@@ -252,13 +270,19 @@ pub(crate) fn parse(mut table: toml::Table, file: &Path, env: &Env, cwd: &Path) 
     for (i, value) in bots.into_iter().enumerate() {
         let id = id_of(&value);
         let at = id.clone().unwrap_or_else(|| format!("bot[{i}]"));
-        match bot(value, &api, &state_dir, cwd, &shared) {
+        let paths = named_paths(&value, &state_dir, cwd);
+        let problem = match bot(value, &api, &state_dir, cwd, &shared) {
             Ok(b) => match clash(&central, &b, &api, &state_dir) {
-                None => central.bots.push(b),
-                Some(message) => central.off("bot", &at, message),
+                None => {
+                    central.bots.push(b);
+                    continue;
+                }
+                Some(message) => message,
             },
-            Err(e) => central.off("bot", &at, e),
-        }
+            Err(e) => e,
+        };
+        central.off("bot", &at, problem);
+        central.off_paths.extend(paths);
     }
 
     let mut connectors: Vec<ConnectorConfig> = Vec::new();

@@ -960,3 +960,44 @@ async fn a_group_hears_that_its_only_bot_is_off() {
     assert_eq!(tg.count(), 0);
     relay.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_whose_section_has_a_mistake_keeps_its_files() {
+    let wide = |t: String| {
+        let t = t.replacen("name = \"Nova\"", "name = \"Nova\"\nsend_dirs = [\".\"]", 1);
+        t.replacen("name = \"Atlas\"", "name = 7\nstate_dir = \"elsewhere\"\ninbox_dir = \"received\"", 1)
+    };
+    let files = |dir: &Path| {
+        for folder in ["bots/atlas/inbox", "elsewhere", "received", "bots/nova"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("notes.txt"), "x").unwrap();
+        }
+        std::fs::write(dir.join("report.txt"), "x").unwrap();
+    };
+    let relay = relay_with("closed", wide, files).await;
+    let nova = relay.key("nova");
+    let send = |path: &'static str| {
+        let body = json!({"channel": "telegram", "chatId": "42", "files": [relay.dir.join(path)]});
+        let (relay, nova) = (&relay, &nova);
+        async move { relay.call(nova, None, "POST /v1/send", Some(body)).await.0 }
+    };
+    for path in ["bots/atlas/inbox/notes.txt", "elsewhere/notes.txt", "received/notes.txt"] {
+        assert_eq!(send(path).await, 400, "{path}");
+    }
+    for path in ["report.txt", "bots/nova/notes.txt"] {
+        assert_eq!(send(path).await, 200, "{path}");
+    }
+    // A section that breaks while the relay runs: the places it had stay closed.
+    let file = relay.dir.join("relay.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let owner = relay.key("");
+    let put = || relay.call(&owner, None, "PUT /v1/bots/nova", Some(json!({"quietMs": 50})));
+    std::fs::write(&file, text.replacen("name = 7", "name = \"Atlas\"", 1)).unwrap();
+    assert_eq!(put().await.0, 200);
+    let broken = text.replace("state_dir = \"elsewhere\"\ninbox_dir = \"received\"", "state_dir = 7");
+    std::fs::write(&file, broken).unwrap();
+    assert_eq!(put().await.0, 200);
+    assert_eq!((send("received/notes.txt").await, send("elsewhere/notes.txt").await), (400, 400));
+    assert_eq!(send("report.txt").await, 200);
+    relay.stop().await;
+}
