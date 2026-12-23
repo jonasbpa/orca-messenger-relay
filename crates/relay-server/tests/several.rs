@@ -105,20 +105,21 @@ impl Mock {
 #[derive(Clone, Default)]
 struct Hook {
     url: String,
-    calls: Arc<Mutex<Vec<Value>>>,
+    /// The bodies as they came; the test reads them.
+    bodies: Arc<Mutex<Vec<String>>>,
     hangs: Arc<AtomicBool>,
     /// Answers 503.
     busy: Arc<AtomicBool>,
 }
 
-async fn hook(State(h): State<Hook>, body: axum::body::Bytes) -> StatusCode {
+async fn hook(State(h): State<Hook>, body: String) -> StatusCode {
     if h.hangs.load(Ordering::SeqCst) {
         std::future::pending::<()>().await;
     }
     if h.busy.load(Ordering::SeqCst) {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
-    h.calls.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+    h.bodies.lock().unwrap().push(body);
     StatusCode::OK
 }
 
@@ -133,12 +134,16 @@ impl Hook {
     }
 
     async fn wait(&self, n: usize) -> Vec<Value> {
-        eventually(|| self.calls.lock().unwrap().len() >= n).await;
-        self.calls.lock().unwrap().clone()
+        eventually(|| self.bodies.lock().unwrap().len() >= n).await;
+        self.calls()
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        self.bodies.lock().unwrap().iter().map(|b| b.parse().unwrap()).collect()
     }
 
     fn texts(&self) -> Vec<String> {
-        self.calls.lock().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect()
+        self.calls().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect()
     }
 }
 
@@ -579,7 +584,7 @@ async fn a_tap_and_a_vote_reach_the_bot_that_asked() {
     sink.answer(vote).await.unwrap();
     eventually(|| relay.atlas.texts().join(" ").contains("Beans")).await;
     assert!(relay.atlas.texts().join(" ").contains("Yes"));
-    assert!(relay.nova.calls.lock().unwrap().is_empty());
+    assert!(relay.nova.calls().is_empty());
     relay.stop().await;
 }
 
@@ -722,7 +727,7 @@ async fn a_group_goes_to_another_bot() {
     let sink = tg.sink.lock().unwrap().clone().unwrap();
     sink.answer(tap).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(relay.nova.calls.lock().unwrap().is_empty());
+    assert!(relay.nova.calls().is_empty());
 
     // Nobody, a new group, a forgotten one, and what is refused.
     let edits = json!({"routes": [

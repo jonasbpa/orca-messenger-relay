@@ -104,7 +104,7 @@ token = "0123456789abcdef0123456789abcdef"
 url = "{url}"
 
 [debounce]
-quiet_ms = 150
+quiet_ms = 1000
 
 [[connector]]
 id = "telegram"
