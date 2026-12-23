@@ -719,4 +719,26 @@ id = "120300000000000003@g.us"
         let c = load(&format!("{FILE}{renamed}")).unwrap();
         assert_eq!(c.connectors[1].allowed(), ["15550100101"]);
     }
+
+    #[test]
+    fn the_documented_example_works() {
+        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/reference.md");
+        let docs = std::fs::read_to_string(docs).unwrap().replace("\r\n", "\n");
+        let example = docs.split("```toml\n").find(|t| t.starts_with("version = 2")).unwrap();
+        let example = example.split("```").next().unwrap();
+        let text: Vec<String> = example
+            .lines()
+            .map(|l| match l.split_once("\"<") {
+                Some((key, _)) => format!("{key}\"https://example.com/hook\""),
+                None => l.to_string(),
+            })
+            .collect();
+        let c = load(&text.join("\n")).unwrap();
+        let k = central(&c);
+        assert_eq!(k.problems, []);
+        assert_eq!(
+            (k.bots.len(), c.connectors[0].route.as_ref().unwrap().bots()),
+            (2, vec!["nova", "atlas"])
+        );
+    }
 }

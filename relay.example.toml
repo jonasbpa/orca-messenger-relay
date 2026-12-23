@@ -2,6 +2,9 @@
 # `orca-relay config check` prints the effective settings with secrets masked. RELAY_*
 # environment variables override everything here (see .env.example). The real file
 # holds tokens. Relative paths are relative to this file's folder.
+#
+# This form is for one bot. One relay can serve every bot of the computer with `version = 2`,
+# [[bot]] and [[connection]] sections: see "Several bots" in docs/reference.md.
 
 bot_name = "The bot"
 state_dir = "data"           # database, inbox, logs, connector sessions

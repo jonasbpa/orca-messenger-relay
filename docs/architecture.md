@@ -12,6 +12,15 @@ out:  Orca bot ─► orca-relay send ─► HTTP API ─► capability check �
 
 A message is acknowledged to the platform only after it is in the buffer, and it stays there until its batch is done with. After a crash the relay replays what is left. [Reference](reference.md) describes the webhook body, the batching rules and the API.
 
+## The hub and the bots
+
+```
+connection ─► hub: which bot has this chat? ─► Nova's part  ─► Nova's webhook
+                                            └► Atlas's part ─► Atlas's webhook
+```
+
+The hub owns the connections, who may talk, requests, invites and the API's door. Each bot's part has its own database, inbox, webhook client, outbox and transcription settings. A relay for one bot is the same code with one part. Each connection has its own event loop, one bot's settings start only that bot again, and a part that fails is off by itself. [Several bots](reference.md#several-bots) has the settings and the rules.
+
 ## Repository layout
 
 | Path | Role |
