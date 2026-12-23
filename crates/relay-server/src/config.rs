@@ -1080,10 +1080,16 @@ impl Config {
                     Some((program, args)) => json!([program, format!("({} argument(s) hidden)", args.len())]),
                     None => json!([]),
                 };
-                json!({"id": c.id, "kind": c.kind, "channel": c.channel, "command": command, "enabled": c.enabled, "settings": settings})
+                let mut out = json!({"id": c.id, "kind": c.kind, "channel": c.channel, "command": command, "enabled": c.enabled, "settings": settings});
+                if let Some(route) = &c.route {
+                    out["bot"] = json!(route.bot);
+                    let groups = route.groups.iter().map(|g| json!({"id": g.id, "bot": g.bot}));
+                    out["groups"] = groups.collect();
+                }
+                out
             })
             .collect();
-        json!({
+        let mut out = json!({
             "botName": self.bot_name,
             "orcaBotId": self.orca_bot_id,
             "stateDir": self.state_dir,
@@ -1121,7 +1127,35 @@ impl Config {
             },
             "allLabel": self.all_label,
             "connectors": connectors,
-        })
+        });
+        if let Some(central) = &self.central {
+            // What each bot has for itself is shown with it; at the top it would mean nothing.
+            for key in ["botName", "orcaBotId", "webhook", "debounce", "allLabel"] {
+                out.as_object_mut().map(|o| o.remove(key));
+            }
+            let bots = central.bots.iter().map(|b| {
+                json!({
+                    "id": b.id,
+                    "name": b.name,
+                    "stateDir": b.state_dir,
+                    "inboxDir": b.inbox_dir,
+                    "database": b.database,
+                    "sendDirs": b.send_dirs,
+                    "token": mask(&b.token),
+                    "webhook": {
+                        "url": b.webhook.url.as_ref().map(|_| "(set)"),
+                        "token": mask(&b.webhook.token),
+                        "signingKey": b.webhook.signing_key.as_ref().map(|_| "********"),
+                    },
+                    "quietMs": b.debounce.quiet_ms,
+                    "transcription": b.transcription.enabled(),
+                    "channels": b.channels,
+                })
+            });
+            out["bots"] = bots.collect();
+            out["problems"] = json!(central.problems);
+        }
+        out
     }
 }
 

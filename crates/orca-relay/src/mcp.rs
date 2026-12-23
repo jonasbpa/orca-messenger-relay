@@ -41,7 +41,78 @@ fn discovery_address(url: &str) -> Option<(reqwest::Url, std::net::SocketAddr)> 
     socket.ip().is_loopback().then_some((url, socket))
 }
 
-/// The discovery files of `dir`, newest first.
+/// A discovery file as only the user could have written it, and when it was written.
+fn discovery_file(path: &Path, limit: u64) -> Option<(std::time::SystemTime, Value)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let mut raw = Vec::new();
+    std::fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > limit {
+        return None;
+    }
+    Some((modified, serde_json::from_slice(&raw).ok()?))
+}
+
+/// The relay a discovery file describes, with the token at its top.
+fn relay_in(v: &Value) -> Option<(Found, u16)> {
+    let (url, addr) = discovery_address(v.get("url")?.as_str()?)?;
+    let token = v.get("token")?.as_str()?;
+    if !random_id(token) || addr.port() == 0 {
+        return None;
+    }
+    let boot_id = match v.get("bootId") {
+        Some(v) => Some(v.as_str().filter(|id| random_id(id))?.to_string()),
+        None => None,
+    };
+    let pid = u32::try_from(v.get("pid")?.as_u64()?).ok().filter(|pid| *pid > 0)?;
+    let found = Found {
+        url: url.origin().ascii_serialization(),
+        token: token.to_string(),
+        orca_bot_id: v.get("orcaBotId").and_then(Value::as_str).map(String::from),
+        bot_name: v.get("botName").and_then(Value::as_str).map(String::from),
+        boot_id,
+        pid,
+    };
+    Some((found, addr.port()))
+}
+
+/// The relay for several bots on this computer: how its owner reaches it, and each of its bots
+/// with the key that opens only that bot's calls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shared {
+    pub owner: Found,
+    pub bots: Vec<Found>,
+}
+
+fn shared_file(dir: &Path) -> Option<(std::time::SystemTime, Shared)> {
+    let (modified, v) = discovery_file(&dir.join(relay_server::discovery::SHARED), 1 << 20)?;
+    let (owner, _) = relay_in(&v)?;
+    let bots = v.get("bots")?.as_array()?.iter().filter_map(|b| {
+        Some(Found {
+            token: b.get("token")?.as_str().filter(|t| random_id(t))?.to_string(),
+            orca_bot_id: Some(b.get("id")?.as_str()?.to_string()),
+            bot_name: b.get("name").and_then(Value::as_str).map(String::from),
+            ..owner.clone()
+        })
+    });
+    let bots = bots.collect();
+    Some((modified, Shared { owner, bots }))
+}
+
+/// The relay for several bots, if one describes itself in `dir`.
+pub fn shared(dir: &Path) -> Option<Shared> {
+    shared_file(dir).map(|(_, s)| s)
+}
+
+/// The relays the discovery files of `dir` describe, newest first. A relay for several bots
+/// gives one for each bot, with that bot's key.
 pub fn instances(dir: &Path) -> Vec<Found> {
     let mut list: Vec<(std::time::SystemTime, Found)> = std::fs::read_dir(dir)
         .into_iter()
@@ -50,47 +121,14 @@ pub fn instances(dir: &Path) -> Vec<Found> {
         .filter_map(|e| {
             let name = e.file_name();
             let port = name.to_str()?.strip_prefix("relay-")?.strip_suffix(".json")?.parse::<u16>().ok()?;
-            let meta = std::fs::symlink_metadata(e.path()).ok()?;
-            if !meta.is_file() || meta.len() > 16384 {
-                return None;
-            }
-            #[cfg(unix)]
-            if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 {
-                return None;
-            }
-            let modified = meta.modified().ok()?;
-            let mut raw = Vec::new();
-            std::fs::File::open(e.path()).ok()?.take(16385).read_to_end(&mut raw).ok()?;
-            if raw.len() > 16384 {
-                return None;
-            }
-            let v: Value = serde_json::from_slice(&raw).ok()?;
-            let (url, addr) = discovery_address(v.get("url")?.as_str()?)?;
-            if port == 0 || port != addr.port() {
-                return None;
-            }
-            let token = v.get("token")?.as_str()?;
-            if !random_id(token) {
-                return None;
-            }
-            let boot_id = match v.get("bootId") {
-                Some(v) => Some(v.as_str().filter(|id| random_id(id))?.to_string()),
-                None => None,
-            };
-            let pid = u32::try_from(v.get("pid")?.as_u64()?).ok().filter(|pid| *pid > 0)?;
-            Some((
-                modified,
-                Found {
-                    url: url.origin().ascii_serialization(),
-                    token: token.to_string(),
-                    orca_bot_id: v.get("orcaBotId").and_then(Value::as_str).map(String::from),
-                    bot_name: v.get("botName").and_then(Value::as_str).map(String::from),
-                    boot_id,
-                    pid,
-                },
-            ))
+            let (modified, v) = discovery_file(&e.path(), 16384)?;
+            let (found, at) = relay_in(&v)?;
+            (at == port).then_some((modified, found))
         })
         .collect();
+    if let Some((modified, shared)) = shared_file(dir) {
+        list.extend(shared.bots.into_iter().map(|b| (modified, b)));
+    }
     list.sort_by_key(|f| std::cmp::Reverse(f.0));
     list.into_iter().map(|(_, f)| f).collect()
 }
@@ -458,6 +496,31 @@ mod tests {
         std::fs::write(dir.join("bot/bot.json"), r#"{"id":"b1","name":"Nova"}"#).unwrap();
         assert_eq!(instances(&dir), vec![found(Some("b1")).clone_with("http://127.0.0.1:7", &token)]);
         assert_eq!(bot_id(&dir.join("bot/sub")).as_deref(), Some("b1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_relay_for_several_bots_gives_each_its_own_key() {
+        let dir = std::env::temp_dir().join(format!("relay-mcp-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = |c: &str| c.repeat(64);
+        let file = json!({
+            "url": "http://127.0.0.1:7", "token": key("a"), "bootId": key("f"), "pid": 42,
+            "bots": [
+                {"id": "nova", "name": "Nova", "token": key("b")},
+                {"id": "atlas", "name": "Atlas", "token": key("c")},
+                {"id": "broken", "token": "short"},
+            ],
+        });
+        relay_server::private_file::create(&dir.join("shared.json"), &serde_json::to_vec(&file).unwrap())
+            .unwrap();
+        let found = instances(&dir);
+        assert_eq!(pick(&found, Some("atlas")).unwrap().token, key("c"));
+        assert!(pick(&found, Some("broken")).is_err());
+        assert!(pick(&found, None).is_err(), "nobody's key is a guess");
+        assert!(found.iter().all(|f| f.token != key("a")), "the owner's key is no bot's");
+        assert_eq!(shared(&dir).unwrap().owner.token, key("a"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

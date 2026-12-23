@@ -105,7 +105,53 @@ fn choose(found: &[Found], explicit: Option<&str>, folder: Option<&str>) -> anyh
     }
 }
 
+/// The relay for several bots this one is a bot of, with the owner's key.
+fn shared_of(relay: &Found) -> Option<Found> {
+    let shared = crate::mcp::shared(&setup::discovery_dir()?)?;
+    shared.bots.contains(relay).then_some(shared.owner)
+}
+
+/// The edits for a relay with several bots: the programs are the whole relay's, the rest is the
+/// bot's. The programs go first, so that turning a bot on finds them.
+fn split(body: &Value, bot: &str) -> Vec<(String, Value)> {
+    let all = body["transcription"].as_object().cloned().unwrap_or_default();
+    let (programs, own): (serde_json::Map<_, _>, serde_json::Map<_, _>) =
+        all.into_iter().partition(|(k, _)| matches!(k.as_str(), "ffmpeg" | "whisper" | "model"));
+    let id: String = bot
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    [("/v1/settings".to_string(), programs), (format!("/v1/bots/{id}"), own)]
+        .into_iter()
+        .filter(|(_, edit)| !edit.is_empty())
+        .map(|(path, edit)| (path, json!({ "transcription": edit })))
+        .collect()
+}
+
+async fn put(relay: &Found, path: &str, body: &Value) -> anyhow::Result<()> {
+    let res = verified_http(relay)
+        .await?
+        .put(format!("{}{path}", relay.url))
+        .bearer_auth(&relay.token)
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("the relay at {} does not answer", relay.url))?;
+    let status = res.status();
+    let answer: Value = res.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        anyhow::bail!("{}", error_of(&answer, status));
+    }
+    Ok(())
+}
+
 async fn current(relay: &Found) -> anyhow::Result<Value> {
+    let owner = shared_of(relay);
+    let bot = relay.orca_bot_id.as_deref().filter(|_| owner.is_some());
+    let relay = owner.as_ref().unwrap_or(relay);
     let http = verified_http(relay).await?;
     let res = http
         .get(format!("{}/v1/connectors", relay.url))
@@ -118,7 +164,16 @@ async fn current(relay: &Found) -> anyhow::Result<Value> {
     if !status.is_success() {
         anyhow::bail!("{}", error_of(&body, status));
     }
-    body.get("transcription")
+    let view = match bot {
+        None => Some(&body),
+        Some(id) => body["bots"].as_array().and_then(|l| l.iter().find(|b| b["id"] == id)),
+    };
+    if bot.is_some()
+        && let Some(why) = view.and_then(|v| v["problem"].as_str())
+    {
+        anyhow::bail!("this bot is off in the relay: {why}");
+    }
+    view.and_then(|v| v.get("transcription"))
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("this relay is too old for transcription setup: update it first"))
 }
@@ -161,20 +216,19 @@ pub async fn transcription(args: TranscriptionArgs) -> anyhow::Result<bool> {
         }
         Action::Set(set) => {
             let body = edit_body(&set)?;
-            let res = verified_http(&relay)
-                .await?
-                .put(format!("{}/v1/settings", relay.url))
-                .bearer_auth(&relay.token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|_| anyhow::anyhow!("the relay at {} does not answer", relay.url))?;
-            let status = res.status();
-            let answer: Value = res.json().await.unwrap_or(Value::Null);
-            if !status.is_success() {
-                anyhow::bail!("{}", error_of(&answer, status));
-            }
-            let after = restarted(&relay, bot.or(relay.orca_bot_id.as_deref())).await?;
+            let after = match (shared_of(&relay), relay.orca_bot_id.as_deref()) {
+                // Only the bots start again there, before the relay answers.
+                (Some(owner), Some(id)) => {
+                    for (path, edit) in split(&body, id) {
+                        put(&owner, &path, &edit).await?;
+                    }
+                    relay
+                }
+                _ => {
+                    put(&relay, "/v1/settings", &body).await?;
+                    restarted(&relay, bot.or(relay.orca_bot_id.as_deref())).await?
+                }
+            };
             let view = current(&after).await?;
             println!("{}", serde_json::to_string_pretty(&view)?);
             Ok(!set.enable || view.get("ready").and_then(Value::as_bool) == Some(true))
@@ -212,6 +266,21 @@ mod tests {
         assert_eq!(
             edit_body(&SetArgs { disable: true, ..SetArgs::default() }).unwrap()["transcription"],
             json!({"enabled": false})
+        );
+    }
+
+    #[test]
+    fn a_relay_for_several_bots_gets_the_programs_and_the_bot_the_rest() {
+        let body = json!({"transcription": {"model": "/m.bin", "language": "pt", "enabled": true}});
+        assert_eq!(
+            split(&body, "bot/1"),
+            [
+                ("/v1/settings".to_string(), json!({"transcription": {"model": "/m.bin"}})),
+                (
+                    "/v1/bots/bot%2F1".to_string(),
+                    json!({"transcription": {"language": "pt", "enabled": true}})
+                ),
+            ]
         );
     }
 
