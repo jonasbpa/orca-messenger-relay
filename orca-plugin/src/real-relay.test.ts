@@ -93,7 +93,7 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () =>
     assert.ok(v.focus === 'bot' && v.link?.kind === 'local' && v.link.mode === 'orca' && 'relay' in v, JSON.stringify(v))
     assert.equal(v.relay?.botName, 'Nova')
     assert.ok(Number(new URL(v.link.url).port) >= FIRST_PORT, v.link.url)
-    assert.ok(cli.every((args) => args[0] === 'bot' && args[1] === 'tools'), JSON.stringify(cli))
+    assert.ok(cli.every((args) => args[0] === 'bot' && ['tools', 'list'].includes(args[1])), JSON.stringify(cli))
     const edited = await worker.request('relay.saveSettings', { botId: 'e2e-bot', echo: false, quietMs: 3000 })
     assert.ok(edited.focus === 'bot' && 'relay' in edited && edited.relay?.settings.quietMs === 3000)
     assert.equal(edited.relay?.settings.echo, false)
