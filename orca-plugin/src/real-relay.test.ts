@@ -257,3 +257,45 @@ optIn('the panel removes a running relay with no channel left, through Orca’s 
   }
   await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })
+
+optIn('a running relay goes while an open chat runs its own program as the tool', { skip }, async () => {
+  const { root, sys, host, worker } = await scene()
+  const { configDir, dataDir } = relayPaths(sys)
+  let tool: ReturnType<typeof spawn> | undefined
+  try {
+    const bot = { botId: 'e2e-bot' }
+    await worker.request('relay.create', { ...bot, mode: 'orca' }, { timeoutMs: 60000 } as never)
+    // As an update leaves it: the relay's own program in its data folder, run by the chat's agent.
+    const exe = process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay'
+    const folder = join(dataDir, 'bots', (await readdir(join(dataDir, 'bots')))[0], 'programs', '0.0.0-invented')
+    await mkdir(folder, { recursive: true })
+    await copyFile(bin as string, join(folder, exe))
+    const started = spawn(join(folder, exe), ['mcp', '--bot', 'e2e-bot'], { cwd: root, env: sys.env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    tool = started
+    const answered = new Promise((r) => started.stdout.once('data', r))
+    started.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}\n')
+    await answered
+    const gone = await worker.request('relay.removeRelay', bot, { timeoutMs: 60000 } as never)
+    assert.ok(gone.focus === 'bot' && gone.link === null && gone.notice === undefined, JSON.stringify(gone))
+    assert.deepEqual(host.data().storage.managed, {})
+    for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
+    assert.equal(started.exitCode, null, 'the chat’s tool was not ended')
+    const ended = new Promise((r) => started.once('exit', r))
+    started.stdin.end()
+    await ended
+  } finally {
+    tool?.kill()
+    await worker.deactivate()
+  }
+  // The next start of the plugin deletes what was moved aside.
+  const aside = async () => (await readdir(dataDir)).includes('removed-programs')
+  assert.equal(await aside(), process.platform === 'win32')
+  const next = await mountStrict(main, { host })
+  try {
+    for (let i = 0; i < 40 && await aside(); i++) await new Promise((r) => setTimeout(r, 100))
+    assert.ok(!(await aside()))
+  } finally {
+    await next.deactivate()
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})

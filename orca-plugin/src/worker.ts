@@ -61,7 +61,7 @@ import { relayHealth, statusItem, type BotRelay } from './status'
 import { listWebhooks } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
 import { BotWatch } from './deleted-bots'
-import { deleteAutomation, removalProgram, removeManagedRelay, webhookToDelete, type OtherConfig } from './removal'
+import { clearMovedPrograms, deleteAutomation, removalProgram, removeManagedRelay, webhookToDelete, type OtherConfig } from './removal'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
 
@@ -1432,7 +1432,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   checkBots = () => relays.checkBots(oneRelayEdit)
   void relays.startAll().then(() => { if (deps.botsEveryMs > 0) void checkBots() })
-  if (deps.botsEveryMs > 0) botsTimer = setInterval(() => void checkBots(), deps.botsEveryMs)
+  // Programs a removal moved aside because an open chat still ran them.
+  void clearMovedPrograms(deps.sys)
+  if (deps.botsEveryMs > 0) {
+    botsTimer = setInterval(() => {
+      void checkBots()
+      void clearMovedPrograms(deps.sys)
+    }, deps.botsEveryMs)
+  }
   if (deps.statusEveryMs > 0) {
     // A relay that stops or fails without an event still shows in the status bar.
     statusTimer = setInterval(() => void relays.refreshStatus(), deps.statusEveryMs)

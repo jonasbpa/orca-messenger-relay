@@ -1,6 +1,7 @@
 // Removing a relay the panel set up, in steps that can be run again: what is already gone counts
 // as done, and a step that fails says what is left. The bot's record goes last, so a removal that
 // stopped halfway can always be tried again.
+import { randomUUID } from 'node:crypto'
 import { removeRelayTool } from './bot-tools'
 import { clearDiscovery, comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
 import { RelayError } from './relay'
@@ -35,8 +36,61 @@ export type Removal = {
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err)).trim().replace(/[.!]?$/, '.')
 
-/** Deletes a folder; a program that is just ending can hold it for a moment (Windows). `close` says
- *  what the owner can close when it stays in use. */
+/**
+ * Where a program goes that still runs when its folder is deleted. Windows does not delete a running
+ * program, but renames it on the same drive. An open chat of the bot runs orca-relay as its tool, and
+ * Orca ends that process only with the chat's agent, which can be much later than the removal.
+ * Relays (data folder) and installed programs (program folder) each have theirs next to them.
+ */
+function asideOf(sys: Sys): { holds: (folder: string) => boolean; aside: string }[] {
+  const { join, dirname } = pathsOf(sys)
+  const { dataDir, binDir } = relayPaths(sys)
+  const same = (a: string, b: string) => comparablePath(sys, a) === comparablePath(sys, b)
+  return [
+    { holds: (folder) => same(dirname(folder), join(dataDir, 'bots')), aside: join(dataDir, 'removed-programs') },
+    { holds: (folder) => same(folder, binDir), aside: join(dirname(binDir), 'removed-programs') }
+  ]
+}
+
+const ASIDE_NAME = /^orca-relay-[0-9a-f-]{36}\.old$/
+
+/** Moves the orca-relay programs of a folder being deleted out of it (Windows only). Nothing else is
+ *  moved: any other file in use means that something still works there. */
+async function moveProgramsAside(sys: Sys, folder: string): Promise<void> {
+  if (sys.platform !== 'win32') return
+  const { join } = pathsOf(sys)
+  const place = asideOf(sys).find(({ holds }) => holds(folder))
+  if (!place) return
+  const folders = [folder]
+  for (const kind of ['programs', 'releases']) {
+    for (const name of await sys.list(join(folder, kind))) folders.push(join(folder, kind, name))
+  }
+  for (const dir of folders) {
+    if (!(await sys.list(dir)).includes('orca-relay.exe')) continue
+    try {
+      await sys.makeDir(place.aside)
+      await sys.rename(join(dir, 'orca-relay.exe'), join(place.aside, `orca-relay-${randomUUID()}.old`))
+    } catch {
+      // Deleting the folder says what is in the way.
+    }
+  }
+}
+
+/** Deletes the programs moved aside that have ended since; one that still runs waits for the next time. */
+export async function clearMovedPrograms(sys: Sys): Promise<void> {
+  if (sys.platform !== 'win32') return
+  for (const { aside } of asideOf(sys)) {
+    const names = await sys.list(aside)
+    if (!names.length) continue
+    for (const name of names) {
+      if (ASIDE_NAME.test(name)) await sys.remove(pathsOf(sys).join(aside, name)).catch(() => undefined)
+    }
+    if (!(await sys.list(aside)).length) await sys.remove(aside).catch(() => undefined)
+  }
+}
+
+/** Deletes a folder; a program that is just ending can hold it for a moment (Windows), and one that
+ *  runs on is moved out of it. `close` says what the owner can close when something else stays in use. */
 export async function removeFolder(sys: Sys, folder: string, close = 'Close what uses it, such as an open chat of this bot, then try again.'): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -47,6 +101,7 @@ export async function removeFolder(sys: Sys, folder: string, close = 'Close what
       if (!code || !['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) throw err
       if (attempt < 10) {
         await sys.sleep(500)
+        if (attempt >= 3) await moveProgramsAside(sys, folder)
         continue
       }
       const name = path && path !== folder ? pathsOf(sys).basename(path) : 'the folder'
