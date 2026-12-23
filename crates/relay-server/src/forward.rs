@@ -153,7 +153,11 @@ impl Bot {
         cmd.mime = media.mime.clone();
         cmd.file_name = media.file_name.clone();
         match handle.call(Command::MediaDownload(cmd)).await {
-            Ok(relay_connector::CommandResult::Downloaded(d)) => media.path = Some(d.path),
+            Ok(relay_connector::CommandResult::Downloaded(d)) => {
+                let from = self.hub().filter(|h| h.central()).map(|h| h.media_dir(&handle.config.id));
+                media.path =
+                    Some(from.map_or_else(|| d.path.clone(), |from| self.adopt_file(&from, &d.path)));
+            }
             Ok(_) => media.error = Some("download failed".into()),
             Err(e) => {
                 warn!("download failed: {e}");
@@ -247,9 +251,9 @@ impl Bot {
 
     /// Replies to the voice note with its transcript (or a failure notice), kept in the history.
     async fn echo(&self, channel: &str, message: &Inbound, payload: &WebhookMessage, text: String) {
-        let Some(handle) = self.connection(channel) else { return };
+        let Some((handle, chat)) = self.reach(channel, &message.chat) else { return };
         let mut cmd = SendText::default();
-        cmd.chat = message.chat.clone();
+        cmd.chat = chat;
         cmd.text = text.clone();
         cmd.reply_to = handle.caps().supports(Capability::Reply).then(|| message.id.clone());
         match handle.call(Command::SendText(cmd)).await {

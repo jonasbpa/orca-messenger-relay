@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -73,6 +74,8 @@ pub struct Transcriber {
     config: TranscriptionConfig,
     work_dir: PathBuf,
     inference: tokio::sync::Semaphore,
+    /// Shared with the other bots of the relay, when there are any.
+    turns: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Outcome of one transcription.
@@ -92,7 +95,13 @@ impl Drop for ConvertedAudio {
 
 impl Transcriber {
     pub fn new(config: TranscriptionConfig, work_dir: PathBuf) -> Self {
-        Self { config, work_dir, inference: tokio::sync::Semaphore::new(1) }
+        Self { config, work_dir, inference: tokio::sync::Semaphore::new(1), turns: None }
+    }
+
+    /// Runs one transcription at a time together with whoever holds the same `turns`.
+    pub(crate) fn taking_turns(mut self, turns: Option<Arc<tokio::sync::Semaphore>>) -> Self {
+        self.turns = turns;
+        self
     }
 
     /// Logs whether transcription is usable (at start).
@@ -180,6 +189,10 @@ impl Transcriber {
         }
         let _permit =
             if self.config.enabled == Some(true) { self.inference.acquire().await.ok() } else { None };
+        let _turn = match &self.turns {
+            Some(turns) => turns.acquire().await.ok(),
+            None => None,
+        };
         match self.run(audio).await {
             Ok(text) if text.is_empty() => Transcript::default(),
             Ok(text) => Transcript { text: Some(text), error: None },

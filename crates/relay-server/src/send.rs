@@ -37,11 +37,19 @@ impl From<ConnectorError> for SendError {
 type Result<T> = std::result::Result<T, SendError>;
 
 impl Bot {
-    fn handle_for(&self, target: &Target) -> Result<Arc<Handle>> {
+    /// The connection for a target, whose chat becomes the one the connector gets. A chat that
+    /// is not this bot's is refused without saying whose it is.
+    fn handle_for(&self, target: &mut Target) -> Result<Arc<Handle>> {
         let hub = self.hub().ok_or_else(|| SendError::Channel("the relay is stopping".into()))?;
         let handle = hub
-            .by_channel(&target.channel)
+            .connection_of(&self.config, &target.channel)
             .ok_or_else(|| SendError::Request(hub.channel_error(&target.channel)))?;
+        target.chat_id = handle.may_write(&self.config.id, &target.chat_id).ok_or_else(|| {
+            SendError::Request(format!(
+                "not allowed: this bot does not write to that chat on {}",
+                target.channel
+            ))
+        })?;
         if !handle.snapshot().started {
             return Err(SendError::Channel(format!("{} is not running", handle.label())));
         }
@@ -90,7 +98,7 @@ impl Bot {
         mut req: SendRequest,
         delivered: &mut Vec<String>,
     ) -> Result<Vec<String>> {
-        let handle = self.handle_for(&req.target)?;
+        let handle = self.handle_for(&mut req.target)?;
         let caps = handle.caps();
         if req.buttons.is_some() {
             self.require(&handle, Capability::Buttons)?;
@@ -160,7 +168,8 @@ impl Bot {
                     return Err(refused());
                 }
                 let real = std::fs::canonicalize(p).map_err(|_| refused())?;
-                if !allowed.iter().any(|dir| real != *dir && real.starts_with(dir)) {
+                let kept = self.hub().is_some_and(|h| h.central() && h.kept_from(&self.config.id, &real));
+                if kept || !allowed.iter().any(|dir| real != *dir && real.starts_with(dir)) {
                     return Err(refused());
                 }
                 Ok(real.to_string_lossy().into_owned())
@@ -340,8 +349,8 @@ impl Bot {
         Ok(ids)
     }
 
-    pub async fn react(self: &Arc<Self>, req: ReactRequest) -> Result<()> {
-        let handle = self.handle_for(&req.target)?;
+    pub async fn react(self: &Arc<Self>, mut req: ReactRequest) -> Result<()> {
+        let handle = self.handle_for(&mut req.target)?;
         self.require(&handle, Capability::Reactions)?;
         let mut cmd = React::default();
         cmd.chat = req.target.chat_id;
@@ -353,8 +362,8 @@ impl Bot {
 
     /// Shows "typing…" while the bot works (connectors with `refresh` typing repeat it until
     /// it is turned off, something is sent, or two minutes pass).
-    pub async fn typing(self: &Arc<Self>, req: TypingRequest) -> Result<()> {
-        let handle = self.handle_for(&req.target)?;
+    pub async fn typing(self: &Arc<Self>, mut req: TypingRequest) -> Result<()> {
+        let handle = self.handle_for(&mut req.target)?;
         self.require(&handle, Capability::Typing)?;
         let mut cmd = Typing::default();
         cmd.chat = req.target.chat_id;
@@ -363,8 +372,8 @@ impl Bot {
         Ok(())
     }
 
-    pub async fn edit(self: &Arc<Self>, req: EditRequest) -> Result<()> {
-        let handle = self.handle_for(&req.target)?;
+    pub async fn edit(self: &Arc<Self>, mut req: EditRequest) -> Result<()> {
+        let handle = self.handle_for(&mut req.target)?;
         self.require(&handle, Capability::EditOut)?;
         let mut cmd = Edit::default();
         cmd.chat = req.target.chat_id.clone();
@@ -375,8 +384,8 @@ impl Bot {
         Ok(())
     }
 
-    pub async fn delete(self: &Arc<Self>, req: DeleteRequest) -> Result<()> {
-        let handle = self.handle_for(&req.target)?;
+    pub async fn delete(self: &Arc<Self>, mut req: DeleteRequest) -> Result<()> {
+        let handle = self.handle_for(&mut req.target)?;
         self.require(&handle, Capability::DeleteOut)?;
         let mut cmd = Delete::default();
         cmd.chat = req.target.chat_id;

@@ -9,7 +9,7 @@ use relay_store::Store;
 use tracing::{info, warn};
 
 use crate::api::router;
-use crate::config::Config;
+use crate::config::{BotConfig, Config};
 use crate::core::{ConnectorFactory, Core, LegacyTelegram};
 
 pub struct RunOptions {
@@ -17,6 +17,25 @@ pub struct RunOptions {
     pub legacy_telegram: Option<LegacyTelegram>,
     /// Folder of the discovery files (`discovery.rs`); `None` writes none.
     pub discovery: Option<std::path::PathBuf>,
+}
+
+/// Says at start how a bot gets its messages.
+fn report(bot: &BotConfig, several: bool) {
+    let who = if several { format!("bot {}: ", bot.id) } else { String::new() };
+    match (&bot.webhook.url, &bot.orca_bot_id) {
+        (Some(_), _) => {}
+        (None, Some(_)) => {
+            warn!(
+                "{who}RELAY_WEBHOOK_URL is not set: messages wait in the outbox for the Orca plugin to hand them over."
+            )
+        }
+        (None, None) => warn!("{who}RELAY_WEBHOOK_URL is not set: inbound messages will be dropped."),
+    }
+    let d = bot.debounce;
+    info!(
+        "{who}debounce: {} ms quiet, {} ms max per batch (answers: {} ms, {} ms)",
+        d.quiet_ms, d.max_wait_ms, d.answer_quiet_ms, d.answer_max_wait_ms
+    );
 }
 
 /// How a run ended.
@@ -47,27 +66,21 @@ pub async fn run(
     std::fs::create_dir_all(&config.inbox_dir)
         .with_context(|| format!("cannot create {}", config.inbox_dir.display()))?;
     let store = Store::open(&config.database)?;
-    match (&config.webhook.url, &config.orca_bot_id) {
-        (Some(_), _) => {}
-        (None, Some(_)) => {
-            warn!(
-                "RELAY_WEBHOOK_URL is not set: messages wait in the outbox for the Orca plugin to hand them over."
-            )
-        }
-        (None, None) => warn!("RELAY_WEBHOOK_URL is not set: inbound messages will be dropped."),
+    for bot in config.bots() {
+        report(&bot, config.central.is_some());
     }
-    if config.api.token.is_none() {
+    for p in config.central.iter().flat_map(|c| &c.problems) {
+        warn!("{} {}: {}", p.section, p.id, p.message);
+    }
+    if config.api.token.is_none() && config.central.is_none() {
         warn!("RELAY_API_TOKEN is not set: the API refuses every call.");
     }
-    let d = config.debounce;
-    info!(
-        "debounce: {} ms quiet, {} ms max per batch (answers: {} ms, {} ms)",
-        d.quiet_ms, d.max_wait_ms, d.answer_quiet_ms, d.answer_max_wait_ms
-    );
     let listen = config.api.listen;
     let tls = config.api.tls_cert.clone().zip(config.api.tls_key.clone());
     let core = Core::new(config, store, options.factory, options.legacy_telegram)?;
-    core.bot.transcriber.report();
+    for bot in core.bots.running() {
+        bot.transcriber.report();
+    }
 
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
@@ -87,7 +100,7 @@ pub async fn run(
         }
         let scheme = if tls.is_some() { "https" } else { "http" };
         let url = format!("{scheme}://{address}");
-        match crate::discovery::write(dir, bound.port(), &crate::discovery::describe(&core, &url)) {
+        match core.announce_in(dir, bound.port(), &url) {
             Ok(path) => Some(path),
             Err(e) => {
                 warn!("could not write the discovery file in {}: {e}", dir.display());
@@ -101,9 +114,13 @@ pub async fn run(
     core.listen();
 
     let summary = format!(
-        "relay listening on {}://{listen} (webhook: {}, connectors: {})",
+        "relay listening on {}://{listen} ({}, connectors: {})",
         if tls.is_some() { "https" } else { "http" },
-        if core.config.webhook.url.is_some() { "set" } else { "NOT SET" },
+        match core.config.central {
+            Some(_) => format!("bots: {} of {}", core.bots.running().len(), core.bots.all().len()),
+            None if core.config.webhook.url.is_some() => "webhook: set".into(),
+            None => "webhook: NOT SET".into(),
+        },
         if core.handles().is_empty() {
             "none".to_string()
         } else {

@@ -1034,17 +1034,17 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
         .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
 }
 
-/// Relay-wide settings as `GET /v1/connectors` shows them.
-pub fn describe_settings(config: &Config) -> Value {
+/// A bot's settings as `GET /v1/connectors` shows them.
+pub fn describe_settings(config: &Config, bot: &config::BotConfig) -> Value {
     let env: Vec<&str> =
         config::BEHAVIOR_ENV.iter().copied().filter(|k| config.managed_env.0.contains_key(*k)).collect();
     json!({
-        "echo": config.transcription.echo,
-        "quietMs": config.debounce.quiet_ms,
+        "echo": bot.transcription.echo,
+        "quietMs": bot.debounce.quiet_ms,
         "envManaged": env,
         // Whether they are set; never their value.
-        "webhookUrl": config.webhook.url.is_some(),
-        "webhookSigned": config.webhook.signing_key.is_some(),
+        "webhookUrl": bot.webhook.url.is_some(),
+        "webhookSigned": bot.webhook.signing_key.is_some(),
     })
 }
 
@@ -1405,7 +1405,7 @@ settings = { allowed = ["15550100"] }
         std::fs::write(&file, FILE.replace("111:old-secret-old-secret-old-secret", TOKEN)).unwrap();
         let env: Env = [("RELAY_DEBOUNCE_MS".to_string(), "100".to_string())].into();
         let config = config::load(Some(&file), &env, &dir).unwrap();
-        assert_eq!(describe_settings(&config)["envManaged"], json!(["RELAY_DEBOUNCE_MS"]));
+        assert_eq!(describe_settings(&config, &config.bot())["envManaged"], json!(["RELAY_DEBOUNCE_MS"]));
         let refused = write_settings(&config, &SettingsEdit { quiet_ms: Some(1), ..SettingsEdit::default() });
         assert!(matches!(refused, Err(EditError::Conflict(_))));
         write_settings(&config, &SettingsEdit { echo: Some(false), ..SettingsEdit::default() }).unwrap();

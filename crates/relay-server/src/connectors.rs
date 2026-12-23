@@ -134,6 +134,8 @@ fn same_connector(a: &ConnectorConfig, b: &ConnectorConfig) -> bool {
         }
         c.secrets.clear();
         c.name = None;
+        // Who answers where is the hub's business; what the connector is told is in `settings`.
+        c.route = None;
         c
     };
     rest(a) == rest(b)
@@ -253,6 +255,13 @@ impl Core {
         let text = std::fs::read_to_string(file).map_err(|_| conflict("relay.toml could not be read"))?;
         let next = config::parse(&text, file, &self.config.managed_env.0, &self.config.base_dir)
             .map_err(|_| conflict("the edited relay.toml could not be loaded"))?;
+        if let Some(central) = &next.central {
+            if let Ok(mut problems) = self.problems.write() {
+                problems.clone_from(&central.problems);
+            }
+            self.reconcile_bots(central)
+                .map_err(|e| EditError::Conflict(format!("the edited bots could not start: {e}")))?;
+        }
         self.reconcile(next.connectors);
         Ok(())
     }
@@ -325,8 +334,10 @@ impl Core {
             let core = self.clone();
             tokio::spawn(async move {
                 core.converge(&id).await;
-                if let Some(channel) = channel {
-                    core.bot.replay_channel(&channel);
+                if let (Some(channel), false) = (channel, core.central()) {
+                    for bot in core.bots.running() {
+                        bot.replay_channel(&channel);
+                    }
                 }
             });
         }
@@ -354,7 +365,10 @@ impl Core {
             }
             None => false,
         };
-        let Some(handle) = handle else { return };
+        let Some(handle) = handle else {
+            self.events.remove(id);
+            return;
+        };
         // The slot stays locked until this ends, so a command let through now still waits for it.
         slot.settle(handle.generation);
         let mut wanted = slot.wanted.subscribe();
@@ -418,10 +432,11 @@ impl Core {
 
     async fn start(self: &Arc<Self>, handle: &Arc<Handle>, connector: Arc<dyn Connector>) {
         let c = &handle.config;
-        let Some(tx) = self.events.lock().ok().and_then(|e| e.clone()) else { return };
+        let Some(tx) = self.events.sender(self, &c.id) else { return };
         let state_dir = self.config.state_dir.join("connectors").join(&c.id);
         let _ = std::fs::create_dir_all(&state_dir);
-        let _ = std::fs::create_dir_all(&self.config.inbox_dir);
+        let inbox_dir = self.media_dir(&c.id);
+        let _ = std::fs::create_dir_all(&inbox_dir);
         let mut params = InitializeParams::default();
         params.protocol = relay_connector::PROTOCOL_VERSION.into();
         params.relay = {
@@ -431,8 +446,8 @@ impl Core {
         };
         params.instance = c.id.clone();
         params.state_dir = state_dir.to_string_lossy().into_owned();
-        params.inbox_dir = self.config.inbox_dir.to_string_lossy().into_owned();
-        params.bot_name = self.bot.config.name.clone();
+        params.inbox_dir = inbox_dir.to_string_lossy().into_owned();
+        params.bot_name = self.name_on(c);
         params.settings = c.settings.clone();
         let ctx = ConnectorContext {
             params,

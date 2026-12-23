@@ -4,7 +4,7 @@
 //! the connections it talks through belong to the hub.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -63,6 +63,8 @@ pub struct Bot {
     pub(crate) webhook_accepted: tokio::sync::Notify,
     /// The hub, which owns the connections (set once it exists).
     hub: OnceLock<Weak<Core>>,
+    /// Other bots run in the same relay: events name the bot.
+    shared: bool,
     events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
@@ -72,8 +74,11 @@ impl Bot {
         store: Store,
         audit: Audit,
         events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
+        queue: Option<Arc<tokio::sync::Semaphore>>,
     ) -> anyhow::Result<Arc<Self>> {
-        let transcriber = Transcriber::new(config.transcription.clone(), config.inbox_dir.clone());
+        let shared = queue.is_some();
+        let transcriber =
+            Transcriber::new(config.transcription.clone(), config.inbox_dir.clone()).taking_turns(queue);
         // The webhook client follows no redirect: a signed call (or its bearer token) must not
         // reach another address, and a 301/302 would turn the POST into a GET.
         let http = reqwest::Client::builder()
@@ -117,13 +122,17 @@ impl Bot {
                 installation,
                 webhook_accepted: tokio::sync::Notify::new(),
                 hub: OnceLock::new(),
+                shared,
                 events_out,
             }
         }))
     }
 
     /// Tells the `GET /v1/events` listeners (none listening is fine).
-    pub(crate) fn publish(&self, event: serde_json::Value) {
+    pub(crate) fn publish(&self, mut event: serde_json::Value) {
+        if self.shared {
+            event["bot"] = json!(self.config.id);
+        }
         let _ = self.events_out.send(event);
     }
 
@@ -137,7 +146,14 @@ impl Bot {
 
     /// The connection this bot reaches under a channel name.
     pub(crate) fn connection(&self, channel: &str) -> Option<Arc<Handle>> {
-        self.hub()?.by_channel(channel)
+        self.hub()?.connection_of(&self.config, channel)
+    }
+
+    /// The connection and chat this bot may write to under a channel name.
+    pub(crate) fn reach(&self, channel: &str, chat: &str) -> Option<(Arc<Handle>, String)> {
+        let handle = self.connection(channel)?;
+        let chat = handle.may_write(&self.config.id, chat)?;
+        Some((handle, chat))
     }
 
     /// Whether this bot's part ends (with the relay, or to start again with other settings).
@@ -185,6 +201,60 @@ impl Bot {
             seen.1.remove(&old);
         }
         true
+    }
+
+    /// Whether this run already took a message (the platform delivers one again now and then).
+    pub(crate) fn took(&self, channel: &str, message: &Inbound) -> bool {
+        self.seen(&crate::forward::dedupe_key(channel, message))
+    }
+
+    /// Goes on from the part this one replaces: what that one is done with is not taken again.
+    pub(crate) fn continue_from(&self, before: &Bot) {
+        let open: HashSet<String> = self
+            .store
+            .buffered()
+            .unwrap_or_default()
+            .iter()
+            .map(|b| crate::forward::dedupe_key(&b.channel, &b.message))
+            .collect();
+        let done: Vec<String> = before
+            .seen
+            .lock()
+            .map(|s| s.0.iter().filter(|k| !open.contains(*k)).cloned().collect())
+            .unwrap_or_default();
+        for key in done {
+            self.first_sight(key);
+        }
+    }
+
+    /// Moves a file a connection saved into this bot's inbox and returns where it is now. A
+    /// path outside the connection's folder stays as it is (and is no attachment, like any
+    /// path outside the inbox).
+    pub(crate) fn adopt_file(&self, from: &Path, path: &str) -> String {
+        let file = Path::new(path);
+        let Some(name) = file.file_name().filter(|_| relay_core::mime::inside(from, file)) else {
+            return path.into();
+        };
+        let inbox = &self.config.inbox_dir;
+        let _ = std::fs::create_dir_all(inbox);
+        let name = Path::new(name);
+        let stem = name.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let extension = name.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let target = std::iter::once(inbox.join(name))
+            .chain((2..).map(|n| inbox.join(format!("{stem}-{n}{extension}"))))
+            .find(|p| !p.exists())
+            .unwrap_or_else(|| inbox.join(name));
+        // The two folders may be on different drives.
+        let moved = std::fs::rename(file, &target).is_ok()
+            || (std::fs::copy(file, &target).is_ok() && {
+                let _ = std::fs::remove_file(file);
+                true
+            });
+        if !moved {
+            warn!("a received file could not be moved to the bot's inbox");
+            return path.into();
+        }
+        target.to_string_lossy().into_owned()
     }
 
     /// Takes a message the hub accepted for this bot: stored first, then queued for its chat's
@@ -245,7 +315,11 @@ impl Bot {
                 self.replay_test(b.message);
                 continue;
             }
-            if self.connection(&b.channel).is_none() {
+            if self.seen(&crate::forward::dedupe_key(&b.channel, &b.message)) {
+                continue;
+            }
+            // With several bots a chat can move on: what this bot received stays its own.
+            if !self.shared && self.connection(&b.channel).is_none() {
                 warn!("kept a buffered {} message: that channel is not configured", b.channel);
                 continue;
             }
@@ -264,9 +338,9 @@ impl Bot {
 
     /// Sends a short notice to the owner (best effort).
     pub(crate) async fn tell(&self, channel: &str, chat: &str, text: &str, reply_to: Option<String>) {
-        let Some(handle) = self.connection(channel) else { return };
+        let Some((handle, chat)) = self.reach(channel, chat) else { return };
         let mut cmd = relay_connector::SendText::default();
-        cmd.chat = chat.into();
+        cmd.chat = chat;
         cmd.text = text.into();
         cmd.reply_to = reply_to.filter(|_| handle.caps().supports(relay_connector::Capability::Reply));
         if let Err(e) = handle.call(Command::SendText(cmd)).await {
