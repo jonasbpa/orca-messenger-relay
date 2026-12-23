@@ -48,7 +48,8 @@ fn unfinished(dir: &Path, now: i64) -> Vec<i64> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    starts.into_iter().filter(|at| (0..WITHIN_MS).contains(&(now - at))).collect()
+    // Either way: a clock that was set back must not hide the crashes just before.
+    starts.into_iter().filter(|at| now.abs_diff(*at) < WITHIN_MS as u64).collect()
 }
 
 /// Whether the relay crashed so often lately that it starts with its parts held.
@@ -111,6 +112,9 @@ mod tests {
         assert!(keeps_crashing(&dir));
         ended(&dir);
         assert!(!keeps_crashing(&dir));
+        let ahead = relay_core::time::now_ms() + 5_000;
+        std::fs::write(dir.join(FILE), format!("[{ahead},{ahead},{ahead}]")).unwrap();
+        assert!(keeps_crashing(&dir), "the clock was set back since");
         let long_ago = relay_core::time::now_ms() - WITHIN_MS - 1;
         std::fs::write(dir.join(FILE), format!("[{long_ago},{long_ago},{long_ago},{long_ago}]")).unwrap();
         assert!(!keeps_crashing(&dir));
