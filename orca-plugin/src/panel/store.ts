@@ -1,28 +1,35 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { Bot, Connector, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RequestItem, Review, ReviewAnswer, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
+import type { BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkChannel,
   checkGroup,
   checkPerson,
+  connectionsOf,
   emptyDraft,
   groupsSupported,
   hasChanges,
+  keyOf,
+  nameOf,
   newId,
   secretProblem,
   settingValue,
+  shownRoutes,
   splitCommand,
   commandText,
   takeSecret,
   titleOf,
   webhookUrl,
   without,
+  type Connection,
   type Draft,
+  type Kind,
   type TabId
 } from './logic'
 import { webhookPrompt } from '../inbox'
 import { plain } from '../plain'
+import { botView, partOf, relayOfBot, seenOf, type Linked, type Unlinked } from '../shown'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -40,10 +47,12 @@ export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: num
 
 /** How a change that saves by itself is doing. */
 export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
-export type SavePart = 'people' | 'groups' | 'settings'
+export type SavePart = 'people' | 'groups' | 'settings' | 'bots'
 
 /** Adding a connector of the owner's own, or looking at a changed one again. */
 export type Adding = {
+  /** The relay it goes to. */
+  relay: string
   path: string
   args: string
   /** This computer has no file dialog: the path is typed. */
@@ -61,12 +70,26 @@ export type Adding = {
 }
 
 const ADDING: Adding = {
-  path: '', args: '', typed: false, again: null, review: null, id: '', channel: '', returning: false, trusted: false, job: null, problem: null
+  relay: '', path: '', args: '', typed: false, again: null, review: null, id: '', channel: '', returning: false, trusted: false, job: null, problem: null
 }
 
 export type State = {
   view: View | null
   tab: TabId
+  /** The bot shown on the Bots tab, when it is not the one selected in Orca. */
+  botId: string | null
+  /** The connection opened on the Connections tab, by `keyOf`. */
+  open: string | null
+  /** Adding a connection: which kind, or `choose`. */
+  add: Kind | 'choose' | null
+  /** Who answers on the connection being added, when it is not the bot shown (`''`: nobody). */
+  addBot: string | null
+  /** Connections set to several bots before any group has another one, by `keyOf`. */
+  several: Record<string, boolean>
+  /** Back to one bot: which connection, whose, and the groups that change hands. */
+  confirmOne: { key: string; bot: string; groups: { id: string; from: string }[] } | null
+  /** The relay opened on the Relay tab. */
+  relayKey: string | null
   relayUpgrade: { version: string; running: string } | null
   localBuildPath: string
   localBuild: LocalRelayBuild | null
@@ -74,12 +97,12 @@ export type State = {
   /** The action running now (its button shows a spinner; the others wait). */
   busy: string | null
   toast: Toast | null
-  /** Changes the relay has not answered yet, and what is being typed, by connector id. */
+  /** Changes the relay has not answered yet, and what is being typed, by `keyOf`. */
   drafts: Record<string, Draft>
   /** Adding Telegram: the pasted token and what Telegram said about it. */
   tgToken: string
   tgCheck: { status: 'idle' | 'checking' | 'ok' | 'bad'; text: string; for?: string }
-  /** Replacing a saved Telegram token, by connector id. */
+  /** Replacing a saved Telegram token, by `keyOf`. */
   tgReplace: string | null
   /** Adding WhatsApp: which connector. */
   waPreset: Preset
@@ -95,7 +118,7 @@ export type State = {
   pendingWebhookUrl: string | null
   /** The webhook prompt was copied (this panel run). */
   asked: boolean
-  /** Invites made in this panel run, by connector id (the code is shown only here). */
+  /** Invites made in this panel run, by `keyOf` (the code is shown only here). */
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
@@ -112,10 +135,10 @@ export type State = {
   replaceSecret: boolean
   /** The saved webhook URL is being replaced: its field shows again. */
   replaceUrl: boolean
-  /** The bot's webhooks in Orca, asked when the Settings tab opens. */
+  /** The bot's webhooks in Orca, asked when the Bots tab opens. */
   hooks: { status: 'idle' | 'loading' | 'ready'; info: WebhookInfo | null }
   adding: Adding
-  /** The mark next to what saves by itself, by `<connector id>:<part>`. */
+  /** The mark next to what saves by itself, by `<keyOf>:<part>`. */
   saves: Record<string, SaveState>
   now: number
 }
@@ -126,7 +149,14 @@ const EDIT = { timeoutMs: 60000 }
 export function initial(): State {
   return {
     view: null,
-    tab: 'home',
+    tab: 'connections',
+    botId: null,
+    open: null,
+    add: null,
+    addBot: null,
+    several: {},
+    confirmOne: null,
+    relayKey: null,
     relayUpgrade: null,
     localBuildPath: '',
     localBuild: null,
@@ -180,14 +210,19 @@ function refusal(name: string, err: unknown): unknown {
   return err
 }
 
-const botKey = (v: View | null) => (v?.focus === 'bot' ? v.bot.id : (v?.focus ?? ''))
+/** What belongs to the bot shown: another bot starts clean, so nothing pasted for one lands at another. */
+const ofOneBot = () => {
+  const { urlPaste, urlNote, secretPaste, secretNote, pendingWebhookUrl, asked, confirmWebhookId, replaceSecret, replaceUrl, hooks } = initial()
+  return { urlPaste, urlNote, secretPaste, secretNote, pendingWebhookUrl, asked, confirmWebhookId, replaceSecret, replaceUrl, hooks }
+}
 
 export class Store {
   state: State = initial()
   private listeners = new Set<() => void>()
   private request = 0
-  /** The changes on their way, by `<bot id>:<connector id>`. */
+  /** The changes on their way, by `keyOf`. */
   private saving = new Map<string, Draft>()
+  private settled = new Map<string, Promise<unknown>>()
 
   private bridge: Bridge
 
@@ -205,48 +240,81 @@ export class Store {
     for (const fn of this.listeners) fn()
   }
 
-  get bot(): Bot | null {
-    const v = this.state.view
-    return v?.focus === 'bot' ? v.bot : null
+  /** The bot the Bots tab shows: the one picked there, else the one selected in Orca, else the only one. */
+  get bot(): BotRow | null {
+    const { view, botId } = this.state
+    const bots = view?.bots ?? []
+    return bots.find((b) => b.id === (botId ?? view?.selected)) ?? (bots.length === 1 ? bots[0] : null)
   }
 
-  connector(id: string): Connector | undefined {
-    const v = this.state.view
-    return v?.focus === 'bot' && v.link ? v.relay?.connectors.find((c) => c.id === id) : undefined
+  /** That bot with its relay. */
+  get shown(): Linked | Unlinked | null {
+    return this.state.view && botView(this.state.view, this.bot?.id ?? null)
   }
 
-  /** Shows a worker answer unless a newer request started meanwhile; a new bot starts clean. */
+  pickBot(id: string): void {
+    if (id !== this.bot?.id) this.set({ botId: id, ...ofOneBot() })
+  }
+
+  /** The relay the Relay tab shows: the one opened there, else the only one. */
+  get relay(): RelayRow | null {
+    const rows = this.state.view?.relays ?? []
+    return rows.find((r) => r.key === this.state.relayKey) ?? (rows.length === 1 ? rows[0] : null)
+  }
+
+  /** The relays with a page of their own: one whose bot Orca does not have can only be removed. */
+  get relays(): RelayRow[] {
+    const { relays = [], left = [] } = this.state.view ?? {}
+    return relays.filter((r) => !left.some((l) => l.botId === r.key))
+  }
+
+  /** What to call a relay. */
+  relayName(row: RelayRow, first = false): string {
+    if (row.shared) return first ? 'The shared relay' : 'the shared relay'
+    return `${nameOf(this.state.view?.bots ?? [], row.key)}’s relay`
+  }
+
+  /** Connections whose settings have a mistake that switches them off: the relay lists only that. */
+  get offConnections(): { row: RelayRow; id: string }[] {
+    return this.relays.flatMap((row) => (row.relay?.problems ?? []).filter((p) => p.off && p.section === 'connection').map(({ id }) => ({ row, id })))
+  }
+
+  row(key: string): RelayRow | undefined {
+    return this.state.view?.relays.find((r) => r.key === key)
+  }
+
+  get connections(): Connection[] {
+    return connectionsOf(this.state.view)
+  }
+
+  /** The connection with this key, or with this ID in whichever relay has it. */
+  connector(key: string): Connection | undefined {
+    return this.connections.find((c) => keyOf(c) === key) ?? this.connections.find((c) => c.id === key)
+  }
+
+  /** Where a new connection goes: the relay of the bot that is to answer. */
+  get target(): { relay: RelayRow; bot: string } | null {
+    const rows = this.state.view?.relays ?? []
+    const bot = this.state.addBot ?? this.bot?.id ?? ''
+    const relay = bot ? relayOfBot(rows, bot) : rows.find((r) => r.shared)
+    return relay ? { relay, bot } : null
+  }
+
+  /** Shows a worker answer unless a newer request started meanwhile. */
   private show(next: View, mine: number): void {
     if (mine !== this.request) return
-    if (botKey(this.state.view) !== botKey(next)) {
-      const lost = this.unsent()
-      const fresh = initial()
-      this.set({ ...fresh, view: next, tab: 'home', toast: null })
-      // The worker only takes changes for the selected bot.
-      if (lost) this.toast('danger', `The last change for ${lost} was not saved: another bot was selected.`)
-      return
-    }
-    // Drafts of connectors that are gone, or with nothing left to save or typed, drop. One being
+    // Drafts of connections that are gone, or with nothing left to save or typed, drop. One being
     // saved stays: this view may be from before the save, when an undo looks like no change.
     const drafts: Record<string, Draft> = {}
-    const relay = next.focus === 'bot' && next.link ? next.relay : null
-    for (const [id, d] of Object.entries(this.state.drafts)) {
-      const c = relay?.connectors.find((x) => x.id === id)
-      if (this.saving.has(`${this.bot?.id}:${id}`)) drafts[id] = d
-      else if (c && (Object.keys(changes(c, d)).length > 0 || d.personInput || d.groupInput)) drafts[id] = d
+    const now = connectionsOf(next)
+    for (const [key, d] of Object.entries(this.state.drafts)) {
+      const c = now.find((x) => keyOf(x) === key)
+      if (this.saving.has(key)) drafts[key] = d
+      else if (c && (Object.keys(changes(c, d)).length > 0 || d.personInput || d.groupInput)) drafts[key] = d
     }
-    this.set({ view: next, drafts })
-  }
-
-  /** The bot a change still waits for while an earlier one is on its way, if any. */
-  private unsent(): string | null {
-    const bot = this.bot
-    const waiting = Object.entries(this.state.drafts).some(([id, d]) => {
-      const c = this.connector(id)
-      const sent = this.saving.get(`${bot?.id}:${id}`)
-      return !!c && !!sent && Object.keys(changes(c, without(d, sent))).length > 0
-    })
-    return waiting && bot ? bot.name : null
+    // Selecting a bot in Orca shows that one, and what was typed for the other goes.
+    const other = this.state.view !== null && this.state.view.selected !== next.selected
+    this.set({ view: next, drafts, ...(other ? { botId: null, addBot: null, ...ofOneBot() } : {}) })
   }
 
   async refresh(): Promise<void> {
@@ -254,7 +322,7 @@ export class Store {
     try {
       this.show((await this.bridge.request('relay.view')) as View, mine)
     } catch (err) {
-      if (mine === this.request) this.set({ view: { focus: 'unknown', reason: message(err) } })
+      if (mine === this.request) this.set({ view: { ...(this.state.view ?? { bots: [], relays: [], setup: null as never }), selected: null, reason: message(err) } })
     }
   }
 
@@ -268,14 +336,14 @@ export class Store {
   }
 
   /** Runs one worker request that answers with a view, with its button busy meanwhile. */
-  async act(key: string, work: () => Promise<unknown>, done: string): Promise<boolean> {
+  async act(key: string, work: () => Promise<unknown>, done: string, relay?: string): Promise<boolean> {
     if (this.state.busy) return false
     this.set({ busy: key, toast: null })
     const mine = ++this.request
     try {
       const next = (await work()) as View
       this.show(next, mine)
-      const failed = next.focus === 'bot' && next.link !== null && next.error !== null
+      const failed = relay !== undefined && !!next.relays.find((r) => r.key === relay)?.error
       if (!failed && done) this.toast('success', done)
       return !failed
     } catch (err) {
@@ -286,52 +354,68 @@ export class Store {
     }
   }
 
+  /** Pressing the tab one is on goes back to its list. */
   setTab(tab: TabId): void {
-    this.set({ tab })
+    this.set({ tab, ...(tab === this.state.tab ? { open: null, add: null, relayKey: null } : {}) })
+  }
+
+  openConnection(c: Pick<Connection, 'relay' | 'id'>): void {
+    this.set({ tab: 'connections', open: keyOf(c), add: null })
+  }
+
+  openBot(id: string): void {
+    this.pickBot(id)
+    this.set({ tab: 'bots' })
+  }
+
+  openRelay(key: string | null): void {
+    this.set({ tab: 'relay', relayKey: key, relayUpgrade: null, localBuild: null, localBuildPath: '', trustLocalBuild: false })
+  }
+
+  /** Turns on a bot or a connection that waits after repeated crashes. */
+  turnOn(relay: string, kind: 'bots' | 'connectors', id: string): Promise<boolean> {
+    return this.act(`turnOn:${id}`, () => this.bridge.request('relay.turnOn', { relay, kind, id }, EDIT), 'Turned on.', relay)
   }
 
   // --- Setting a relay up -------------------------------------------------------------------
 
-  install(update: boolean): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
+  /** `relay`: the one whose own program is gone; without it, the program for this computer. */
+  install(update: boolean, relay?: string): Promise<boolean> {
     return this.act(
       'install',
-      () => this.bridge.request('relay.install', { botId: bot.id }, SLOW),
+      () => this.bridge.request('relay.install', { relay }, SLOW),
       update ? 'orca-relay updated.' : 'orca-relay installed.'
     )
   }
 
   removeProgram(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
     this.set({ confirmProgram: false })
-    return this.act('removeProgram', () => this.bridge.request('relay.removeProgram', { botId: bot.id }, SLOW), 'orca-relay removed from this computer.')
+    return this.act('removeProgram', () => this.bridge.request('relay.removeProgram', {}, SLOW), 'orca-relay removed from this computer.')
   }
 
   async checkRelayUpgrade(): Promise<void> {
-    const bot = this.bot
-    if (!bot || this.state.busy) return
+    const relay = this.relay
+    if (!relay || this.state.busy) return
     this.set({ busy: 'checkUpgrade', toast: null })
     try {
-      const offer = await this.bridge.request('relay.checkUpgrade', { botId: bot.id }) as State['relayUpgrade']
-      if (this.bot?.id !== bot.id) return
+      const offer = await this.bridge.request('relay.checkUpgrade', { relay: relay.key }) as State['relayUpgrade']
+      if (this.relay?.key !== relay.key) return
       if (offer) this.set({ relayUpgrade: offer })
       else this.toast('info', 'No compatible verified release is published for this computer yet.')
     } catch (err) {
-      if (this.bot?.id === bot.id) this.toast('danger', message(err))
+      if (this.relay?.key === relay.key) this.toast('danger', message(err))
     } finally {
-      if (this.bot?.id === bot.id) this.set({ busy: null })
+      this.set({ busy: null })
     }
   }
 
   async upgradeRelay(): Promise<void> {
-    const bot = this.bot
+    const relay = this.relay
     const offer = this.state.relayUpgrade
-    if (!bot || !offer || this.state.busy) return
+    if (!relay || !offer || this.state.busy) return
     this.set({ relayUpgrade: null })
-    await this.act('upgrade', () => this.bridge.request('relay.upgrade', { botId: bot.id, ...offer }, SLOW),
-      `${bot.name}’s relay is running on v${offer.version}.`)
+    await this.act('upgrade', () => this.bridge.request('relay.upgrade', { relay: relay.key, ...offer }, SLOW),
+      `The relay is running on v${offer.version}.`)
   }
 
   get canSelectLocalBuild(): boolean {
@@ -339,33 +423,33 @@ export class Store {
   }
 
   async reviewLocalBuild(): Promise<void> {
-    const bot = this.bot
-    if (!bot || this.state.busy || !this.canSelectLocalBuild || !this.state.localBuildPath.trim()) return
+    const relay = this.relay
+    if (!relay || this.state.busy || !this.canSelectLocalBuild || !this.state.localBuildPath.trim()) return
     this.set({ busy: 'reviewLocalBuild', toast: null, trustLocalBuild: false })
     try {
-      const offer = await this.bridge.request('relay.reviewLocalBuild', { botId: bot.id, path: this.state.localBuildPath }) as LocalRelayBuild
-      if (this.bot?.id === bot.id) this.set({ localBuild: offer })
+      const offer = await this.bridge.request('relay.reviewLocalBuild', { relay: relay.key, path: this.state.localBuildPath }) as LocalRelayBuild
+      if (this.relay?.key === relay.key) this.set({ localBuild: offer })
     } catch (err) {
-      if (this.bot?.id === bot.id) this.toast('danger', message(err))
+      if (this.relay?.key === relay.key) this.toast('danger', message(err))
     } finally {
-      if (this.bot?.id === bot.id) this.set({ busy: null })
+      this.set({ busy: null })
     }
   }
 
   /** The system's file dialog for the build, then the same review (path and SHA-256). */
   async chooseLocalBuild(): Promise<void> {
-    const bot = this.bot
-    if (!bot || this.state.busy || !this.canSelectLocalBuild) return
+    const relay = this.relay
+    if (!relay || this.state.busy || !this.canSelectLocalBuild) return
     this.set({ busy: 'chooseLocalBuild', toast: null })
     let picked: { path: string | null; supported: boolean } | null = null
     try {
-      picked = await this.bridge.request('relay.pickLocalBuild', { botId: bot.id }, SLOW) as { path: string | null; supported: boolean }
+      picked = await this.bridge.request('relay.pickLocalBuild', { relay: relay.key }, SLOW) as { path: string | null; supported: boolean }
     } catch (err) {
-      if (this.bot?.id === bot.id) this.toast('danger', message(err))
+      if (this.relay?.key === relay.key) this.toast('danger', message(err))
     } finally {
-      if (this.bot?.id === bot.id) this.set({ busy: null })
+      this.set({ busy: null })
     }
-    if (!picked || this.bot?.id !== bot.id) return
+    if (!picked || this.relay?.key !== relay.key) return
     if (!picked.supported) {
       this.toast('info', 'This computer has no file dialog Orca can open. Paste the path instead.')
       return
@@ -376,13 +460,13 @@ export class Store {
   }
 
   async useLocalBuild(): Promise<void> {
-    const bot = this.bot
+    const relay = this.relay
     const offer = this.state.localBuild
-    if (!bot || !offer || !this.state.trustLocalBuild || this.state.busy || !this.canSelectLocalBuild) return
+    if (!relay || !offer || !this.state.trustLocalBuild || this.state.busy || !this.canSelectLocalBuild) return
     this.set({ localBuild: null, trustLocalBuild: false })
     await this.act('upgrade', () => this.bridge.request('relay.useLocalBuild', {
-      botId: bot.id, reviewId: offer.reviewId, trusted: true
-    }, SLOW), `${bot.name}’s relay is running on the selected build.`)
+      relay: relay.key, reviewId: offer.reviewId, trusted: true
+    }, SLOW), `The relay is running on the selected build.`)
   }
 
   create(): Promise<boolean> {
@@ -414,68 +498,81 @@ export class Store {
   }
 
   unlink(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act('unlink', () => this.bridge.request('relay.unlink', { botId: bot.id }, SLOW), 'Relay unlinked.')
+    const relay = this.relay
+    if (!relay) return Promise.resolve(false)
+    return this.act('unlink', () => this.bridge.request('relay.unlink', { relay: relay.key }, SLOW), 'Relay unlinked.')
   }
 
   start(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act('start', () => this.bridge.request('relay.start', { botId: bot.id }, SLOW), 'Relay started.')
+    const relay = this.relay
+    if (!relay) return Promise.resolve(false)
+    return this.act('start', () => this.bridge.request('relay.start', { relay: relay.key }, SLOW), 'Relay started.')
   }
 
   stop(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act('stop', () => this.bridge.request('relay.stop', { botId: bot.id }, SLOW), 'Relay stopped.')
+    const relay = this.relay
+    if (!relay) return Promise.resolve(false)
+    return this.act('stop', () => this.bridge.request('relay.stop', { relay: relay.key }, SLOW), 'Relay stopped.')
   }
 
   setMode(mode: RelayMode): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
+    const relay = this.relay
+    if (!relay) return Promise.resolve(false)
     return this.act(
       `mode:${mode}`,
-      () => this.bridge.request('relay.setMode', { botId: bot.id, mode }, SLOW),
+      () => this.bridge.request('relay.setMode', { relay: relay.key, mode }, SLOW),
       mode === 'service' ? 'The relay now runs at logon.' : 'The relay now runs inside Orca.'
     )
   }
 
   /** Removes the logon service a failed switch left behind. */
   removeLeftService(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act('leftService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'orca' }, SLOW), 'The logon service was removed.')
+    const relay = this.relay
+    if (!relay) return Promise.resolve(false)
+    return this.act('leftService', () => this.bridge.request('relay.setMode', { relay: relay.key, mode: 'orca' }, SLOW), 'The logon service was removed.')
   }
 
   /** Registers the logon service of a relay that runs without one. */
   registerService(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act('registerService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'service' }, SLOW), 'The relay starts at logon now.')
+    const relay = this.relay
+    if (!relay) return Promise.resolve(false)
+    return this.act('registerService', () => this.bridge.request('relay.setMode', { relay: relay.key, mode: 'service' }, SLOW), 'The relay starts at logon now.')
   }
 
   // --- Channels -----------------------------------------------------------------------------
 
-  private save(key: string, edit: Omit<ConnectorEdit, 'botId'>, done: string): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act(key, () => this.bridge.request('relay.saveConnector', { botId: bot.id, ...edit }, EDIT), done)
+  /** Adds a connection to a relay. */
+  private addTo(relay: string, key: string, edit: Omit<ConnectorEdit, 'relay'>, done: string): Promise<boolean> {
+    return this.act(key, () => this.bridge.request('relay.saveConnector', { relay, ...edit }, EDIT), done, relay)
   }
 
-  draft(c: Connector): Draft {
-    return this.state.drafts[c.id] ?? emptyDraft()
+  /** Changes a connection, once what saves by itself there has arrived: it is then as shown. */
+  private async save(key: string, c: Connection, edit: Omit<ConnectorEdit, 'relay' | 'id' | 'seen'>, done: string): Promise<boolean> {
+    await this.settled.get(keyOf(c))
+    return this.act(key, () => this.bridge.request('relay.saveConnector', { ...this.named(c), ...edit }, EDIT), done, c.relay)
+  }
+
+  /** The connection in a request: its relay, its ID and what the panel shows of it now. */
+  private named(c: Connection): { relay: string; id: string; seen: string } {
+    return { relay: c.relay, id: c.id, seen: seenOf(this.connector(keyOf(c)) ?? c) }
+  }
+
+  draft(c: Connection): Draft {
+    return this.state.drafts[keyOf(c)] ?? emptyDraft()
   }
 
   /** What is being typed for a connector (nothing is saved). */
-  type(c: Connector, patch: Partial<Pick<Draft, 'personInput' | 'personError' | 'groupInput' | 'groupError'>>): void {
-    this.set({ drafts: { ...this.state.drafts, [c.id]: { ...this.draft(c), ...patch } } })
+  type(c: Connection, patch: Partial<Pick<Draft, 'personInput' | 'personError' | 'groupInput' | 'groupError'>>): void {
+    this.set({ drafts: { ...this.state.drafts, [keyOf(c)]: { ...this.draft(c), ...patch } } })
   }
 
   /** Changes people or groups, and saves at once. */
-  private change(c: Connector, part: SavePart, patch: Partial<Draft>): Promise<boolean> {
-    this.set({ drafts: { ...this.state.drafts, [c.id]: { ...this.draft(c), ...patch } } })
-    return this.saveDraft(c.id, part)
+  private change(c: Connection, part: SavePart, patch: Partial<Draft>): Promise<boolean> {
+    const key = keyOf(c)
+    this.set({ drafts: { ...this.state.drafts, [key]: { ...this.draft(c), ...patch } } })
+    const saved = this.saveDraft(key, part)
+    if (!this.settled.has(key)) this.settled.set(key, saved.finally(() => this.settled.delete(key)))
+    return saved
   }
 
   private mark(id: string, part: SavePart, state: SaveState): void {
@@ -488,59 +585,54 @@ export class Store {
   }
 
   /**
-   * Sends what changed on a connector. One save at a time per connector: what changes meanwhile
-   * goes in the next one. A save belongs to the bot it was made for, also when another bot is
-   * selected before it ends.
+   * Sends what changed on a connection. One save at a time for each: what changes meanwhile goes in
+   * the next one, whatever the panel shows by then.
    */
-  private async saveDraft(id: string, part: SavePart): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return false
-    const key = `${bot.id}:${id}`
-    this.mark(id, part, 'saving')
+  private async saveDraft(key: string, part: SavePart): Promise<boolean> {
+    this.mark(key, part, 'saving')
     if (this.saving.has(key)) return true
-    this.saving.set(key, this.state.drafts[id] ?? emptyDraft())
+    this.saving.set(key, this.state.drafts[key] ?? emptyDraft())
     const parts = new Set<SavePart>([part])
     let ok = true
     try {
       for (;;) {
-        const c = this.connector(id)
-        const sent = this.state.drafts[id]
-        const edit = c && sent && this.bot?.id === bot.id ? changes(c, sent) : {}
+        const c = this.connector(key)
+        const sent = this.state.drafts[key]
+        const edit = c && sent ? changes(c, sent) : {}
         if (!c || !sent || Object.keys(edit).length === 0) break
         this.saving.set(key, sent)
         if (edit.addAllowed || edit.removeAllowed) parts.add('people')
-        if (edit.addGroups || edit.removeGroups || edit.groups || edit.groupSenders) parts.add('groups')
-        const saved = await this.quietly(bot, () => this.bridge.request('relay.saveConnector', { botId: bot.id, id, ...edit }, EDIT))
+        if (edit.addGroups || edit.removeGroups || edit.groups || edit.groupSenders || edit.routes) parts.add('groups')
+        if (edit.bot !== undefined) parts.add('bots')
+        const saved = await this.quietly(() => this.bridge.request('relay.saveConnector', { ...this.named(c), ...edit }, EDIT))
         ok &&= saved
-        if (this.bot?.id !== bot.id) return ok
         // Saved, or refused: either way the relay's own answer is what shows now.
-        const now = this.state.drafts[id]
-        if (now) this.set({ drafts: { ...this.state.drafts, [id]: without(now, sent) } })
+        const now = this.state.drafts[key]
+        if (now) this.set({ drafts: { ...this.state.drafts, [key]: without(now, sent) } })
       }
-      const left = this.state.drafts[id]
-      if (left && this.bot?.id === bot.id) {
-        // Without the connector to compare with, a change still waiting could not be sent.
-        if (ok && !this.connector(id) && hasChanges(left)) {
+      const left = this.state.drafts[key]
+      if (left) {
+        // Without the connection to compare with, a change still waiting could not be sent.
+        if (ok && !this.connector(key) && hasChanges(left)) {
           ok = false
-          this.toast('danger', 'The last change was not saved: the relay did not show its channels.')
+          this.toast('danger', 'The last change was not saved: the relay did not show its connections.')
         }
         // What is left says what the relay already has; only typed text stays.
         const { personInput, personError, groupInput, groupError } = left
-        this.set({ drafts: { ...this.state.drafts, [id]: { ...emptyDraft(), personInput, personError, groupInput, groupError } } })
+        this.set({ drafts: { ...this.state.drafts, [key]: { ...emptyDraft(), personInput, personError, groupInput, groupError } } })
       }
     } finally {
       this.saving.delete(key)
     }
-    if (this.bot?.id === bot.id) for (const p of parts) this.mark(id, p, ok ? 'saved' : 'error')
+    for (const p of parts) this.mark(key, p, ok ? 'saved' : 'error')
     return ok
   }
 
   /** Runs a save that leaves the rest of the panel usable; an error shows as a message. */
-  private async quietly(bot: Bot, work: () => Promise<unknown>): Promise<boolean> {
+  private async quietly(work: () => Promise<unknown>): Promise<boolean> {
     const mine = ++this.request
     try {
       const next = (await work()) as View
-      if (this.bot?.id !== bot.id) return true
       // Something newer was asked meanwhile, maybe before this was saved: ask again. The answer
       // shows until then, so what comes next is never compared with a view from before the save.
       if (mine === this.request) this.show(next, mine)
@@ -550,13 +642,15 @@ export class Store {
       }
       return true
     } catch (err) {
-      this.toast('danger', this.bot?.id === bot.id ? message(err) : `A change for ${bot.name} was not saved: ${message(err)}`)
+      this.toast('danger', message(err))
+      // It may have been refused because the connection changed: show how it is now.
+      await this.refresh()
       return false
     }
   }
 
   /** Allows the typed person (or several, pasted), checked first. */
-  addPerson(c: Connector): Promise<boolean> {
+  addPerson(c: Connection): Promise<boolean> {
     const d = this.draft(c)
     const people = { ...d.people }
     const entries = d.personInput.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
@@ -572,52 +666,95 @@ export class Store {
     return this.change(c, 'people', { people, personInput: '', personError: null })
   }
 
-  removePerson(c: Connector, value: string): Promise<boolean> {
+  removePerson(c: Connection, value: string): Promise<boolean> {
     return this.change(c, 'people', { people: { ...this.draft(c).people, [value]: false } })
   }
 
-  addGroup(c: Connector): Promise<boolean> {
+  addGroup(c: Connection): Promise<boolean> {
     const d = this.draft(c)
     const r = c.custom?.groupIds ? checkPerson(c.channel, d.groupInput, c.custom.groupIds) : checkGroup(c.channel, d.groupInput)
     if ('error' in r) {
       this.type(c, { groupError: r.error })
       return Promise.resolve(false)
     }
+    if (c.routes) {
+      this.type(c, { groupInput: '', groupError: null })
+      return this.setRoutes(c, [r.value], { bot: d.bot ?? c.bot ?? '' })
+    }
     return this.change(c, 'groups', { groups: { ...d.groups, [r.value]: true }, groupInput: '', groupError: null })
   }
 
-  toggleGroup(c: Connector, id: string, on: boolean): Promise<boolean> {
+  toggleGroup(c: Connection, id: string, on: boolean): Promise<boolean> {
     return this.change(c, 'groups', { groups: { ...this.draft(c).groups, [id]: on } })
   }
 
-  setGroupMode(c: Connector, groupMode: Draft['groupMode']): Promise<boolean> {
+  setGroupMode(c: Connection, groupMode: Draft['groupMode']): Promise<boolean> {
     return this.change(c, 'groups', { groupMode })
   }
 
-  setAnyone(c: Connector, anyone: boolean): Promise<boolean> {
+  setAnyone(c: Connection, anyone: boolean): Promise<boolean> {
     return this.change(c, 'groups', { anyone })
   }
 
+  // --- Who answers (a relay for several bots) -------------------------------------------------
+
+  /** Changes groups of a connection, and saves at once. */
+  setRoutes(c: Connection, ids: string[], edit: Omit<RouteEdit, 'id'>, bot?: string): Promise<boolean> {
+    const d = this.draft(c)
+    const routes = { ...d.routes }
+    for (const id of ids) {
+      const now = shownRoutes(c, d).find((r) => r.id === id)
+      const whole = !now || now.closed
+      // A new entry, or one to be written anew, says everything.
+      const base = whole ? { bot: now?.bot ?? c.bot ?? '', read: now?.read ?? 'mentions', senders: now?.senders ?? 'allowed' } : {}
+      routes[id] = edit.remove ? { remove: true } : { ...base, ...(routes[id]?.remove ? {} : routes[id]), ...edit }
+    }
+    return this.change(c, bot === undefined ? 'groups' : 'bots', { routes, ...(bot === undefined ? {} : { bot }) })
+  }
+
+  /** Another bot for the private chats. With one bot answering, its groups go along. */
+  setBot(c: Connection, bot: string, along: boolean): Promise<boolean> {
+    const d = this.draft(c)
+    const before = d.bot ?? c.bot ?? ''
+    const ids = along && before ? shownRoutes(c, d).filter((r) => r.bot === before && !r.closed).map((r) => r.id) : []
+    return this.setRoutes(c, ids, { bot }, bot)
+  }
+
+  /** One bot for everything: asks first when groups of another bot change hands. */
+  oneBot(c: Connection): void {
+    const key = keyOf(c)
+    const d = this.draft(c)
+    const bot = d.bot ?? c.bot ?? ''
+    const groups = shownRoutes(c, d).flatMap((r) => (r.bot !== null && r.bot !== bot ? [{ id: r.id, from: r.bot }] : []))
+    if (groups.length) this.set({ confirmOne: { key, bot, groups } })
+    else this.set({ several: { ...this.state.several, [key]: false } })
+  }
+
+  async takeOver(): Promise<boolean> {
+    const asked = this.state.confirmOne
+    const c = asked && this.connector(asked.key)
+    if (!asked || !c) return false
+    this.set({ confirmOne: null, several: { ...this.state.several, [asked.key]: false } })
+    return this.setRoutes(c, asked.groups.map((g) => g.id), { bot: asked.bot })
+  }
+
   /** Saves one of a connector's own settings; what is wrong with it, or null once it is saved. */
-  async saveSetting(c: Connector, setting: ConnectorSetting, raw: string | boolean): Promise<string | null> {
-    const bot = this.bot
-    if (!bot) return null
+  async saveSetting(c: Connection, setting: ConnectorSetting, raw: string | boolean): Promise<string | null> {
     const checked = typeof raw === 'boolean' ? { value: raw } : settingValue(setting, raw)
     if ('error' in checked) return checked.error
-    this.mark(c.id, 'settings', 'saving')
+    this.mark(keyOf(c), 'settings', 'saving')
     const settings = { [setting.key]: checked.value }
-    const ok = await this.quietly(bot, () => this.bridge.request('relay.saveConnector', { botId: bot.id, id: c.id, settings }, EDIT))
-    if (this.bot?.id === bot.id) this.mark(c.id, 'settings', ok ? 'saved' : 'error')
+    const ok = await this.quietly(() => this.bridge.request('relay.saveConnector', { ...this.named(c), settings }, EDIT))
+    this.mark(keyOf(c), 'settings', ok ? 'saved' : 'error')
     return ok ? null : 'Not saved.'
   }
 
   /** The system's dialog for a folder or a file; null when cancelled or there is none. */
-  async pickPath(kind: 'folder' | 'program'): Promise<string | null> {
-    const bot = this.bot
-    if (!bot) return null
-    const r = await this.run('pick', () => this.bridge.request('relay.pickConnectorPath', { botId: bot.id, kind }, SLOW)) as
+  async pickPath(kind: 'folder' | 'program', relay = this.target?.relay.key): Promise<string | null> {
+    if (!relay) return null
+    const r = await this.run('pick', () => this.bridge.request('relay.pickConnectorPath', { relay, kind }, SLOW)) as
       { path: string | null; supported: boolean } | null
-    if (!r || this.bot?.id !== bot.id) return null
+    if (!r) return null
     if (!r.supported) {
       this.adding({ typed: true })
       this.toast('info', 'This computer has no file dialog Orca can open. Type the path instead.')
@@ -625,18 +762,20 @@ export class Store {
     return r.path
   }
 
-  setEnabled(c: Connector, enabled: boolean): Promise<boolean> {
-    return this.save(`enable:${c.id}`, { id: c.id, enabled }, `${titleOf(c)} turned ${enabled ? 'on' : 'off'}.`)
+  setEnabled(c: Connection, enabled: boolean): Promise<boolean> {
+    return this.save(`enable:${c.id}`, c, { enabled }, `${titleOf(c)} turned ${enabled ? 'on' : 'off'}.`)
   }
 
-  remove(c: Connector): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act(
+  async remove(c: Connection): Promise<boolean> {
+    await this.settled.get(keyOf(c))
+    const ok = await this.act(
       `remove:${c.id}`,
-      () => this.bridge.request('relay.removeConnector', { botId: bot.id, id: c.id }, EDIT),
-      `${titleOf(c)} removed.`
+      () => this.bridge.request('relay.removeConnector', this.named(c), EDIT),
+      `${titleOf(c)} removed.`,
+      c.relay
     )
+    if (ok && this.state.open === keyOf(c)) this.set({ open: null })
+    return ok
   }
 
   /** Checks a Telegram token with Telegram; `for` names the connector being replaced, or `new`. */
@@ -662,42 +801,53 @@ export class Store {
     }
   }
 
+  /** Starts adding a connection. */
+  startAdding(add: State['add']): void {
+    this.stopAdding()
+    this.set({ add, open: null, tgToken: '', tgReplace: null, tgCheck: { status: 'idle', text: '' } })
+  }
+
+  /** What every new connection has, and whose it is in a relay for several bots. */
+  private fresh(target: NonNullable<Store['target']>) {
+    return { allowed: [], enabled: true, autoLeave: true, ...(target.relay.shared ? { bot: target.bot } : {}) }
+  }
+
+  /** Adds a connection and opens its page. */
+  private async addNew(target: NonNullable<Store['target']>, key: string, edit: Omit<ConnectorEdit, 'relay'>, done: string): Promise<boolean> {
+    const relay = target.relay.key
+    const ok = await this.addTo(relay, key, { ...edit, ...this.fresh(target) }, done)
+    if (ok) this.set({ add: null, addBot: null, open: keyOf({ relay, id: edit.id }) })
+    return ok
+  }
+
   async addTelegram(): Promise<boolean> {
-    const v = this.state.view
-    if (v?.focus !== 'bot' || !v.link || !v.relay) return false
+    const target = this.target
+    if (!target?.relay.relay) return false
     const token = this.state.tgToken.trim()
-    const ok = await this.save(
-      'add:telegram',
-      { id: newId('telegram', v.relay.connectors), preset: 'telegram', token, allowed: [], enabled: true, autoLeave: true },
-      'Telegram connected. Now add who may talk to the bot.'
-    )
+    const id = newId('telegram', target.relay.relay.connectors)
+    const ok = await this.addNew(target, 'add:telegram', { id, preset: 'telegram', token }, 'Telegram connected. Now add who may talk to the bot.')
     if (ok) this.set({ tgToken: '', tgCheck: { status: 'idle', text: '' } })
     return ok
   }
 
-  async replaceToken(c: Connector): Promise<boolean> {
+  async replaceToken(c: Connection): Promise<boolean> {
     const token = this.state.tgToken.trim()
-    const ok = await this.save(`token:${c.id}`, { id: c.id, token }, 'Bot token replaced.')
+    const ok = await this.save(`token:${c.id}`, c, { token }, 'Bot token replaced.')
     if (ok) this.set({ tgToken: '', tgReplace: null, tgCheck: { status: 'idle', text: '' } })
     return ok
   }
 
-  addWhatsApp(): Promise<boolean> {
-    const v = this.state.view
-    if (v?.focus !== 'bot' || !v.link || !v.relay) return Promise.resolve(false)
-    return this.save(
-      'add:whatsapp',
-      { id: newId('whatsapp', v.relay.connectors), preset: this.state.waPreset, allowed: [], enabled: true, autoLeave: true },
-      'WhatsApp added. Scan the QR code to link the phone.'
-    )
+  async addWhatsApp(): Promise<boolean> {
+    const target = this.target
+    if (!target?.relay.relay) return false
+    const id = newId('whatsapp', target.relay.relay.connectors)
+    return this.addNew(target, 'add:whatsapp', { id, preset: this.state.waPreset }, 'WhatsApp added. Scan the QR code to link the phone.')
   }
 
-  async loadPairing(id: string): Promise<void> {
-    const bot = this.bot
-    if (!bot) return
+  async loadPairing(c: Connection): Promise<void> {
     try {
-      const p = (await this.bridge.request('relay.pairing', { botId: bot.id, id })) as Pairing
-      this.set({ pairing: { ...this.state.pairing, [id]: p } })
+      const p = (await this.bridge.request('relay.pairing', { relay: c.relay, id: c.id })) as Pairing
+      this.set({ pairing: { ...this.state.pairing, [keyOf(c)]: p } })
     } catch {
       // The next poll tries again; the connector's own state still shows.
     }
@@ -721,14 +871,13 @@ export class Store {
   }
 
   /** Reads what a folder or program would run. Nothing runs. */
-  async review(path: string, args = '', again: string | null = null): Promise<boolean> {
-    const bot = this.bot
-    if (!bot || !path.trim()) return false
-    const input = { botId: bot.id, path: path.trim(), args: splitCommand(args) }
+  async review(path: string, args = '', again: string | null = null, relay = this.target?.relay.key): Promise<boolean> {
+    if (!relay || !path.trim()) return false
+    const input = { relay, path: path.trim(), args: splitCommand(args) }
     const r = await this.run('review', () => this.bridge.request('relay.reviewConnector', input, EDIT)) as ReviewAnswer | null
-    if (!r || this.bot?.id !== bot.id) return false
+    if (!r) return false
     const { typed } = this.state.adding
-    const base = { ...ADDING, typed, path, args, again }
+    const base = { ...ADDING, relay, typed, path, args, again }
     if ('problem' in r) {
       this.set({ adding: { ...base, problem: r.problem } })
       return false
@@ -738,31 +887,30 @@ export class Store {
   }
 
   /** Looks again at a connector that changed since it was approved. */
-  reviewAgain(c: Connector): Promise<boolean> {
+  reviewAgain(c: Connection): Promise<boolean> {
     const [program = '', ...args] = c.custom?.command ?? []
     const folder = c.custom?.folder
-    return folder ? this.review(folder, '', c.id) : this.review(program, commandText(args), c.id)
+    return folder ? this.review(folder, '', keyOf(c), c.relay) : this.review(program, commandText(args), keyOf(c), c.relay)
   }
 
   /** Installs the dependencies or checks the connector, until it ends; true when it worked. */
   async runJob(kind: Job['kind']): Promise<boolean> {
-    const bot = this.bot
-    const { review } = this.state.adding
-    if (!bot || !review || !this.state.adding.trusted || this.state.adding.job?.state === 'running') return false
-    // The owner may close the review, or select another bot, while it runs.
-    const current = () => this.bot?.id === bot.id && this.state.adding.review?.digest === review.digest
+    const { review, relay } = this.state.adding
+    if (!review || !this.state.adding.trusted || this.state.adding.job?.state === 'running') return false
+    // The owner may close the review while it runs.
+    const current = () => this.state.adding.review?.digest === review.digest
     this.adding({ problem: null })
     let job: Job | null = null
     try {
-      job = (await this.bridge.request('relay.startConnectorJob', { botId: bot.id, kind, review: review.digest }, EDIT)) as Job
+      job = (await this.bridge.request('relay.startConnectorJob', { relay, kind, review: review.digest }, EDIT)) as Job
       while (current()) {
         this.adding({ job })
         if (job.state !== 'running') break
         await this.wait(600)
-        job = (await this.bridge.request('relay.connectorJob', { botId: bot.id, id: job.id }, EDIT)) as Job
+        job = (await this.bridge.request('relay.connectorJob', { relay, id: job.id }, EDIT)) as Job
       }
       if (!current()) {
-        if (job.state === 'running') await this.bridge.request('relay.cancelConnectorJob', { botId: bot.id, id: job.id }, EDIT)
+        if (job.state === 'running') await this.bridge.request('relay.cancelConnectorJob', { relay, id: job.id }, EDIT)
         return false
       }
     } catch (err) {
@@ -777,41 +925,49 @@ export class Store {
   }
 
   async cancelJob(): Promise<void> {
-    const bot = this.bot
-    const { job } = this.state.adding
-    if (!bot || job?.state !== 'running') return
-    await this.bridge.request('relay.cancelConnectorJob', { botId: bot.id, id: job.id }, EDIT).catch(() => undefined)
+    const { job, relay } = this.state.adding
+    if (job?.state !== 'running') return
+    await this.bridge.request('relay.cancelConnectorJob', { relay, id: job.id }, EDIT).catch(() => undefined)
   }
 
   /** Checks the reviewed connector, then connects it. `anyway`: although some checks failed. */
   async connect(anyway = false): Promise<boolean> {
-    const v = this.state.view
     const a = this.state.adding
-    if (v?.focus !== 'bot' || !v.link || !v.relay || !a.review || !a.trusted) return false
+    const again = a.again ? this.connector(a.again) : undefined
+    const target = this.target
+    if (!a.review || !a.trusted || (a.again ? !again : target?.relay.key !== a.relay || !target.relay.relay)) return false
     const channel = a.channel.trim()
-    if (!a.again && checkChannel(channel, v.relay.connectors)) return false
+    if (!a.again && checkChannel(channel, this.sameNames(target!))) return false
     if (!anyway && !(await this.runJob('check'))) return false
-    if (this.bot?.id !== v.bot.id || this.state.adding.review?.digest !== a.review.digest) return false
+    if (this.state.adding.review?.digest !== a.review.digest) return false
     const name = a.review.manifest?.name ?? a.id
-    const ok = await this.save(
-      'connect',
-      a.again
-        ? { id: a.again, review: a.review.digest }
-        : { id: a.id, review: a.review.digest, channel, allowed: [], enabled: true, autoLeave: true },
-      a.again ? `${name} approved.` : `${name} added.`
-    )
+    const review = a.review.digest
+    const ok = again
+      ? await this.save('connect', again, { review }, `${name} approved.`)
+      : await this.addNew(target!, 'connect', { id: a.id, review, channel }, `${name} added.`)
     if (ok) this.set({ adding: ADDING })
     return ok
+  }
+
+  /** The connections a new channel name must differ from: in a relay for several bots, one name per bot. */
+  sameNames({ relay, bot }: NonNullable<Store['target']>): { channel: string }[] {
+    if (!relay.shared) return relay.relay?.connectors ?? []
+    return Object.values(partOf(relay, bot)?.channels ?? {}).map((channel) => ({ channel }))
   }
 
   // --- Settings and webhook -----------------------------------------------------------------
 
   saveSettings(key: string, edit: Omit<SettingsEdit, 'botId'>, done: string, botId = this.bot?.id): Promise<boolean> {
     if (!botId || this.bot?.id !== botId) return Promise.resolve(false)
-    return this.act(key, () => this.bridge.request('relay.saveSettings', { botId, ...edit }, SLOW), done)
+    return this.act(key, () => this.bridge.request('relay.saveSettings', { botId, ...edit }, SLOW), done, relayOfBot(this.state.view?.relays ?? [], botId)?.key)
   }
 
-  /** A panel preference of the selected bot (null when unset or unavailable). */
+  /** The transcription programs and model of a relay. */
+  savePrograms(relay: string, transcription: TranscriptionEdit, done: string): Promise<boolean> {
+    return this.act('transcription', () => this.bridge.request('relay.savePrograms', { relay, transcription }, SLOW), done, relay)
+  }
+
+  /** A panel preference for a bot or a relay (null when unset or unavailable). */
   async pref(name: string, botId: string): Promise<string | null> {
     const value = await this.bridge.prefs?.get(`panel:${name}:${botId}`).catch(() => null)
     return typeof value === 'string' ? value : null
@@ -823,16 +979,13 @@ export class Store {
 
   /** Copies a prompt for an agent; true when it is on the clipboard. */
   async copyAgentPrompt(text: string): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return false
     const ok = (await this.bridge.copy?.(text)) ?? false
-    this.toast(ok ? 'success' : 'danger', ok ? `Prompt copied: paste it into ${bot.name}’s chat or another agent.` : 'Could not copy the prompt.')
+    this.toast(ok ? 'success' : 'danger', ok ? 'Prompt copied: paste it into a bot’s chat or another agent.' : 'Could not copy the prompt.')
     return ok
   }
 
-  transcriptionRequest(name: string, botId: string, input: Record<string, string> = {}): Promise<unknown> {
-    if (this.bot?.id !== botId) return Promise.reject(new Error('Another bot is selected.'))
-    return this.bridge.request(name, { botId, ...input }, SLOW)
+  transcriptionRequest(name: string, relay: string, input: Record<string, string> = {}): Promise<unknown> {
+    return this.bridge.request(name, { relay, ...input }, SLOW)
   }
 
   /** A new URL stays in this panel until the owner chooses how the relay should sign. */
@@ -854,8 +1007,8 @@ export class Store {
     const problem = secretProblem(secret)
     this.set({ secretPaste: secret, secretNote: problem })
     if (!secret || problem) return false
-    const v = this.state.view
-    const configured = v?.focus === 'bot' && !!v.link && !!v.relay?.webhook.configured
+    const v = this.shown
+    const configured = !!v?.link && !!v.relay?.webhook.configured
     if (!this.state.pendingWebhookUrl && (!configured || this.state.replaceUrl)) return true
     return this.activateWebhook(secret)
   }
@@ -921,49 +1074,43 @@ export class Store {
   }
 
   /** A one-time invite for a channel; its link (or code) shows until the panel closes. */
-  async makeInvite(c: Connector): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return false
+  async makeInvite(c: Connection): Promise<boolean> {
     const invite = (await this.run(`invite:${c.id}`, () =>
-      this.bridge.request('relay.invite', { botId: bot.id, id: c.id }, EDIT)
+      this.bridge.request('relay.invite', { relay: c.relay, id: c.id }, EDIT)
     )) as NewInvite | null
     if (!invite) return false
-    this.set({ invites: { ...this.state.invites, [c.id]: invite } })
+    this.set({ invites: { ...this.state.invites, [keyOf(c)]: invite } })
     await this.refresh()
     return true
   }
 
-  revokeInvite(c: Connector, invite: string): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
-    return this.act(`revoke:${invite}`, () => this.bridge.request('relay.revokeInvite', { botId: bot.id, id: c.id, invite }, EDIT), 'Invite revoked.')
+  revokeInvite(c: Connection, invite: string): Promise<boolean> {
+    return this.act(`revoke:${invite}`, () => this.bridge.request('relay.revokeInvite', { relay: c.relay, id: c.id, invite }, EDIT), 'Invite revoked.', c.relay)
   }
 
   /** Lets a request in: a person joins who may talk; a group joins the allowed groups (with
-   *  groups turned on, only when mentioned, if they were off). */
-  allowRequest(c: Connector, r: RequestItem): Promise<boolean> {
+   *  groups turned on, only when mentioned, if they were off). `bot`: who answers in the group. */
+  allowRequest(c: Connection, r: RequestItem, bot = c.bot ?? ''): Promise<boolean> {
     if (r.kind === 'person') {
-      return this.save(`allow:${r.id}`, { id: c.id, addAllowed: [r.id] }, `${r.name ?? r.id} may talk to the bot now.`)
+      return this.save(`allow:${r.id}`, c, { addAllowed: [r.id] }, `${r.name ?? r.id} may talk to the bot now.`)
     }
-    return this.save(
-      `allow:${r.id}`,
-      { id: c.id, addGroups: [r.id], ...(groupsSupported(c) && c.groups.mode === 'off' ? { groups: 'mentions' as const } : {}) },
-      `${r.name ?? 'The group'} is allowed now.`
-    )
+    const group = c.routes
+      ? { routes: [{ id: r.id, bot, read: 'mentions' as const, senders: 'allowed' as const }] }
+      : { addGroups: [r.id], ...(groupsSupported(c) && c.groups.mode === 'off' ? { groups: 'mentions' as const } : {}) }
+    return this.save(`allow:${r.id}`, c, group, `${r.name ?? 'The group'} is allowed now.`)
   }
 
-  markRequest(c: Connector, r: RequestItem, action: 'ignore' | 'unignore' | 'forget'): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return Promise.resolve(false)
+  markRequest(c: Connection, r: RequestItem, action: 'ignore' | 'unignore' | 'forget'): Promise<boolean> {
     return this.act(
       `mark:${r.id}`,
-      () => this.bridge.request('relay.markRequest', { botId: bot.id, id: c.id, kind: r.kind, request: r.id, action }, EDIT),
-      action === 'ignore' ? 'Ignored: it stays quiet.' : action === 'unignore' ? 'Back in the requests.' : 'Forgotten.'
+      () => this.bridge.request('relay.markRequest', { relay: c.relay, id: c.id, kind: r.kind, request: r.id, action }, EDIT),
+      action === 'ignore' ? 'Ignored: it stays quiet.' : action === 'unignore' ? 'Back in the requests.' : 'Forgotten.',
+      c.relay
     )
   }
 
-  setAutoLeave(c: Connector, on: boolean): Promise<boolean> {
-    return this.save(`autoleave:${c.id}`, { id: c.id, autoLeave: on }, on ? 'The bot leaves groups you have not allowed.' : 'Auto-leave is off.')
+  setAutoLeave(c: Connection, on: boolean): Promise<boolean> {
+    return this.save(`autoleave:${c.id}`, c, { autoLeave: on }, on ? 'The bot leaves groups you have not allowed.' : 'Auto-leave is off.')
   }
 
   /** Removes the relay the panel set up for this bot (after the owner confirmed). */
@@ -974,14 +1121,14 @@ export class Store {
   /** The relay's webhook as the confirmation names it; undefined when the relay cannot say (it is
    *  stopped, or its webhook is not Orca's): the worker then looks it up. */
   private boundHook(): string | null | undefined {
-    const v = this.state.view
-    const webhook = v?.focus === 'bot' && v.link ? v.relay?.webhook : undefined
+    const webhook: BotPart['webhook'] = this.relay?.relay?.bots[0]?.webhook
     return webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
   }
 
   async removeRelay(): Promise<boolean> {
-    const bot = this.bot
-    if (!bot) return false
+    const row = this.relay
+    if (!row) return false
+    const name = nameOf(this.state.view?.bots ?? [], row.key)
     const { keepWebhook, removeHookId } = this.state
     this.set({ removeError: null })
     let removed = false
@@ -989,27 +1136,24 @@ export class Store {
     await this.act(
       'removeRelay',
       async () => {
-        const next = await this.bridge.request('relay.removeRelay', { botId: bot.id, keepWebhook, expectedHookId: removeHookId }, SLOW) as View & { notice?: string }
+        const next = await this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId }, SLOW) as View & { notice?: string }
         removed = true
         notice = next.notice
         return next
       },
-      `The relay was removed from ${bot.name}.`
+      `The relay was removed from ${name}.`
     )
-    if (this.bot?.id !== bot.id) return removed
     if (removed) {
-      this.set({ confirmRemove: false, tab: 'home' })
-      if (notice) this.set({ toast: { tone: 'info', text: `The relay was removed from ${bot.name}. ${notice}`, at: Date.now(), stays: true } })
+      this.set({ confirmRemove: false, relayKey: null })
+      if (notice) this.set({ toast: { tone: 'info', text: `The relay was removed from ${name}. ${notice}`, at: Date.now(), stays: true } })
       return true
     }
     // The confirmation stays open with the reason, over what the relay looks like now: some steps
     // may be done, and the next press goes on from there.
     this.set({ removeError: this.state.toast?.text ?? null, toast: null })
     await this.refresh()
-    const v = this.state.view
-    if (v?.focus !== 'bot' || v.bot.id !== bot.id) return false
     // Gone after all, such as when only the answer took too long.
-    this.set(v.link?.mode ? { removeHookId: this.boundHook() } : { confirmRemove: false })
+    this.set(this.row(row.key)?.link.mode ? { removeHookId: this.boundHook() } : { confirmRemove: false })
     return false
   }
 

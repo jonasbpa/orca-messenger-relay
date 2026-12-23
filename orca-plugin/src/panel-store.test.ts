@@ -1,44 +1,59 @@
 // The panel's actions against a stand-in worker: what each asks and what the panel then shows.
 import { assert, test } from 'orca/testing'
 import { relayInfo, telegram } from './fake-relay'
-import { shown } from './panel/logic'
+import { keyOf, shown, shownBot, shownRoutes } from './panel/logic'
 import { Store, type State } from './panel/store'
 import { refuseNonJson } from './strict-host'
-import type { Connector, CustomInfo, Job, Review, Setup, View } from './protocol'
+import { seenOf, SHARED, shownRelay } from './shown'
+import type { Connector, CustomInfo, GroupRoute, Job, RelayRow, Review, Setup, View } from './protocol'
 
 const bot = { id: 'bot-1', name: 'Nova' }
 const setup: Setup = { binary: '/bin/orca-relay', binaryVersion: '0.3.0', version: '0.3.0', canInstall: true, candidates: [], own: { folder: '/data/bin', path: '/home/u/.local/bin/orca-relay', installed: true } }
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
-const linked = (connectors: Connector[]): View => ({
-  focus: 'bot',
-  bot,
+const conn = (over: Partial<Connector>) => ({ ...telegram(over), relay: 'bot-1' })
+/** One bot with a relay of its own, selected in Orca. */
+const linked = (connectors: Connector[], who = bot): View => ({ selected: who.id, bots: [who], relays: [rowOf(who, connectors)], setup })
+const rowOf = (who: { id: string; name: string }, connectors: Connector[]): RelayRow => ({
+  key: who.id, shared: false, bots: [who.id],
   link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'service', running: true },
-  relay: relayInfo(connectors),
-  error: null,
-  setup
+  relay: shownRelay({ ...relayInfo(connectors), botName: who.name }, who.id), error: null,
+  program: { binary: setup.binary, binaryVersion: setup.binaryVersion }
 })
+const alone: View = { selected: bot.id, bots: [bot], relays: [], setup }
+const other = { id: 'bot-2', name: 'Lume' }
+/** Two bots in the relay for several. */
+const several = (connectors: Connector[], more: RelayRow[] = []): View => {
+  const parts = [bot, other].map((b) => ({ ...shownRelay(relayInfo(), b.id).bots[0], name: b.name, channels: {} }))
+  const link = { url: 'http://127.0.0.1:7790', kind: 'local' as const, mode: null, running: true }
+  const relay = { ...shownRelay(relayInfo(connectors), ''), bots: parts, problems: [] }
+  return { selected: bot.id, bots: [bot, other], relays: [{ ...rowOf(bot, []), key: SHARED, shared: true, bots: [bot.id, other.id], link, relay }, ...more], setup }
+}
 
 /** A store over a worker that answers from `answers` and records what it was asked. */
 function store(answers: Record<string, (input: never) => unknown>, bridge: { localExecutableSelection?: boolean } = {}) {
   const asked: [string, unknown][] = []
+  /** The connection each request named as it was shown: a value of its own, to keep the rest readable. */
+  const seen: (string | undefined)[] = []
   const s = new Store({
     ...bridge,
     request: async (name, input) => {
       refuseNonJson(input)
-      asked.push([name, input])
+      const { seen: was, ...rest } = (input ?? {}) as { seen?: string }
+      seen.push(was)
+      asked.push([name, input && rest])
       const a = answers[name]
       if (!a) throw new Error(`unexpected ${name}`)
       return a(input as never)
     }
   }, () => new Promise((done) => setImmediate(done)))
-  return { s, asked }
+  return { s, asked, seen }
 }
 
 test('sets a relay up: install, then create in the chosen mode', async () => {
-  let view: View = { focus: 'bot', bot, link: null, setup: { ...setup, binary: null, binaryVersion: null } }
+  let view: View = { ...alone, setup: { ...setup, binary: null, binaryVersion: null } }
   const { s, asked } = store({
     'relay.view': () => view,
-    'relay.install': () => (view = { focus: 'bot', bot, link: null, setup }),
+    'relay.install': () => (view = alone),
     'relay.create': () => linked([])
   })
   await s.refresh()
@@ -47,7 +62,7 @@ test('sets a relay up: install, then create in the chosen mode', async () => {
   s.set({ setupMode: 'orca' })
   assert.ok(await s.create())
   assert.deepEqual(asked.slice(1), [
-    ['relay.install', { botId: 'bot-1' }],
+    ['relay.install', {}],
     ['relay.create', { botId: 'bot-1', mode: 'orca' }]
   ])
   assert.equal(s.state.busy, null)
@@ -64,7 +79,7 @@ test('adds WhatsApp, then people and groups save by themselves; a wrong number i
   })
   await s.refresh()
   assert.ok(await s.addWhatsApp())
-  assert.deepEqual(asked[1], ['relay.saveConnector', { botId: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true, autoLeave: true }])
+  assert.deepEqual(asked[1], ['relay.saveConnector', { relay: 'bot-1', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true, autoLeave: true }])
   const c = s.connector('whatsapp')!
   s.type(c, { personInput: 'not a number' })
   assert.ok(!(await s.addPerson(c)))
@@ -79,10 +94,10 @@ test('adds WhatsApp, then people and groups save by themselves; a wrong number i
   assert.equal(s.state.busy, null, 'the rest of the panel stays usable')
   assert.ok(await first)
   assert.deepEqual(asked.slice(2).filter(([n]) => n === 'relay.saveConnector').map(([, i]) => i), [
-    { botId: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100', '447700900123'] },
-    { botId: 'bot-1', id: 'whatsapp', groups: 'mentions', addGroups: ['1203@g.us'] }
+    { relay: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100', '447700900123'] },
+    { relay: 'bot-1', id: 'whatsapp', groups: 'mentions', addGroups: ['1203@g.us'] }
   ])
-  assert.deepEqual([s.state.saves['whatsapp:people'], s.state.saves['whatsapp:groups']], ['saved', 'saved'])
+  assert.deepEqual([s.state.saves['bot-1/whatsapp:people'], s.state.saves['bot-1/whatsapp:groups']], ['saved', 'saved'])
 })
 
 test('a refused change goes back to what the relay has', async () => {
@@ -94,7 +109,7 @@ test('a refused change goes back to what the relay has', async () => {
   const c = s.connector('whatsapp')!
   assert.ok(!(await s.removePerson(c, '1555010')))
   assert.deepEqual(shown(c, s.draft(c)).allowed, ['1555010'])
-  assert.equal(s.state.saves['whatsapp:people'], 'error')
+  assert.equal(s.state.saves['bot-1/whatsapp:people'], 'error')
   assert.equal(s.state.toast?.text, 'The relay refused: no')
 })
 
@@ -144,13 +159,13 @@ test('an undo made while the first save is on its way is sent, whatever refreshe
     await saving
     const sent = asked.filter(([n]) => n === 'relay.saveConnector').map(([, i]) => i)
     assert.deepEqual(sent, [
-      { botId: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100'] },
-      { botId: 'bot-1', id: 'whatsapp', removeAllowed: ['15550100100'] }
+      { relay: 'bot-1', id: 'whatsapp', addAllowed: ['15550100100'] },
+      { relay: 'bot-1', id: 'whatsapp', removeAllowed: ['15550100100'] }
     ], `refresh answered ${whileSaving ? 'during' : 'after'} the save`)
     assert.deepEqual(allowed, [])
     assert.deepEqual(shown(s.connector('whatsapp')!, s.draft(s.connector('whatsapp')!)).allowed, [])
     assert.deepEqual(s.draft(c).people, {}, 'nothing is left waiting')
-    assert.match(s.state.saves['whatsapp:people'], /^(saved|idle)$/)
+    assert.match(s.state.saves['bot-1/whatsapp:people'], /^(saved|idle)$/)
   }
 })
 
@@ -158,7 +173,7 @@ test('an undo that can no longer be sent is not shown as saved', async () => {
   let answer = () => {}
   const { s } = store({
     'relay.view': () => linked([wa()]),
-    'relay.saveConnector': () => new Promise((done) => { answer = () => done({ ...linked([]), relay: null, error: 'gone' }) })
+    'relay.saveConnector': () => new Promise((done) => { answer = () => done({ ...alone, relays: [{ ...rowOf(bot, []), relay: null, error: 'gone' }] }) })
   })
   await s.refresh()
   const c = s.connector('whatsapp')!
@@ -167,30 +182,125 @@ test('an undo that can no longer be sent is not shown as saved', async () => {
   void s.removePerson(c, '15550100100')
   answer()
   assert.ok(!(await saving))
-  assert.equal(s.state.saves['whatsapp:people'], 'error')
+  assert.equal(s.state.saves['bot-1/whatsapp:people'], 'error')
   assert.match(s.state.toast?.text ?? '', /last change was not saved/)
 })
 
-test('a change belongs to the bot it was made for', async () => {
+test('a change stays with its connection, whichever bot is selected meanwhile', async () => {
   let view = linked([wa()])
   let answer = () => {}
   const { s, asked } = store({
     'relay.view': () => view,
-    'relay.saveConnector': () => new Promise((done) => { answer = () => done(linked([wa()])) })
+    'relay.saveConnector': () => new Promise((done) => { answer = () => done(view) })
   })
   await s.refresh()
   const c = s.connector('whatsapp')!
   const saving = s.setGroupMode(c, 'all')
   void s.setAnyone(c, true)
-  view = { ...linked([wa()]), bot: { id: 'bot-2', name: 'Other' } } as View
+  // Another bot is selected, whose relay has a connection of the same ID.
+  const two = (): View => ({ selected: other.id, bots: [bot, other], relays: [rowOf(bot, [wa()]), rowOf(other, [wa()])], setup })
+  view = two()
   await s.refresh()
-  assert.match(s.state.toast?.text ?? '', /last change for Nova was not saved/)
-  answer()
-  await saving
-  // Nothing of the first bot shows on, or is sent to, the second.
   assert.equal(s.bot?.id, 'bot-2')
-  assert.deepEqual(s.state.saves, {})
-  assert.equal(asked.filter(([n]) => n === 'relay.saveConnector').length, 1)
+  answer()
+  await new Promise((done) => setTimeout(done, 5))
+  answer()
+  assert.ok(await saving)
+  assert.deepEqual(asked.filter(([n]) => n === 'relay.saveConnector').map(([, i]) => (i as { relay: string }).relay), ['bot-1', 'bot-1'])
+  assert.deepEqual(Object.keys(s.state.saves), ['bot-1/whatsapp:groups'])
+})
+
+const group = (id: string, who: string | null, over: Partial<GroupRoute> = {}): GroupRoute => ({ id, bot: who, read: 'mentions', senders: 'allowed', ...over })
+
+test('who answers: one bot takes its groups along, several each have their own', async () => {
+  const c0 = wa({ bot: 'bot-1', routes: [group('a@g.us', 'bot-1'), group('b@g.us', 'bot-2', { read: 'all' }), group('c@g.us', null)] })
+  let view = several([c0])
+  const { s, asked, seen } = store({ 'relay.view': () => view, 'relay.saveConnector': () => view })
+  await s.refresh()
+  const c = s.connector('whatsapp')!
+  const sent = () => asked.filter(([n]) => n === 'relay.saveConnector').at(-1)?.[1]
+  // Only the private chats: no group moves.
+  assert.ok(await s.setBot(c, 'bot-2', false))
+  assert.deepEqual(sent(), { relay: SHARED, id: 'whatsapp', bot: 'bot-2' })
+  assert.equal(seen.at(-1), seenOf(c0), 'the request names the connection as shown')
+  // With one bot, its groups go along; a group nobody answers in stays that way.
+  assert.ok(await s.setBot(c, 'bot-2', true))
+  assert.deepEqual(sent(), { relay: SHARED, id: 'whatsapp', bot: 'bot-2', routes: [{ id: 'a@g.us', bot: 'bot-2' }] })
+  assert.ok(await s.setRoutes(c, ['b@g.us'], { read: 'mentions' }))
+  assert.deepEqual(sent(), { relay: SHARED, id: 'whatsapp', routes: [{ id: 'b@g.us', read: 'mentions' }] })
+  assert.ok(await s.setRoutes(c, ['a@g.us'], { remove: true }))
+  assert.deepEqual(sent(), { relay: SHARED, id: 'whatsapp', routes: [{ id: 'a@g.us', remove: true }] })
+  // A new group says everything.
+  s.type(c, { groupInput: '120363000000000001@g.us' })
+  assert.ok(await s.addGroup(c))
+  assert.deepEqual(sent(), { relay: SHARED, id: 'whatsapp', routes: [group('120363000000000001@g.us', 'bot-1')] })
+  assert.equal(s.draft(c).groupInput, '')
+  // Back to one bot: the groups of the other one are named first, and nothing changes before a yes.
+  const before = asked.length
+  s.oneBot(c)
+  assert.deepEqual(s.state.confirmOne, { key: keyOf(c), bot: 'bot-1', groups: [{ id: 'b@g.us', from: 'bot-2' }] })
+  assert.equal(asked.length, before)
+  assert.ok(await s.takeOver())
+  assert.deepEqual(sent(), { relay: SHARED, id: 'whatsapp', routes: [{ id: 'b@g.us', bot: 'bot-1' }] })
+  assert.equal(s.state.confirmOne, null)
+  // Nothing to hand over: no question.
+  view = several([wa({ bot: 'bot-1', routes: [group('a@g.us', 'bot-1')] })])
+  await s.refresh()
+  s.oneBot(s.connector('whatsapp')!)
+  assert.equal(s.state.confirmOne, null)
+})
+
+test('a closed group is written anew with everything it needs', async () => {
+  const c0 = wa({ bot: 'bot-1', routes: [group('a@g.us', null, { closed: true } as Partial<GroupRoute>)] })
+  const { s, asked } = store({ 'relay.view': () => several([c0]), 'relay.saveConnector': () => several([c0]) })
+  await s.refresh()
+  assert.ok(await s.setRoutes(s.connector('whatsapp')!, ['a@g.us'], { bot: 'bot-1' }))
+  assert.deepEqual(asked.at(-1)?.[1], { relay: SHARED, id: 'whatsapp', routes: [group('a@g.us', 'bot-1')] })
+})
+
+test('what a refused change of bot showed goes back', async () => {
+  const c0 = wa({ bot: 'bot-1', routes: [group('a@g.us', 'bot-1')] })
+  const { s } = store({ 'relay.view': () => several([c0]), 'relay.saveConnector': () => { throw new Error('The connection changed.') } })
+  await s.refresh()
+  const c = s.connector('whatsapp')!
+  const saving = s.setBot(c, 'bot-2', true)
+  assert.equal(shownBot(c, s.draft(c)), 'bot-2')
+  assert.equal(shownRoutes(c, s.draft(c))[0].bot, 'bot-2')
+  assert.ok(!(await saving))
+  assert.equal(shownBot(c, s.draft(c)), 'bot-1')
+  assert.equal(s.state.saves[`${keyOf(c)}:bots`], 'error')
+})
+
+test('a new connection goes to the relay of the bot that answers', async () => {
+  const third = { id: 'bot-3', name: 'Atlas' }
+  const view = several([telegram({ bot: 'bot-1', routes: [] })], [rowOf(third, [])])
+  view.bots.push(third)
+  const { s, asked } = store({ 'relay.view': () => view, 'relay.saveConnector': () => view })
+  await s.refresh()
+  s.startAdding('whatsapp')
+  assert.ok(await s.addWhatsApp())
+  assert.deepEqual(asked.at(-1)?.[1], { relay: SHARED, id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true, autoLeave: true, bot: 'bot-1' })
+  assert.deepEqual([s.state.add, s.state.open], [null, `${SHARED}/whatsapp`])
+  s.set({ addBot: 'bot-3' })
+  assert.ok(await s.addWhatsApp())
+  assert.deepEqual(asked.at(-1)?.[1], { relay: 'bot-3', id: 'whatsapp', preset: 'whatsmeow', allowed: [], enabled: true, autoLeave: true })
+  // The same connection ID in two relays: each has its own key.
+  assert.equal(s.connector('bot-3/telegram'), undefined)
+  assert.equal(s.connector(`${SHARED}/telegram`)?.relay, SHARED)
+})
+
+test('held parts are turned on one by one, and settings go to the bot shown', async () => {
+  const view = several([])
+  const { s, asked } = store({ 'relay.view': () => view, 'relay.turnOn': () => view, 'relay.saveSettings': () => view, 'relay.savePrograms': () => view })
+  await s.refresh()
+  assert.ok(await s.turnOn(SHARED, 'bots', 'bot-2'))
+  assert.deepEqual(asked.at(-1), ['relay.turnOn', { relay: SHARED, kind: 'bots', id: 'bot-2' }])
+  s.openBot('bot-2')
+  assert.equal(s.shown?.link && s.shown.relay?.botName, 'Lume')
+  assert.ok(await s.saveSettings('quiet', { quietMs: 0 }, ''))
+  assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-2', quietMs: 0 }])
+  assert.ok(await s.savePrograms(SHARED, { model: '/m.bin' }, ''))
+  assert.deepEqual(asked.at(-1), ['relay.savePrograms', { relay: SHARED, transcription: { model: '/m.bin' } }])
 })
 
 const SECRET = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw'
@@ -256,7 +366,7 @@ test('a connector of your own: reviewed, trusted, installed, checked, then conne
   })
   await s.refresh()
   await s.chooseConnector('folder')
-  assert.deepEqual(asked.at(-1), ['relay.reviewConnector', { botId: 'bot-1', path: '/c/planes', args: [] }])
+  assert.deepEqual(asked.at(-1), ['relay.reviewConnector', { relay: 'bot-1', path: '/c/planes', args: [] }])
   assert.equal(s.state.adding.channel, 'planes')
   // Nothing runs before the owner trusts it.
   assert.ok(!(await s.runJob('install')))
@@ -269,7 +379,7 @@ test('a connector of your own: reviewed, trusted, installed, checked, then conne
   assert.equal(s.state.adding.problem?.message, 'It stopped.')
   assert.ok(!asked.some(([n]) => n === 'relay.saveConnector'))
   assert.ok(await s.connect())
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'planes', review: 'd1', channel: 'planes', allowed: [], enabled: true, autoLeave: true }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { relay: 'bot-1', id: 'planes', review: 'd1', channel: 'planes', allowed: [], enabled: true, autoLeave: true }])
   assert.equal(s.state.adding.review, null)
 })
 
@@ -294,7 +404,7 @@ test('closing the review stops what it started', async () => {
 
 test('a folder that cannot be used says why; a changed connector is approved again', async () => {
   let answer: unknown = { problem: { code: 'manifest', message: 'orca-connector.json: name: is empty' } }
-  const c = telegram({ id: 'planes', channel: 'planes', preset: null, custom: { command: ['/bin/x', 'a b'], folder: null } as unknown as CustomInfo })
+  const c = conn({ id: 'planes', channel: 'planes', preset: null, custom: { command: ['/bin/x', 'a b'], folder: null } as unknown as CustomInfo })
   const { s, asked } = store({
     'relay.view': () => linked([c]),
     'relay.reviewConnector': () => answer,
@@ -306,21 +416,21 @@ test('a folder that cannot be used says why; a changed connector is approved aga
   assert.match(s.state.adding.problem?.message ?? '', /name: is empty/)
   answer = { review: { ...review, install: null }, suggest: { id: 'planes-2', channel: 'planes-2' }, returning: true }
   assert.ok(await s.reviewAgain(c))
-  assert.deepEqual(asked.at(-1), ['relay.reviewConnector', { botId: 'bot-1', path: '/bin/x', args: ['a b'] }])
+  assert.deepEqual(asked.at(-1), ['relay.reviewConnector', { relay: 'bot-1', path: '/bin/x', args: ['a b'] }])
   s.adding({ trusted: true })
   assert.ok(await s.connect())
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'planes', review: 'd1' }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { relay: 'bot-1', id: 'planes', review: 'd1' }])
 })
 
 test("a connector's own setting saves by itself, checked first", async () => {
-  const c = telegram({ id: 'planes', channel: 'planes', preset: null })
+  const c = conn({ id: 'planes', channel: 'planes', preset: null })
   const { s, asked } = store({ 'relay.view': () => linked([c]), 'relay.saveConnector': () => linked([c]) })
   await s.refresh()
   assert.equal(await s.saveSetting(c, { key: 'n', label: 'N', type: 'number' }, 'x'), 'A number.')
   assert.equal(asked.length, 1)
   assert.equal(await s.saveSetting(c, { key: 'n', label: 'N', type: 'number' }, '7'), null)
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'planes', settings: { n: 7 } }])
-  assert.equal(s.state.saves['planes:settings'], 'saved')
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { relay: 'bot-1', id: 'planes', settings: { n: 7 } }])
+  assert.equal(s.state.saves['bot-1/planes:settings'], 'saved')
 })
 
 test('an error stays on screen; another bot starts clean', async () => {
@@ -332,25 +442,24 @@ test('an error stays on screen; another bot starts clean', async () => {
     }
   })
   await s.refresh()
-  s.set({ tab: 'whatsapp' })
-  s.type(s.connector('whatsapp')!, { personInput: '1555' })
   assert.ok(!(await s.remove(s.connector('whatsapp')!)))
   assert.deepEqual([s.state.toast?.tone, s.state.toast?.text], ['danger', 'The relay refused: busy'])
-  view = { ...linked([]), bot: { id: 'bot-2', name: 'Other' } } as View
+  s.set({ tab: 'bots', replaceUrl: true, asked: true })
+  await s.pasteWebhookUrl('https://hooks.example/abc')
+  view = { ...linked([], other), bots: [bot, other] }
   await s.refresh()
-  assert.equal(s.state.tab, 'home')
-  assert.deepEqual(s.state.drafts, {})
-  assert.equal(s.state.toast, null)
+  assert.equal(s.bot?.id, 'bot-2')
+  assert.deepEqual([s.state.tab, s.state.pendingWebhookUrl, s.state.replaceUrl, s.state.asked], ['bots', null, false, false])
 })
 
-test('a queued transcription edit retains the bot that selected it', async () => {
+test('a queued edit retains the bot that selected it', async () => {
   let view = linked([])
   const { s, asked } = store({ 'relay.view': () => view })
   await s.refresh()
   const botId = s.bot?.id
-  view = { ...linked([]), bot: { id: 'bot-2', name: 'Other' } } as View
+  view = linked([], other)
   await s.refresh()
-  assert.equal(await s.saveSettings('transcription', { transcription: { language: 'pt' } }, '', botId), false)
+  assert.equal(await s.saveSettings('language', { transcription: { language: 'pt' } }, '', botId), false)
   assert.ok(asked.every(([name]) => name === 'relay.view'))
 })
 
@@ -365,7 +474,7 @@ test('a Telegram token is checked before it can be saved', async () => {
   assert.ok(await s.checkTelegram('123456:abc', 'new'))
   assert.deepEqual(s.state.tgCheck, { status: 'ok', text: '@nova_bot (Nova)', for: 'new' })
   assert.ok(await s.addTelegram())
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', preset: 'telegram', token: '123456:abc', allowed: [], enabled: true, autoLeave: true }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { relay: 'bot-1', id: 'telegram', preset: 'telegram', token: '123456:abc', allowed: [], enabled: true, autoLeave: true }])
   assert.equal(s.state.tgToken, '')
 })
 
@@ -410,7 +519,7 @@ test('delivery: a test message, the webhook prompt, and the signing secret Orca 
 
 test('requests: allow a person or a group, ignore; an invite shows once', async () => {
   const req = (kind: 'person' | 'group', id: string) => ({ kind, id, name: 'Ana', firstSeen: 1, lastSeen: 2, count: 1, ignored: false, left: false })
-  const c = telegram({ requests: [req('person', '7'), req('group', '-100')] })
+  const c = conn({ requests: [req('person', '7'), req('group', '-100')] })
   const { s, asked } = store({
     'relay.view': () => linked([c]),
     'relay.saveConnector': () => linked([c]),
@@ -419,13 +528,13 @@ test('requests: allow a person or a group, ignore; an invite shows once', async 
   })
   await s.refresh()
   assert.ok(await s.allowRequest(c, req('person', '7')))
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', addAllowed: ['7'] }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { relay: 'bot-1', id: 'telegram', addAllowed: ['7'] }])
   assert.ok(await s.allowRequest(c, req('group', '-100')))
-  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { botId: 'bot-1', id: 'telegram', addGroups: ['-100'], groups: 'mentions' }])
+  assert.deepEqual(asked.at(-1), ['relay.saveConnector', { relay: 'bot-1', id: 'telegram', addGroups: ['-100'], groups: 'mentions' }])
   assert.ok(await s.markRequest(c, req('person', '7'), 'ignore'))
-  assert.deepEqual(asked.at(-1), ['relay.markRequest', { botId: 'bot-1', id: 'telegram', kind: 'person', request: '7', action: 'ignore' }])
+  assert.deepEqual(asked.at(-1), ['relay.markRequest', { relay: 'bot-1', id: 'telegram', kind: 'person', request: '7', action: 'ignore' }])
   assert.ok(await s.makeInvite(c))
-  assert.equal(s.state.invites.telegram.link, 'https://t.me/nova_bot?start=Abc123Def456')
+  assert.equal(s.state.invites['bot-1/telegram'].link, 'https://t.me/nova_bot?start=Abc123Def456')
 })
 
 test('a local relay build is reviewed, then used only after the owner trusts it', async () => {
@@ -448,16 +557,16 @@ test('a local relay build is reviewed, then used only after the owner trusts it'
   assert.equal(asked.length, 1, 'an empty path is not reviewed')
   s.set({ localBuildPath: offer.path })
   await s.reviewLocalBuild()
-  assert.deepEqual(asked.at(-1), ['relay.reviewLocalBuild', { botId: 'bot-1', path: offer.path }])
+  assert.deepEqual(asked.at(-1), ['relay.reviewLocalBuild', { relay: 'bot-1', path: offer.path }])
   assert.deepEqual(s.state.localBuild, offer)
   await s.useLocalBuild()
   assert.equal(asked.length, 2, 'nothing runs before the owner trusts the build')
   s.set({ trustLocalBuild: true })
   await s.useLocalBuild()
-  assert.deepEqual(asked.at(-1), ['relay.useLocalBuild', { botId: 'bot-1', reviewId: 'review-1', trusted: true }])
+  assert.deepEqual(asked.at(-1), ['relay.useLocalBuild', { relay: 'bot-1', reviewId: 'review-1', trusted: true }])
   assert.equal(s.state.localBuild, null)
   assert.equal(s.state.trustLocalBuild, false)
-  assert.equal(s.state.toast?.text, 'Nova’s relay is running on the selected build.')
+  assert.equal(s.state.toast?.text, 'The relay is running on the selected build.')
 })
 
 test('the transcription prompt for an agent is copied, or the panel says it could not be', async () => {
@@ -474,7 +583,7 @@ test('the transcription prompt for an agent is copied, or the panel says it coul
   await s.refresh()
   assert.ok(await s.copyAgentPrompt('set it up'))
   assert.deepEqual(copied, ['set it up'])
-  assert.equal(s.state.toast?.text, 'Prompt copied: paste it into Nova’s chat or another agent.')
+  assert.equal(s.state.toast?.text, 'Prompt copied: paste it into a bot’s chat or another agent.')
   allow = false
   assert.equal(await s.copyAgentPrompt('again'), false)
   assert.equal(s.state.toast?.tone, 'danger')
@@ -490,7 +599,7 @@ test('Choose opens the system dialog for a local build, then shows the same revi
   }, { localExecutableSelection: true })
   await s.refresh()
   await s.chooseLocalBuild()
-  assert.deepEqual(asked.slice(1), [['relay.pickLocalBuild', { botId: 'bot-1' }], ['relay.reviewLocalBuild', { botId: 'bot-1', path: offer.path }]])
+  assert.deepEqual(asked.slice(1), [['relay.pickLocalBuild', { relay: 'bot-1' }], ['relay.reviewLocalBuild', { relay: 'bot-1', path: offer.path }]])
   assert.equal(s.state.localBuildPath, offer.path)
   assert.deepEqual(s.state.localBuild, offer)
   s.set({ localBuild: null })
@@ -521,28 +630,30 @@ test('panel preferences are kept per bot in the plugin storage', async () => {
 })
 
 test('removes a stopped relay with its webhook, without having to keep it first', async () => {
-  const stopped = { ...linked([]), link: { url: 'http://127.0.0.1:7781', kind: 'local', mode: 'service', running: false }, relay: null } as View
-  const { s, asked } = store({ 'relay.view': () => stopped, 'relay.removeRelay': () => ({ focus: 'bot', bot, link: null, setup }) })
+  const row = rowOf(bot, [])
+  const stopped: View = { ...alone, relays: [{ ...row, link: { ...row.link, running: false }, relay: null }] }
+  const { s, asked } = store({ 'relay.view': () => stopped, 'relay.removeRelay': () => alone })
   await s.refresh()
   s.askRemove()
   assert.equal(s.state.keepWebhook, false)
   assert.ok(await s.removeRelay())
-  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { botId: 'bot-1', keepWebhook: false }])
+  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { relay: 'bot-1', keepWebhook: false }])
   assert.ok(!s.state.confirmRemove)
   assert.equal(s.state.toast?.text, 'The relay was removed from Nova.')
 })
 
 test('a removal that stops halfway keeps the confirmation open with the reason, and the next press goes on', async () => {
-  const running = linked([]) as Extract<View, { relay: unknown }>
-  running.relay!.webhook.orcaHookId = 'wh_A1b2C3d4E5f6G7h8'
+  const running = linked([])
+  const [row] = running.relays
+  row.relay!.bots[0].webhook!.orcaHookId = 'wh_A1b2C3d4E5f6G7h8'
   let view: View = running
   let fail = true
   const { s, asked } = store({
     'relay.view': () => view,
     'relay.removeRelay': () => {
-      if (!fail) return { focus: 'bot', bot, link: null, setup, notice: 'Its webhook was left.' }
+      if (!fail) return { ...alone, notice: 'Its webhook was left.' }
       // It stopped before the step that failed: what the panel knew of the webhook is out of date.
-      view = { ...running, link: { ...running.link, running: false }, relay: null }
+      view = { ...running, relays: [{ ...row, link: { ...row.link, running: false }, relay: null }] }
       throw new Error('Could not delete the relay’s data: in use. Still there: data and settings.')
     }
   })
@@ -576,16 +687,17 @@ test('an error of Orca’s own in passing a message on is said in plain words', 
 })
 
 test('a relay without a bot is removed with no bot selected; a failure keeps the confirmation', async () => {
-  let view: View = { focus: 'none', left: [{ botId: 'bot-9', bot: 'Lyra', why: 'unlisted', mode: 'orca' }] }
+  const none: View = { ...alone, selected: null, bots: [] }
+  let view: View = { ...none, left: [{ botId: 'bot-9', bot: 'Lyra', why: 'unlisted', mode: 'orca' }] }
   let fail = true
   const { s, asked } = store({
     'relay.view': () => view,
     'relay.removeLeft': () => {
       if (fail) {
-        view = { focus: 'none', left: [{ botId: 'bot-9', bot: 'Lyra', why: 'failed', error: 'Still there: data.', mode: 'orca' }] }
+        view = { ...none, left: [{ botId: 'bot-9', bot: 'Lyra', why: 'failed', error: 'Still there: data.', mode: 'orca' }] }
         throw new Error('Still there: data.')
       }
-      return (view = { focus: 'none' })
+      return (view = none)
     }
   })
   await s.refresh()
@@ -627,12 +739,12 @@ test('a logon service left by a failed switch can be removed on its own', async 
   const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
   await s.refresh()
   assert.ok(await s.removeLeftService())
-  assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'orca' }])
+  assert.deepEqual(asked.at(-1), ['relay.setMode', { relay: 'bot-1', mode: 'orca' }])
 })
 
 test('a relay that would not start at logon can be set up to', async () => {
   const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
   await s.refresh()
   assert.ok(await s.registerService())
-  assert.deepEqual(asked.at(-1), ['relay.setMode', { botId: 'bot-1', mode: 'service' }])
+  assert.deepEqual(asked.at(-1), ['relay.setMode', { relay: 'bot-1', mode: 'service' }])
 })

@@ -352,6 +352,30 @@ textarea.input { height: auto; padding: 7px 10px; resize: vertical; }
 .chip-x { all: unset; cursor: pointer; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; color: var(--muted-fg); }
 .chip-x:hover { background: color-mix(in srgb, var(--bad) var(--tint), transparent); color: var(--bad); }
 
+/* A list with selects in it must not cut off their menus. */
+.list:has(.select) { overflow: visible; }
+
+/* Connections, and who answers */
+.back { color: var(--muted-fg); align-self: flex-start; gap: 4px; }
+.back:hover { color: var(--fg); }
+.back .icon { transform: rotate(180deg); }
+.conn-row .grow > strong { overflow-wrap: anywhere; }
+.warn-text { color: var(--warn); }
+.route { cursor: default; flex-wrap: wrap; }
+.route:hover:not(:disabled) { background: none; }
+.route .grow { flex-basis: 140px; }
+.route-picks { display: flex; gap: 6px; flex: 1 1 100%; }
+.route-picks .select { flex: 1 1 0; min-width: 0; }
+.check-row:has(.closed) { flex-wrap: wrap; }
+.closed { flex: 1 1 100%; }
+.note-action { margin-top: 6px; }
+.answer { flex: none; }
+.request:has(.select) { flex-wrap: wrap; }
+.request:has(.select) .grow { flex-basis: 200px; }
+.answer:has(.select) { flex: 1 1 100%; }
+.answer .select { flex: 1; }
+.bot-pick { display: flex; align-items: center; gap: 10px; }
+
 /* Notes */
 .note { display: flex; gap: 8px; padding: 9px 10px; border-radius: var(--radius); font-size: 12px; align-items: flex-start; }
 .note .icon { margin-top: 1px; }

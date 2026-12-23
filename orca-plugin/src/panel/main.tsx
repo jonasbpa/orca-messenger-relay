@@ -1,12 +1,12 @@
 /** @jsxImportSource preact */
-// The Messenger Relay panel, an HTML panel drawn with Preact: follows the bot selected in Orca's
-// left sidebar, sets up its orca-relay and shows the relay's channels in tabs. Styled only from
+// The Messenger Relay panel, an HTML panel drawn with Preact: every connection, bot
+// and relay of this computer in three tabs, starting from the bot selected in Orca. Styled only from
 // Orca's `--orca-*` theme variables, so it follows Orca's light and dark themes. `pnpm build`
 // bundles it into panel/panel.js, the file the manifest's panel loads.
 /*! Bundles Preact, MIT License, Copyright (c) 2015-present Jason Miller: https://github.com/preactjs/preact/blob/main/LICENSE */
 import '../protocol'
 import { render } from 'preact'
-import { connectorsOn } from './logic'
+import { keyOf } from './logic'
 import { Store, type Bridge } from './store'
 import { STYLES } from './styles'
 import { App } from './tabs'
@@ -78,34 +78,32 @@ store.subscribe(() => {
 // "5 min ago" stays true.
 setInterval(() => store.set({ now: Date.now() }), 30000)
 
-/** The connectors of the tab on screen that wait to be linked. */
+/** The connection on screen, while it waits to be linked. */
 const waiting = () => {
-  const { view: v, tab } = store.state
-  if ((tab !== 'whatsapp' && tab !== 'custom') || v?.focus !== 'bot' || !v.link) return []
-  return connectorsOn(v.relay, tab).filter((c) => c.enabled && c.state === 'pairing')
+  const { tab, open } = store.state
+  return tab === 'connections' && open ? store.connections.filter((c) => keyOf(c) === open && c.enabled && c.state === 'pairing') : []
 }
 
-/** While a tab shows a connector waiting to be linked, its QR code or code is fetched every few
+/** While the panel shows a connection waiting to be linked, its QR code or code is fetched every few
  *  seconds (it is renewed). */
 let polling = false
 async function pollPairing(): Promise<void> {
   if (polling || document.visibilityState !== 'visible') return
   polling = true
   try {
-    for (const c of waiting()) await store.loadPairing(c.id)
+    for (const c of waiting()) await store.loadPairing(c)
   } finally {
     polling = false
   }
 }
 setInterval(() => void pollPairing(), 3000)
 store.subscribe(() => {
-  if (waiting().some((c) => !store.state.pairing[c.id])) void pollPairing()
+  if (waiting().some((c) => !store.state.pairing[keyOf(c)])) void pollPairing()
 })
 
-// The Settings tab asks Orca for the bot's webhooks the first time it shows.
+// The Bots tab asks Orca for the bot's webhooks the first time it shows.
 store.subscribe(() => {
-  const v = store.state.view
-  if (store.state.tab === 'settings' && v?.focus === 'bot' && v.link && store.state.hooks.status === 'idle') void store.loadWebhooks()
+  if (store.state.tab === 'bots' && store.shown?.link && store.state.hooks.status === 'idle') void store.loadWebhooks()
 })
 
 orca.on('workspace.changed', () => void store.refresh())

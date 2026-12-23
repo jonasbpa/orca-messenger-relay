@@ -8,7 +8,7 @@ export const ICONS: Record<string, Shape[]> = {
   home: [{ d: 'M3 10.5 12 3l9 7.5' }, { d: 'M5.5 9v11h13V9' }, { d: 'M10 20v-6h4v6' }],
   // A plug.
   custom: [{ d: 'M8.5 3v5M15.5 3v5' }, { d: 'M5.5 8h13v3.5a6.5 6.5 0 0 1-13 0z' }, { d: 'M12 18v3.5' }],
-  // The Service tab: a server.
+  // A server: one relay on the Relay tab.
   service: [{ d: 'M4 4h16v6H4zM4 14h16v6H4z' }, { d: 'M8 7h.01M8 17h.01' }],
   // The relay (the plugin's own icon): Lucide "waypoints" (ISC License, see THIRD_PARTY_NOTICES.md).
   relay: [

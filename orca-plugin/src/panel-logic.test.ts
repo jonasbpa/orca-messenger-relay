@@ -1,16 +1,16 @@
-// The panel's pure rules: which tab a connector is on, input checks, the webhook fields.
+// The panel's pure rules: what kind a connection is, input checks, the webhook fields.
 import { assert, test } from 'orca/testing'
 import { telegram } from './fake-relay'
-import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkChannel, checkGroup, checkPerson, checklist, commandText, emptyDraft, health, missingSetting, newId, settingValue, shown, splitCommand, tabOf, titleOf, unwatched, without } from './panel/logic'
+import { problemText, secretProblem, takeSecret, webhookUrl, changes, checkChannel, checkGroup, checkPerson, commandText, emptyDraft, health, missingSetting, newId, settingValue, shown, splitCommand, kindOf, titleOf, unwatched, without } from './panel/logic'
 import type { Connector } from './protocol'
 
 const wa = (over: Partial<Connector> = {}): Connector => ({ ...telegram({ id: 'whatsapp', channel: 'whatsapp', preset: 'whatsmeow', allowed: [] }), ...over })
 
-test('connectors land on their tab: the presets by channel, the rest under Custom', () => {
-  assert.equal(tabOf(telegram()), 'telegram')
-  assert.equal(tabOf(wa()), 'whatsapp')
-  assert.equal(tabOf(wa({ preset: 'whatsapp-rust' })), 'whatsapp')
-  assert.equal(tabOf(wa({ id: 'baileys', preset: null })), 'custom')
+test('the kind of a connection: the presets by channel, the rest is of the owner', () => {
+  assert.equal(kindOf(telegram()), 'telegram')
+  assert.equal(kindOf(wa()), 'whatsapp')
+  assert.equal(kindOf(wa({ preset: 'whatsapp-rust' })), 'whatsapp')
+  assert.equal(kindOf(wa({ id: 'baileys', preset: null })), 'custom')
   assert.deepEqual(health(wa({ enabled: false })), { tone: 'off', label: 'Off' })
   assert.equal(health(wa({ state: 'pairing' })).tone, 'warn')
   assert.equal(health(wa({ state: 'loggedOut' })).tone, 'bad')
@@ -74,30 +74,12 @@ test('ids, drafts and what a save sends', () => {
   assert.deepEqual(shown(c, edited), { allowed: ['2', '15550100100'], groups: ['1203@g.us'], groupMode: 'mentions', anyone: false })
   // What was sent goes; what changed again since stays for the next save.
   const since = { ...edited, people: { ...edited.people, '1': true }, groupMode: 'all' as const }
-  assert.deepEqual(without(since, edited), { ...d, people: { '1': true }, groupMode: 'all', anyone: undefined })
+  assert.deepEqual(without(since, edited), { ...d, people: { '1': true }, groupMode: 'all', anyone: undefined, bot: undefined, routes: {} })
   // A connector that cannot take part in groups sends no group fields.
   const plain = wa({ preset: 'whatsapp-rust', groupsSupported: false })
   assert.deepEqual(changes(plain, { ...emptyDraft(), groupMode: 'all' }), {})
 })
 
-test('the setup checklist follows the relay', () => {
-  const view = (relay: unknown) =>
-    ({ focus: 'bot', bot: { id: 'b', name: 'N' }, link: { url: 'u', kind: 'local', mode: 'service', running: true }, relay, error: null, setup: {} }) as never
-  assert.deepEqual(
-    checklist(view(null)).map((x) => x.done),
-    [false, false, false, false]
-  )
-  const relay = { connectors: [wa({ state: 'connected', allowed: ['1555'] })], webhook: { configured: true } }
-  assert.deepEqual(
-    checklist(view(relay)).map((x) => [x.done, x.tab]),
-    [
-      [true, 'service'],
-      [true, 'settings'],
-      [true, 'whatsapp'],
-      [true, 'whatsapp']
-    ]
-  )
-})
 
 test('a connector problem is told without repeating its id', () => {
   assert.equal(problemText(wa({ state: 'error', detail: 'connector whatsapp: handshake failed: connector exited' })), 'handshake failed: connector exited')
