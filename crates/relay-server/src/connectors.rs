@@ -437,6 +437,10 @@ impl Core {
         self.converge(id).await;
         if let Some(h) = self.by_id(id) {
             self.publish_connector(&h);
+            // Messages whose files come from this connection waited for it.
+            for bot in self.bots.running().iter().filter(|b| h.serves(&b.config.id)) {
+                bot.replay_channel(&h.name_for(&bot.config));
+            }
         }
         true
     }

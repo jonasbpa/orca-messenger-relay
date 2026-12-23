@@ -19,7 +19,10 @@ pub(crate) const HELD: &str = "Off because the relay stopped unexpectedly severa
 
 /// The parts that wait for the owner.
 #[derive(Default)]
-pub(crate) struct Held(Mutex<HashSet<(Kind, String)>>);
+pub(crate) struct Held {
+    waiting: Mutex<HashSet<(Kind, String)>>,
+    released: Mutex<HashSet<String>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
@@ -29,16 +32,25 @@ pub(crate) enum Kind {
 
 impl Held {
     pub fn hold(&self, kind: Kind, id: &str) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert((kind, id.into()));
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert((kind, id.into()));
     }
 
     pub fn has(&self, kind: Kind, id: &str) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).contains(&(kind, id.into()))
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner).contains(&(kind, id.into()))
     }
 
     /// Lets a part run again; `false` when it was not held.
     pub fn release(&self, kind: Kind, id: &str) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&(kind, id.into()))
+        let held = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&(kind, id.into()));
+        if held && kind == Kind::Bot {
+            self.released.lock().unwrap_or_else(PoisonError::into_inner).insert(id.into());
+        }
+        held
+    }
+
+    /// Whether the owner turned this bot on again in this run.
+    pub fn was_released(&self, bot: &str) -> bool {
+        self.released.lock().unwrap_or_else(PoisonError::into_inner).contains(bot)
     }
 }
 

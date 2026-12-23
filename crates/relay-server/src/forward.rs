@@ -63,10 +63,12 @@ impl Bot {
     /// Queues a message in its chat's batch. The future resolves once that batch is done with
     /// (delivered, or the owner told it was not) and fails when the relay stopped first (the
     /// message stays buffered for the next start). A message seen before resolves at once.
+    /// With `turn`, its files wait for that lock and the attempt is counted then.
     pub(crate) fn process(
         self: &Arc<Self>,
         channel: &str,
         message: Inbound,
+        turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
         let fresh = self.first_sight(dedupe_key(channel, &message));
         let bot = self.clone();
@@ -78,9 +80,22 @@ impl Bot {
             self.debouncer.add(
                 batch_key(channel, &message.chat),
                 async move {
+                    let _turn = match turn {
+                        Some(turn) => {
+                            let turn = turn.lock_owned().await;
+                            let _ = bot.store.buffer_attempt(&channel_name, &message);
+                            Some(turn)
+                        }
+                        None => None,
+                    };
                     let chat = message.chat.clone();
                     let full = bot.with_media(&channel_name, message).await;
                     let payload = bot.payload(&channel_name, &full).await;
+                    if bot.shared {
+                        // What is left is waiting for the webhook: a relay that ends meanwhile
+                        // did not end because of this message.
+                        let _ = bot.store.buffer_reset_attempts(&channel_name, &full);
+                    }
                     Ok(Item {
                         channel: channel_name,
                         chat,

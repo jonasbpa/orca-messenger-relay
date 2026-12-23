@@ -137,7 +137,12 @@ impl Bots {
             let part = match self.held.has(Kind::Bot, &config.id) {
                 true => Part::Off(HELD.into()),
                 false => match open(config, events, &self.queue) {
-                    Ok(bot) => Part::Running(bot),
+                    Ok(bot) => {
+                        if self.held.was_released(&config.id) {
+                            bot.go_carefully();
+                        }
+                        Part::Running(bot)
+                    }
                     Err(e) => {
                         error!("bot {}: off: {e:#}", config.id);
                         Part::Off(format!("Its data could not be opened: {e:#}"))

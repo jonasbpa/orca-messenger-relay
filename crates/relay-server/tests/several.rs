@@ -1001,3 +1001,112 @@ async fn a_bot_whose_section_has_a_mistake_keeps_its_files() {
     assert_eq!(send("report.txt").await, 200);
     relay.stop().await;
 }
+
+/// The starts of a relay that ended unexpectedly three times just now.
+fn crashed(dir: &Path) {
+    let now = relay_core::time::now_ms();
+    let starts = json!([now - 3000, now - 2000, now - 1000]);
+    std::fs::write(dir.join("starts.json"), starts.to_string()).unwrap();
+}
+
+/// A message a bot has waiting, with the attempts it has behind it.
+fn waiting(dir: &Path, bot: &str, channel: &str, message: &Inbound, attempts: usize) {
+    let dir = dir.join("bots").join(bot);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = relay_store::Store::open(&dir.join("relay.db")).unwrap();
+    store.buffer_add(channel, message).unwrap();
+    for _ in 0..attempts {
+        store.buffer_attempt(channel, message).unwrap();
+    }
+}
+
+/// A voice note or picture whose file the connection still has.
+fn with_reference(mut m: Inbound) -> Inbound {
+    let mut media = Media::default();
+    media.reference = Some("later".into());
+    media.mime = "image/jpeg".into();
+    m.kind = MessageKind::Image;
+    m.media = Some(media);
+    m
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_that_waited_through_the_crashes_are_delivered() {
+    let relay = relay_with(
+        "waited",
+        |t| t,
+        |dir| {
+            crashed(dir);
+            waiting(dir, "nova", "telegram", &message("1", "42", "42", "still here"), 3);
+            waiting(dir, "nova", "telegram", &with_reference(message("2", NOVA_GROUP, "42", "a picture")), 3);
+        },
+    )
+    .await;
+    let owner = relay.key("");
+    assert_eq!(relay.call(&owner, None, "DELETE /v1/held/bots/nova", None).await.0, 200);
+    assert_eq!(relay.nova.wait(1).await[0]["text"], "still here");
+    // The one whose file its connection has waits for that.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(relay.nova.texts(), ["still here"]);
+    assert_eq!(relay.call(&owner, None, "DELETE /v1/held/connectors/tg", None).await.0, 200);
+    assert_eq!(relay.nova.wait(2).await[1]["text"], "a picture");
+    assert_eq!(relay.mocks["tg"].texts(), [], "nobody is told that something was dropped");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_message_that_was_worked_on_is_given_up() {
+    let breaks = with_reference(message("1", "42", "42", "breaks it"));
+    let innocent = with_reference(message("2", NOVA_GROUP, "42", "innocent"));
+    let relay = relay_with(
+        "culprit",
+        |t| t,
+        |dir| {
+            crashed(dir);
+            waiting(dir, "nova", "telegram", &breaks, 3);
+            waiting(dir, "nova", "telegram", &innocent, 3);
+        },
+    )
+    .await;
+    let tg = &relay.mocks["tg"];
+    tg.downloads_hang.store(true, Ordering::SeqCst);
+    let owner = relay.key("");
+    for part in ["DELETE /v1/held/connectors/tg", "DELETE /v1/held/bots/nova"] {
+        assert_eq!(relay.call(&owner, None, part, None).await.0, 200);
+    }
+    eventually(|| tg.count() == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let store = relay_store::Store::open(&relay.dir.join("bots").join("nova").join("relay.db")).unwrap();
+    let mut attempts: Vec<i64> = store.buffered().unwrap().iter().map(|b| b.attempts).collect();
+    attempts.sort();
+    assert_eq!(attempts, [0, 1], "one at a time, and only that one counts");
+    drop(store);
+    relay.done.abort();
+    let _ = std::fs::remove_dir_all(&relay.dir);
+
+    // After it ended the relay twice more it has no attempt left, and gets no new ones.
+    let relay = relay_with(
+        "culprit-again",
+        |t| t,
+        |dir| {
+            crashed(dir);
+            waiting(dir, "nova", "telegram", &breaks, 3);
+            waiting(dir, "nova", "telegram", &innocent, 0);
+            let store = relay_store::Store::open(&dir.join("bots").join("nova").join("relay.db")).unwrap();
+            store.set_kv("relay:recounted", "1").unwrap();
+        },
+    )
+    .await;
+    let tg = &relay.mocks["tg"];
+    let owner = relay.key("");
+    assert_eq!(relay.call(&owner, None, "DELETE /v1/held/bots/nova", None).await.0, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(tg.count(), 0);
+    // The chat hears of it once its connection is there.
+    assert_eq!(relay.call(&owner, None, "DELETE /v1/held/connectors/tg", None).await.0, 200);
+    eventually(|| !tg.texts().is_empty()).await;
+    assert_eq!(relay.nova.wait(1).await[0]["text"], "innocent");
+    let told = tg.texts();
+    assert!(told.len() == 1 && told[0].0 == "42" && told[0].1.contains("was dropped"), "{told:?}");
+    relay.stop().await;
+}

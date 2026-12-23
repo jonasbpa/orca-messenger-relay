@@ -64,7 +64,11 @@ pub struct Bot {
     /// The hub, which owns the connections (set once it exists).
     hub: OnceLock<Weak<Core>>,
     /// Other bots run in the same relay: events name the bot.
-    shared: bool,
+    pub(crate) shared: bool,
+    /// The owner turned this bot on after repeated crashes: see [`Bot::go_carefully`].
+    careful: AtomicBool,
+    /// Held by the message whose files are worked on, while careful.
+    turn: Arc<tokio::sync::Mutex<()>>,
     events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
 }
 
@@ -123,6 +127,8 @@ impl Bot {
                 webhook_accepted: tokio::sync::Notify::new(),
                 hub: OnceLock::new(),
                 shared,
+                careful: AtomicBool::new(false),
+                turn: Arc::default(),
                 events_out,
             }
         }))
@@ -270,6 +276,12 @@ impl Bot {
         Ok(())
     }
 
+    /// After repeated crashes: waiting messages are worked on one after the other, each counted
+    /// only while it is worked on, so the one that breaks the relay is the one given up on.
+    pub(crate) fn go_carefully(&self) {
+        self.careful.store(true, Ordering::SeqCst);
+    }
+
     /// Counts an attempt and processes a buffered message (or gives up on it).
     pub(crate) fn start_processing(self: &Arc<Self>, channel: String, message: Inbound) {
         let awaiting_webhook = self.config.webhook.url.is_none() && self.config.orca_bot_id.is_some();
@@ -284,7 +296,11 @@ impl Bot {
             tokio::spawn(async move { bot.give_up(&channel, message).await });
             return;
         }
-        let done = self.process(&channel, message);
+        self.forward(&channel, message, None);
+    }
+
+    fn forward(self: &Arc<Self>, channel: &str, message: Inbound, turn: Option<Arc<tokio::sync::Mutex<()>>>) {
+        let done = self.process(channel, message, turn);
         tokio::spawn(async move {
             if let Err(e) = done.await {
                 warn!("forwarding failed: {e}");
@@ -294,18 +310,40 @@ impl Bot {
 
     /// A message that keeps failing (it crashed the relay before): dropped with a notice.
     async fn give_up(&self, channel: &str, message: Inbound) {
-        let _ = self.store.buffer_done(channel, &message);
+        if self.shared && !self.first_sight(crate::forward::dedupe_key(channel, &message)) {
+            return;
+        }
         error!("gave up on a {channel} message after {MAX_ATTEMPTS} attempts");
         self.audit.write(&format!("{channel}-gave-up"), json!({"attempts": MAX_ATTEMPTS}));
+        if !self.shared {
+            let _ = self.store.buffer_done(channel, &message);
+        }
         let text = format!(
             "⚠️ {} could not process this message after {MAX_ATTEMPTS} attempts, so it was dropped. Please send it again.",
             self.config.name
         );
-        self.tell(channel, &message.chat, &text, Some(message.id.clone())).await;
+        // With several bots its connection may still be off or starting: the message is kept
+        // until the chat was told.
+        while let Err(e) = self.try_tell(channel, &message.chat, &text, Some(message.id.clone())).await {
+            if !self.shared || e.kind != relay_connector::ErrorKind::NotConnected {
+                warn!("could not tell the owner: {e}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.stopping() {
+                return;
+            }
+        }
+        if self.shared {
+            let _ = self.store.buffer_done(channel, &message);
+        }
     }
 
     /// Replays the messages a previous run left in the buffer.
     pub(crate) fn replay(self: &Arc<Self>) {
+        if self.shared {
+            self.recount();
+        }
         let left = self.store.buffered().unwrap_or_default();
         if !left.is_empty() {
             warn!("replaying {} buffered message(s)", left.len());
@@ -323,28 +361,80 @@ impl Bot {
                 warn!("kept a buffered {} message: that channel is not configured", b.channel);
                 continue;
             }
-            self.start_processing(b.channel, b.message);
+            self.start_again(b);
         }
+    }
+
+    /// The attempts made before the relay held its parts say nothing: every message that waited
+    /// through the crashes has them. They start anew when the owner turns the bot on, once until
+    /// the relay starts normally again; otherwise the message that breaks it would never be
+    /// given up on.
+    fn recount(&self) {
+        const KEY: &str = "relay:recounted";
+        let done = self.store.get_kv(KEY).ok().flatten().is_some_and(|v| !v.is_empty());
+        let careful = self.careful.load(Ordering::SeqCst);
+        if careful && !done {
+            for b in self.store.buffered().unwrap_or_default() {
+                let _ = self.store.buffer_reset_attempts(&b.channel, &b.message);
+            }
+        }
+        if careful != done {
+            let _ = self.store.set_kv(KEY, if careful { "1" } else { "" });
+        }
+    }
+
+    /// Takes up a message a previous run left.
+    fn start_again(self: &Arc<Self>, b: relay_store::Buffered) {
+        if !self.careful.load(Ordering::SeqCst) {
+            return self.start_processing(b.channel, b.message);
+        }
+        let to_fetch = |m: &Inbound| {
+            m.media.as_ref().is_some_and(|m| m.reference.is_some() && m.path.is_none() && m.error.is_none())
+        };
+        if to_fetch(&b.message)
+            && let Some(hub) = self.hub()
+            && let Some(handle) = hub.connection_of(&self.config, &b.channel)
+            && hub.held.has(crate::recovery::Kind::Connection, &handle.config.id)
+        {
+            info!("a {} message waits for its connection, which has its file", b.channel);
+            return;
+        }
+        if b.attempts >= MAX_ATTEMPTS {
+            let bot = self.clone();
+            tokio::spawn(async move { bot.give_up(&b.channel, b.message).await });
+            return;
+        }
+        self.forward(&b.channel, b.message, Some(self.turn.clone()));
     }
 
     /// Messages kept for a channel nothing served until now.
     pub(crate) fn replay_channel(self: &Arc<Self>, channel: &str) {
         for b in self.store.buffered().unwrap_or_default() {
             if b.channel == channel && !self.seen(&crate::forward::dedupe_key(channel, &b.message)) {
-                self.start_processing(b.channel, b.message);
+                self.start_again(b);
             }
         }
     }
 
     /// Sends a short notice to the owner (best effort).
     pub(crate) async fn tell(&self, channel: &str, chat: &str, text: &str, reply_to: Option<String>) {
-        let Some((handle, chat)) = self.reach(channel, chat) else { return };
+        if let Err(e) = self.try_tell(channel, chat, text, reply_to).await {
+            warn!("could not tell the owner: {e}");
+        }
+    }
+
+    async fn try_tell(
+        &self,
+        channel: &str,
+        chat: &str,
+        text: &str,
+        reply_to: Option<String>,
+    ) -> Result<(), relay_connector::ConnectorError> {
+        let Some((handle, chat)) = self.reach(channel, chat) else { return Ok(()) };
         let mut cmd = relay_connector::SendText::default();
         cmd.chat = chat;
         cmd.text = text.into();
         cmd.reply_to = reply_to.filter(|_| handle.caps().supports(relay_connector::Capability::Reply));
-        if let Err(e) = handle.call(Command::SendText(cmd)).await {
-            warn!("could not tell the owner: {e}");
-        }
+        handle.call(Command::SendText(cmd)).await.map(|_| ())
     }
 }
