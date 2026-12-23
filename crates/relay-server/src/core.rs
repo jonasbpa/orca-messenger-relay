@@ -1,26 +1,23 @@
-//! The relay hub: connector handles, the event loop that receives what connectors report, and
-//! the shared state the forwarder, the sender and the API use.
+//! The relay hub: connector handles, the event loop that receives what connectors report, who
+//! may talk to the bot, and the shared state the API uses. What happens to an accepted message
+//! is the bot's part (`bot.rs`).
 
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use relay_connector::{
     Capabilities, Command, CommandResult, Connector, ConnectorError, ConnectorInfo, ConnectorState, Event,
     Inbound, InboundResult, Pairing, SourcedEvent, Status,
 };
-use relay_core::debounce::{BatchTiming, DebounceOptions, Debouncer};
 use relay_store::Store;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::audit::Audit;
+use crate::bot::Bot;
 use crate::config::{Config, ConnectorConfig, GroupMode, GroupPolicy};
-use crate::forward::Item;
-use crate::transcriber::Transcriber;
 
 /// Relay version, announced to connectors and in `/v1/status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,15 +45,6 @@ pub type ConnectorFactory = Arc<dyn Fn(&ConnectorConfig) -> Option<Arc<dyn Conne
 /// Turns a raw Telegram message stored by the TypeScript relay (`telegram_pending`) into an
 /// inbound message, given the allowed user ids.
 pub type LegacyTelegram = Arc<dyn Fn(&str, &[String]) -> Option<Inbound> + Send + Sync>;
-
-/// Longest a message may wait for its media (download, transcription) before it goes without.
-pub const PENDING_TIMEOUT: Duration = Duration::from_secs(7 * 60);
-/// The same bound while stopping: a closing console leaves only a few seconds.
-pub const SHUTDOWN_PENDING_TIMEOUT: Duration = Duration::from_secs(3);
-/// Message ids already forwarded, so a redelivery is not sent twice.
-const SEEN_LIMIT: usize = 1_000;
-/// Attempts (counting ones a crash cut short) before a message is given up on.
-pub const MAX_ATTEMPTS: i64 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct HandleState {
@@ -183,25 +171,12 @@ fn random_hex() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The installation id stored in the database, created on first use.
-fn installation_id(store: &Store) -> anyhow::Result<String> {
-    const KEY: &str = "relay:installation";
-    if let Some(id) = store.get_kv(KEY)? {
-        return Ok(id);
-    }
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the installation id: {e}"))?;
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    store.set_kv(KEY, &id)?;
-    Ok(id)
-}
-
 pub struct Core {
     pub config: Config,
     pub store: Store,
     pub audit: Audit,
-    pub transcriber: Transcriber,
-    pub http: reqwest::Client,
+    /// The bot's part: what happens to a message once it is accepted (see `bot.rs`).
+    pub bot: Arc<Bot>,
     /// The enabled connectors. An edit replaces a handle; what runs behind it is in `slots`.
     pub(crate) handles: RwLock<Vec<Arc<Handle>>>,
     pub(crate) slots: crate::connectors::Slots,
@@ -211,16 +186,7 @@ pub struct Core {
     /// What the owner looked at while adding connectors, by digest.
     pub(crate) reviews: crate::custom::Reviews,
     pub(crate) jobs: crate::jobs::Jobs,
-    pub(crate) debouncer: Debouncer<Item>,
-    seen: Mutex<(VecDeque<String>, HashSet<String>)>,
     pub(crate) stopping: AtomicBool,
-    pub(crate) last_webhook: Mutex<Option<(i64, crate::forward::Delivery)>>,
-    /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
-    pub outbox: crate::outbox::Outbox,
-    pub(crate) uploads_dir: PathBuf,
-    /// This installation's random id (kept in the database): webhook ids are scoped by it, so
-    /// two relays never send the same id for different messages.
-    pub(crate) installation: String,
     pub(crate) legacy_telegram: Option<LegacyTelegram>,
     pub(crate) events: Mutex<Option<mpsc::Sender<SourcedEvent>>>,
     /// Events received while starting, handled once `listen` runs (after the replay).
@@ -233,8 +199,6 @@ pub struct Core {
     pub(crate) edit_lock: tokio::sync::Mutex<()>,
     /// Ends the event loop once the connectors are stopped.
     closed: tokio::sync::Notify,
-    /// Wakes the batches held for rejected credentials once the webhook accepts a call.
-    pub(crate) webhook_accepted: tokio::sync::Notify,
     /// A random token made at each start, accepted for every endpoint, and written only to the
     /// private discovery file (see `discovery.rs`) so the Orca plugin on this machine and its
     /// tools pair with the relay without anyone typing a token.
@@ -262,70 +226,36 @@ impl Core {
         }
         let connectors = RwLock::new(config.connectors.clone());
         let audit = Audit::new(&config.state_dir);
-        let transcriber = Transcriber::new(config.transcription.clone(), config.inbox_dir.clone());
-        // The webhook client follows no redirect: a signed call (or its bearer token) must not
-        // reach another address, and a 301/302 would turn the POST into a GET.
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let uploads_dir = config.state_dir.join("uploads");
-        let installation = installation_id(&store)?;
         let session_token = random_hex()?;
         let boot_id = random_hex()?;
-        let options = DebounceOptions {
-            quiet: Duration::from_millis(config.debounce.quiet_ms),
-            max_wait: Duration::from_millis(config.debounce.max_wait_ms),
-            pending_timeout: PENDING_TIMEOUT,
-            shutdown_pending_timeout: SHUTDOWN_PENDING_TIMEOUT,
-        };
-        Ok(Arc::new_cyclic(|weak: &Weak<Core>| {
-            let weak = weak.clone();
-            let debouncer = Debouncer::new(
-                options,
-                Arc::new(move |_key, items| {
-                    let weak = weak.clone();
-                    Box::pin(async move {
-                        match weak.upgrade() {
-                            Some(core) => core.deliver(items).await,
-                            None => Err("relay stopped".into()),
-                        }
-                    })
-                }),
-            );
-            Core {
-                config,
-                store,
-                audit,
-                transcriber,
-                http,
-                handles: RwLock::new(handles),
-                slots,
-                factory,
-                connectors,
-                reviews: crate::custom::Reviews::default(),
-                jobs: crate::jobs::Jobs::default(),
-                debouncer,
-                seen: Mutex::default(),
-                stopping: AtomicBool::new(false),
-                last_webhook: Mutex::default(),
-                outbox: crate::outbox::Outbox::default(),
-                uploads_dir,
-                installation,
-                legacy_telegram,
-                events: Mutex::default(),
-                pending_events: Mutex::default(),
-                stop_request: tokio::sync::Notify::new(),
-                restart: AtomicBool::new(false),
-                edit_lock: tokio::sync::Mutex::new(()),
-                closed: tokio::sync::Notify::new(),
-                webhook_accepted: tokio::sync::Notify::new(),
-                session_token,
-                boot_id,
-                events_out: tokio::sync::broadcast::channel(64).0,
-                stream_stop: tokio::sync::watch::channel(false).0,
-            }
-        }))
+        let events_out = tokio::sync::broadcast::channel(64).0;
+        let bot = Bot::new(config.bot(), store.clone(), audit.clone(), events_out.clone())?;
+        let core = Arc::new(Core {
+            config,
+            store,
+            audit,
+            bot,
+            handles: RwLock::new(handles),
+            slots,
+            factory,
+            connectors,
+            reviews: crate::custom::Reviews::default(),
+            jobs: crate::jobs::Jobs::default(),
+            stopping: AtomicBool::new(false),
+            legacy_telegram,
+            events: Mutex::default(),
+            pending_events: Mutex::default(),
+            stop_request: tokio::sync::Notify::new(),
+            restart: AtomicBool::new(false),
+            edit_lock: tokio::sync::Mutex::new(()),
+            closed: tokio::sync::Notify::new(),
+            session_token,
+            boot_id,
+            events_out,
+            stream_stop: tokio::sync::watch::channel(false).0,
+        });
+        core.bot.attach(&core);
+        Ok(core)
     }
 
     /// Tells the `GET /v1/events` listeners (none listening is fine).
@@ -370,13 +300,6 @@ impl Core {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    pub fn answer_timing(&self) -> BatchTiming {
-        BatchTiming {
-            quiet: Duration::from_millis(self.config.debounce.answer_quiet_ms),
-            max_wait: Duration::from_millis(self.config.debounce.answer_max_wait_ms),
-        }
-    }
-
     pub fn by_channel(&self, channel: &str) -> Option<Arc<Handle>> {
         self.handles().into_iter().find(|h| h.config.channel == channel)
     }
@@ -403,27 +326,6 @@ impl Core {
             (_, Some(_)) => format!("{channel} is disabled on this relay"),
             (_, None) => format!("unknown channel {channel}"),
         }
-    }
-
-    /// Whether a message key was seen (queued or done) in this run.
-    pub(crate) fn seen(&self, key: &str) -> bool {
-        self.seen.lock().map(|s| s.1.contains(key)).unwrap_or(false)
-    }
-
-    /// Remembers a message key; `false` when it was seen before.
-    pub(crate) fn first_sight(&self, key: String) -> bool {
-        let Ok(mut seen) = self.seen.lock() else { return true };
-        if seen.1.contains(&key) {
-            return false;
-        }
-        seen.1.insert(key.clone());
-        seen.0.push_back(key);
-        if seen.0.len() > SEEN_LIMIT
-            && let Some(old) = seen.0.pop_front()
-        {
-            seen.1.remove(&old);
-        }
-        true
     }
 
     /// Starts every connector. Their events wait until [`Core::listen`], so messages left from
@@ -594,18 +496,9 @@ impl Core {
         if let Ok(mut s) = handle.state.write() {
             s.last_inbound = Some(relay_core::time::now_ms());
         }
+        self.bot.take(channel, message).map_err(|e| ConnectorError::failed(e.to_string()))?;
         let mut result = InboundResult::default();
         result.accepted = true;
-        // A platform retry of a message this run already took: nothing to store again (storing
-        // it would leave a row that a later start replays as a new message).
-        if self.seen(&crate::forward::dedupe_key(&channel, &message)) {
-            return Ok(result);
-        }
-        let fresh =
-            self.store.buffer_add(&channel, &message).map_err(|e| ConnectorError::failed(e.to_string()))?;
-        if fresh {
-            self.start_processing(channel, message);
-        }
         Ok(result)
     }
 
@@ -668,95 +561,32 @@ impl Core {
         }
     }
 
-    /// Counts an attempt and processes a buffered message (or gives up on it).
-    pub(crate) fn start_processing(self: &Arc<Self>, channel: String, message: Inbound) {
-        let awaiting_webhook = self.config.webhook.url.is_none() && self.config.orca_bot_id.is_some();
-        let attempts = if awaiting_webhook {
-            let _ = self.store.buffer_reset_attempts(&channel, &message);
-            0
-        } else {
-            self.store.buffer_attempt(&channel, &message).unwrap_or(1)
-        };
-        if attempts > MAX_ATTEMPTS {
-            let core = self.clone();
-            tokio::spawn(async move { core.give_up(&channel, message).await });
-            return;
-        }
-        let done = self.process(&channel, message);
-        tokio::spawn(async move {
-            if let Err(e) = done.await {
-                warn!("forwarding failed: {e}");
-            }
-        });
-    }
-
-    /// A message that keeps failing (it crashed the relay before): dropped with a notice.
-    async fn give_up(&self, channel: &str, message: Inbound) {
-        let _ = self.store.buffer_done(channel, &message);
-        error!("gave up on a {channel} message after {MAX_ATTEMPTS} attempts");
-        self.audit.write(&format!("{channel}-gave-up"), json!({"attempts": MAX_ATTEMPTS}));
-        let text = format!(
-            "⚠️ {} could not process this message after {MAX_ATTEMPTS} attempts, so it was dropped. Please send it again.",
-            self.config.bot_name
-        );
-        self.tell(channel, &message.chat, &text, Some(message.id.clone())).await;
-    }
-
     /// Replays what a previous run left: buffered messages and the TypeScript relay's pending
     /// Telegram messages.
     pub fn replay(self: &Arc<Self>) {
         if let (Some(convert), Some(handle)) = (&self.legacy_telegram, self.by_channel("telegram")) {
-            for (update_id, json) in self.store.legacy_telegram_pending().unwrap_or_default() {
+            for (update_id, json) in self.bot.store.legacy_telegram_pending().unwrap_or_default() {
                 if let Some(message) = convert(&json, &handle.allowed) {
-                    let _ = self.store.buffer_add("telegram", &message);
+                    let _ = self.bot.store.buffer_add("telegram", &message);
                 }
-                let _ = self.store.remove_legacy_telegram_pending(update_id);
+                let _ = self.bot.store.remove_legacy_telegram_pending(update_id);
             }
         }
-        let left = self.store.buffered().unwrap_or_default();
-        if !left.is_empty() {
-            warn!("replaying {} buffered message(s)", left.len());
-        }
-        for b in left {
-            if b.channel == crate::forward::TEST_BUFFER_CHANNEL {
-                self.replay_test(b.message);
-                continue;
-            }
-            if self.by_channel(&b.channel).is_none() {
-                warn!("kept a buffered {} message: that channel is not configured", b.channel);
-                continue;
-            }
-            self.start_processing(b.channel, b.message);
-        }
+        self.bot.replay();
     }
 
     /// Stop: flush every open batch (one short attempt each), then stop the connectors.
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.bot.begin_stop();
         self.jobs.stop().await;
-        let open = self.debouncer.open_keys().await.len();
-        if open > 0 {
-            info!("shutdown: flushing {open} open batch(es)");
-        }
-        self.debouncer.flush_all().await;
+        self.bot.flush().await;
         // Every connector, started or not: one whose first start failed may still be retrying.
         self.stop_connectors().await;
         if let Ok(mut slot) = self.events.lock() {
             slot.take();
         }
         self.closed.notify_one();
-    }
-
-    /// Sends a short notice to the owner (best effort).
-    pub(crate) async fn tell(&self, channel: &str, chat: &str, text: &str, reply_to: Option<String>) {
-        let Some(handle) = self.by_channel(channel) else { return };
-        let mut cmd = relay_connector::SendText::default();
-        cmd.chat = chat.into();
-        cmd.text = text.into();
-        cmd.reply_to = reply_to.filter(|_| handle.caps().supports(relay_connector::Capability::Reply));
-        if let Err(e) = handle.call(Command::SendText(cmd)).await {
-            warn!("could not tell the owner: {e}");
-        }
     }
 }
 
@@ -799,7 +629,7 @@ impl Core {
             {
                 self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
                 result.allowed = true;
-                result.reply = Some(format!("Welcome! You can now write to {}.", self.config.bot_name));
+                result.reply = Some(format!("Welcome! You can now write to {}.", self.bot.config.name));
                 return result;
             }
         }

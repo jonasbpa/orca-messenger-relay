@@ -18,7 +18,8 @@ use relay_core::request::{DeleteRequest, EditRequest, ReactRequest, SendRequest,
 use relay_core::time::now_ms;
 use relay_store::{StoredPoll, StoredQuestion};
 
-use crate::core::{Core, Handle};
+use crate::bot::Bot;
+use crate::core::Handle;
 
 /// Why a request failed: the bot's fault (400) or the platform's (502).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,11 +36,12 @@ impl From<ConnectorError> for SendError {
 
 type Result<T> = std::result::Result<T, SendError>;
 
-impl Core {
+impl Bot {
     fn handle_for(&self, target: &Target) -> Result<Arc<Handle>> {
-        let handle = self
+        let hub = self.hub().ok_or_else(|| SendError::Channel("the relay is stopping".into()))?;
+        let handle = hub
             .by_channel(&target.channel)
-            .ok_or_else(|| SendError::Request(self.channel_error(&target.channel)))?;
+            .ok_or_else(|| SendError::Request(hub.channel_error(&target.channel)))?;
         if !handle.snapshot().started {
             return Err(SendError::Channel(format!("{} is not running", handle.label())));
         }
@@ -81,7 +83,7 @@ impl Core {
         self.send_tracked(req, &mut Vec::new()).await
     }
 
-    /// [`Core::send`], noting in `delivered` the file paths that went out (and are in the
+    /// [`Bot::send`], noting in `delivered` the file paths that went out (and are in the
     /// history), also when a later part of the request fails.
     pub async fn send_tracked(
         self: &Arc<Self>,
@@ -133,13 +135,13 @@ impl Core {
         // local bot sends any path. Each
         // path is resolved (links included) and the connector gets the resolved one it was
         // checked as; a path that does not resolve is refused.
-        if self.config.restricted_files() {
+        if self.config.restricted_files {
             let mut allowed = vec![self.uploads_dir.clone(), self.config.inbox_dir.clone()];
-            allowed.extend(self.config.api.send_dirs.iter().cloned());
+            allowed.extend(self.config.send_dirs.iter().cloned());
             let allowed: Vec<_> = allowed.iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect();
             let check = |path: &str| -> Result<String> {
                 let refused = || {
-                    let dirs = &self.config.api.send_dirs;
+                    let dirs = &self.config.send_dirs;
                     SendError::Request(if dirs.is_empty() {
                         format!(
                             "not allowed: {path} (this relay sends uploads, received files or files in api.send_dirs)"

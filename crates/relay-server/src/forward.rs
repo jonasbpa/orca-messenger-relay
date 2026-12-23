@@ -17,7 +17,7 @@ use relay_core::webhook::{
 use serde_json::json;
 use tracing::{error, info, warn};
 
-use crate::core::Core;
+use crate::bot::Bot;
 use crate::files::file_id;
 use crate::signing;
 
@@ -59,7 +59,7 @@ pub(crate) fn batch_key(channel: &str, chat: &str) -> String {
     format!("{channel}\u{1f}{chat}")
 }
 
-impl Core {
+impl Bot {
     /// Queues a message in its chat's batch. The future resolves once that batch is done with
     /// (delivered, or the owner told it was not) and fails when the relay stopped first (the
     /// message stays buffered for the next start). A message seen before resolves at once.
@@ -69,8 +69,8 @@ impl Core {
         message: Inbound,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
         let fresh = self.first_sight(dedupe_key(channel, &message));
-        let core = self.clone();
-        let fallback_core = self.clone();
+        let bot = self.clone();
+        let fallback_bot = self.clone();
         let fallback_message = message.clone();
         let channel_name = channel.to_string();
         let fallback_channel = channel.to_string();
@@ -79,8 +79,8 @@ impl Core {
                 batch_key(channel, &message.chat),
                 async move {
                     let chat = message.chat.clone();
-                    let full = core.with_media(&channel_name, message).await;
-                    let payload = core.payload(&channel_name, &full).await;
+                    let full = bot.with_media(&channel_name, message).await;
+                    let payload = bot.payload(&channel_name, &full).await;
                     Ok(Item {
                         channel: channel_name,
                         chat,
@@ -93,10 +93,10 @@ impl Core {
                 move |reason| Item {
                     channel: fallback_channel.clone(),
                     chat: fallback_message.chat.clone(),
-                    payload: fallback_core.fallback(&fallback_channel, &fallback_message, &reason),
+                    payload: fallback_bot.fallback(&fallback_channel, &fallback_message, &reason),
                     message: Some(fallback_message),
                     persisted: true,
-                    cut_short: fallback_core.stopping(),
+                    cut_short: fallback_bot.stopping(),
                 },
                 None,
             )
@@ -145,7 +145,7 @@ impl Core {
         let (Some(reference), None, None) = (media.reference.clone(), &media.path, &media.error) else {
             return message;
         };
-        let Some(handle) = self.by_channel(channel) else { return message };
+        let Some(handle) = self.connection(channel) else { return message };
         let mut cmd = MediaDownload::default();
         cmd.chat = message.chat.clone();
         cmd.message_id = message.id.clone();
@@ -227,9 +227,9 @@ impl Core {
     /// Labels and download URLs the configuration asks for.
     fn decorate(&self, payload: &mut WebhookMessage) {
         if let Some(q) = payload.quoted.as_mut() {
-            q.from = self.config.label(&q.from);
+            q.from = self.config.webhook.label(&q.from);
         }
-        if let Some(base) = &self.config.api.public_url {
+        if let Some(base) = &self.config.public_url {
             let quoted = payload.quoted.iter_mut().flat_map(|q| q.attachments.iter_mut().flatten());
             for a in payload.attachments.iter_mut().chain(quoted) {
                 if let Some(id) = file_id(&self.config.inbox_dir, Path::new(&a.path)) {
@@ -247,7 +247,7 @@ impl Core {
 
     /// Replies to the voice note with its transcript (or a failure notice), kept in the history.
     async fn echo(&self, channel: &str, message: &Inbound, payload: &WebhookMessage, text: String) {
-        let Some(handle) = self.by_channel(channel) else { return };
+        let Some(handle) = self.connection(channel) else { return };
         let mut cmd = SendText::default();
         cmd.chat = message.chat.clone();
         cmd.text = text.clone();
@@ -349,7 +349,7 @@ impl Core {
             }
         }
         if url.is_some() && !delivered {
-            let bot = &self.config.bot_name;
+            let bot = &self.config.name;
             let text = if answers == items.len() {
                 let what = if answers > 1 { format!("last {answers} answers") } else { "answer".into() };
                 format!(
@@ -412,7 +412,7 @@ impl Core {
     }
 
     pub(crate) fn replay_test(self: &Arc<Self>, message: Inbound) {
-        let core = self.clone();
+        let bot = self.clone();
         let payload = self.test_payload(&message);
         let pending = self
             .config
@@ -422,15 +422,15 @@ impl Core {
             .then(|| self.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, false));
         tokio::spawn(async move {
             let accepted = if let Some(pending) = pending {
-                core.wait_in_outbox(&message.id, pending).await
-            } else if let Some(url) = &core.config.webhook.url {
-                let result = core.post(url, &payload, &message.id).await;
-                core.report_delivery(result);
+                bot.wait_in_outbox(&message.id, pending).await
+            } else if let Some(url) = &bot.config.webhook.url {
+                let result = bot.post(url, &payload, &message.id).await;
+                bot.report_delivery(result);
                 match result {
                     Delivery::Delivered => true,
                     Delivery::CredentialsRejected => {
-                        let held = core.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, true);
-                        core.hold_rejected(url, &payload, &message.id, held).await
+                        let held = bot.put_outbox(&message.id, TEST_CHANNEL, TEST_CHANNEL, &payload, true);
+                        bot.hold_rejected(url, &payload, &message.id, held).await
                     }
                     Delivery::Failed => false,
                 }
@@ -438,7 +438,7 @@ impl Core {
                 false
             };
             if accepted {
-                let _ = core.store.buffer_done(TEST_BUFFER_CHANNEL, &message);
+                let _ = bot.store.buffer_done(TEST_BUFFER_CHANNEL, &message);
             }
         });
     }

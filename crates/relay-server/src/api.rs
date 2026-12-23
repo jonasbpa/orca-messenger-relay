@@ -232,7 +232,7 @@ async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiE
     }
     let mut form = Multipart::from_request(req, &()).await.map_err(|_| bad("invalid multipart body"))?;
     let store_error = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the upload".into());
-    let dir = new_upload_dir(&core.uploads_dir).map_err(|_| store_error())?;
+    let dir = new_upload_dir(&core.bot.uploads_dir).map_err(|_| store_error())?;
     let guard = UploadDir(Some(dir.clone()));
     let mut body: Option<Value> = None;
     let mut uploaded: Vec<String> = Vec::new();
@@ -283,14 +283,14 @@ async fn send(State(core): State<AppState>, req: Request) -> Result<Json<Value>,
     // The upload folder lives until the send is done. Then the files that went out stay (the
     // history points at them) and the others go, whatever the answer.
     let (body, mut uploads) = send_body(&core, req).await?;
-    let parsed = parse_send(&body, &core.config.all_label).map_err(bad)?;
+    let parsed = parse_send(&body, &core.bot.config.all_label).map_err(bad)?;
     let channel = parsed.target.channel.clone();
     let files = parsed.files.len();
     let mut delivered = Vec::new();
-    let result = core.send_tracked(parsed, &mut delivered).await;
+    let result = core.bot.send_tracked(parsed, &mut delivered).await;
     uploads.keep_only(&delivered);
     let ids = result?;
-    core.audit.write("relay-send", json!({"channel": channel, "files": files}));
+    core.bot.audit.write("relay-send", json!({"channel": channel, "files": files}));
     let mut out = json!({"ok": true});
     if let Some(first) = ids.first() {
         out["messageId"] = json!(first);
@@ -306,7 +306,7 @@ async fn react(
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Send)?;
     let req = parse_react(&parse_json(&body)?).map_err(bad)?;
-    core.react(req).await?;
+    core.bot.react(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -317,7 +317,7 @@ async fn typing(
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Send)?;
     let req = parse_typing(&parse_json(&body)?).map_err(bad)?;
-    core.typing(req).await?;
+    core.bot.typing(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -328,7 +328,7 @@ async fn edit(
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Send)?;
     let req = parse_edit(&parse_json(&body)?).map_err(bad)?;
-    core.edit(req).await?;
+    core.bot.edit(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -339,7 +339,7 @@ async fn delete(
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Send)?;
     let req = parse_delete(&parse_json(&body)?).map_err(bad)?;
-    core.delete(req).await?;
+    core.bot.delete(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -353,13 +353,14 @@ async fn history(
     let q = parse_history(&query).map_err(bad)?;
     let before = q.before.as_deref().map(parse_before);
     let records = core
+        .bot
         .store
         .list(&q.target.channel, &q.target.chat_id, q.limit, before.as_ref())
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let messages: Vec<HistoryEntry> = records
         .into_iter()
         .map(|mut r| {
-            r.from = core.config.label(&r.from);
+            r.from = core.bot.config.webhook.label(&r.from);
             HistoryEntry::from(r)
         })
         .collect();
@@ -395,21 +396,21 @@ async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json
             })
         })
         .collect();
-    let (buffered, history) = core.store.counts().unwrap_or((0, 0));
-    let last = core.last_webhook.lock().ok().and_then(|l| *l);
+    let (buffered, history) = core.bot.store.counts().unwrap_or((0, 0));
+    let last = core.bot.last_webhook.lock().ok().and_then(|l| *l);
     Ok(Json(json!({
         "ok": true,
         "version": VERSION,
         "connectors": connectors,
         "webhook": {
-            "configured": core.config.webhook.url.is_some(),
+            "configured": core.bot.config.webhook.url.is_some(),
             "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
             "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
-            "credentialsRejected": core.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
+            "credentialsRejected": core.bot.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
         },
         "pending": {"buffered": buffered},
         "history": {"messages": history},
-        "transcription": {"ready": core.transcriber.unavailable().is_none(), "problem": core.transcriber.unavailable()},
+        "transcription": {"ready": core.bot.transcriber.unavailable().is_none(), "problem": core.bot.transcriber.unavailable()},
     })))
 }
 
@@ -476,26 +477,26 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
             v
         })
         .collect();
-    let last = core.last_webhook.lock().ok().and_then(|l| *l);
-    let (buffered, _) = core.store.counts().unwrap_or((0, 0));
+    let last = core.bot.last_webhook.lock().ok().and_then(|l| *l);
+    let (buffered, _) = core.bot.store.counts().unwrap_or((0, 0));
     let read_only = crate::manage::read_only(&core.config);
     Ok(Json(json!({
         "ok": true,
         "version": VERSION,
-        "botName": core.config.bot_name,
+        "botName": core.bot.config.name,
         "editable": read_only.is_none(),
         "readOnly": read_only,
         "connectors": list,
         "settings": crate::manage::describe_settings(&core.config),
-        "transcription": core.transcriber.settings(session(&core, &headers)),
+        "transcription": core.bot.transcriber.settings(session(&core, &headers)),
         "build": crate::core::build_info(session(&core, &headers)),
         "delivery": delivery(&core),
         "webhook": {
-            "configured": core.config.webhook.url.is_some(),
-            "orcaHookId": core.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
+            "configured": core.bot.config.webhook.url.is_some(),
+            "orcaHookId": core.bot.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
             "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
             "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
-            "credentialsRejected": core.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
+            "credentialsRejected": core.bot.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
         },
         "pending": {"buffered": buffered},
     })))
@@ -984,18 +985,18 @@ async fn mark_request(
 /// How messages reach the bot now: `webhook`, `outbox` (they wait until a webhook is set) or
 /// `none` (no webhook and no Orca bot: they are dropped).
 fn delivery(core: &Core) -> Value {
-    let mode = match (&core.config.webhook.url, &core.config.orca_bot_id) {
+    let mode = match (&core.bot.config.webhook.url, &core.bot.config.orca_bot_id) {
         (Some(_), _) => "webhook",
         (None, Some(_)) => "outbox",
         (None, None) => "none",
     };
-    json!({"mode": mode, "outbox": core.outbox.len()})
+    json!({"mode": mode, "outbox": core.bot.outbox.len()})
 }
 
 /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
 async fn outbox(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    Ok(Json(json!({"ok": true, "items": core.outbox.list()})))
+    Ok(Json(json!({"ok": true, "items": core.bot.outbox.list()})))
 }
 
 /// The plugin delivered a batch: the relay is done with it. An unknown id is a `404` (already
@@ -1006,7 +1007,7 @@ async fn outbox_done(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    if !core.outbox.done(&id) {
+    if !core.bot.outbox.done(&id) {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no batch {id} in the outbox")));
     }
     Ok(Json(json!({"ok": true})))
@@ -1015,7 +1016,7 @@ async fn outbox_done(
 /// A test message through the path messages take now (webhook or outbox).
 async fn test_message(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    match core.send_test().await {
+    match core.bot.send_test().await {
         Ok(via) => Ok(Json(json!({"ok": true, "via": via}))),
         Err(e) => Err(ApiError(StatusCode::BAD_GATEWAY, e)),
     }
@@ -1051,7 +1052,7 @@ async fn file(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     guard(&core, &headers, Scope::Send)?;
-    let path = resolve(&core.config.inbox_dir, &id)
+    let path = resolve(&core.bot.config.inbox_dir, &id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;
     let data =
         tokio::fs::read(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;

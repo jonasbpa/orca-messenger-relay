@@ -326,20 +326,11 @@ impl Core {
             tokio::spawn(async move {
                 core.converge(&id).await;
                 if let Some(channel) = channel {
-                    core.replay_channel(&channel);
+                    core.bot.replay_channel(&channel);
                 }
             });
         }
         self.publish(serde_json::json!({"type": "connectors"}));
-    }
-
-    /// Messages kept for a channel nothing served until now.
-    fn replay_channel(self: &Arc<Self>, channel: &str) {
-        for b in self.store.buffered().unwrap_or_default() {
-            if b.channel == channel && !self.seen(&crate::forward::dedupe_key(channel, &b.message)) {
-                self.start_processing(b.channel, b.message);
-            }
-        }
     }
 
     /// Makes the slot run what its handle wants (nothing, when the connector is gone).
@@ -441,7 +432,7 @@ impl Core {
         params.instance = c.id.clone();
         params.state_dir = state_dir.to_string_lossy().into_owned();
         params.inbox_dir = self.config.inbox_dir.to_string_lossy().into_owned();
-        params.bot_name = self.config.bot_name.clone();
+        params.bot_name = self.bot.config.name.clone();
         params.settings = c.settings.clone();
         let ctx = ConnectorContext {
             params,

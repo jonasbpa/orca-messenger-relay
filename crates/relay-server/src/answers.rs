@@ -19,18 +19,18 @@ impl Core {
         let channel = handle.config.channel.clone();
         let mut result = AnswerResult::default();
         if !handle.allowed.iter().any(|a| a == &answer.sender) {
-            self.audit.write("callback-ignored", json!({"channel": channel}));
+            self.bot.audit.write("callback-ignored", json!({"channel": channel}));
             return result;
         }
         if let Some(poll_id) = &answer.poll_id {
-            let Ok(Some(poll)) = self.store.find_poll(&channel, poll_id) else { return result };
+            let Ok(Some(poll)) = self.bot.store.find_poll(&channel, poll_id) else { return result };
             if poll.answered {
                 return result;
             }
             let ids = answer.option_ids.clone().unwrap_or_default();
             // A retracted vote: wait for the next one.
             let Some(item) = poll_answer(&poll.question, &poll.options, &ids) else { return result };
-            if !self.store.mark_poll_answered(&channel, poll_id).unwrap_or(false) {
+            if !self.bot.store.mark_poll_answered(&channel, poll_id).unwrap_or(false) {
                 return result;
             }
             // Closed so the vote is final and the owner sees the result.
@@ -47,12 +47,12 @@ impl Core {
                 vec![item],
                 now_ms(),
             );
-            self.forward_answer(&channel, payload);
+            self.bot.forward_answer(&channel, payload);
             return result;
         }
 
         let (Some(chat), Some(message_id)) = (&answer.chat, &answer.message_id) else { return result };
-        let question = match self.store.find_question(&channel, chat, message_id) {
+        let question = match self.bot.store.find_question(&channel, chat, message_id) {
             Ok(Some(q)) => q,
             Ok(None) => {
                 result.toast = Some("This question is no longer open.".into());
@@ -70,7 +70,7 @@ impl Core {
             return result;
         };
         // Synchronous since the lookup: no other tap can have answered in between.
-        if let Err(e) = self.store.set_answers(&channel, chat, message_id, &tap.answers) {
+        if let Err(e) = self.bot.store.set_answers(&channel, chat, message_id, &tap.answers) {
             warn!("could not store the answer: {e}");
             return result;
         }
@@ -95,7 +95,7 @@ impl Core {
             tap.answered,
             now_ms(),
         );
-        self.forward_answer(&channel, payload);
+        self.bot.forward_answer(&channel, payload);
         result
     }
 }

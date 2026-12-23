@@ -67,7 +67,7 @@ pub async fn run(
     let listen = config.api.listen;
     let tls = config.api.tls_cert.clone().zip(config.api.tls_key.clone());
     let core = Core::new(config, store, options.factory, options.legacy_telegram)?;
-    core.transcriber.report();
+    core.bot.transcriber.report();
 
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
