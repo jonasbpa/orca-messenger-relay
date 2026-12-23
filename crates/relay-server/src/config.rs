@@ -477,6 +477,199 @@ pub fn parse(text: &str, file: &Path, env: &Env, cwd: &Path) -> Result<Config, S
     build(fc, Some(file), env, cwd)
 }
 
+/// A secret given in the file, or read from the file it names.
+fn file_secret(
+    cwd: &Path,
+    inline: Option<String>,
+    file: Option<String>,
+    key: &str,
+    errors: &mut Errors,
+) -> Option<String> {
+    inline.or_else(|| {
+        file.and_then(|f| {
+            read_secret(&absolute(cwd, &f).to_string_lossy()).map_err(|e| errors.add(key, e)).ok()
+        })
+    })
+}
+
+fn api_config(file: FileApi, env: &Env, cwd: &Path, errors: &mut Errors) -> ApiConfig {
+    let host = env_str(env, "RELAY_HOST");
+    let port = env_str(env, "RELAY_PORT");
+    let listen = match (file.listen, host, port) {
+        (listen, None, None) => listen.unwrap_or_else(|| "127.0.0.1:7780".into()),
+        (listen, host, port) => {
+            let from_file: Option<SocketAddr> = listen.as_deref().and_then(|l| l.parse().ok());
+            let host = host.unwrap_or_else(|| from_file.map_or("127.0.0.1".into(), |a| a.ip().to_string()));
+            let port = port.unwrap_or_else(|| from_file.map_or("7780".into(), |a| a.port().to_string()));
+            let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
+            if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+        }
+    };
+    let listen: SocketAddr = listen.parse().unwrap_or_else(|_| {
+        errors.add("RELAY_HOST/RELAY_PORT", format!("invalid listen address {listen}"));
+        SocketAddr::from(([127, 0, 0, 1], 7780))
+    });
+    let allow_non_loopback =
+        env_flag(env, "RELAY_ALLOW_NON_LOOPBACK", errors).or(file.allow_non_loopback).unwrap_or(false);
+    let tls_cert = env_str(env, "RELAY_TLS_CERT").or(file.tls_cert).map(|p| absolute(cwd, &p));
+    let tls_key = env_str(env, "RELAY_TLS_KEY").or(file.tls_key).map(|p| absolute(cwd, &p));
+    if tls_cert.is_some() != tls_key.is_some() {
+        errors.add("RELAY_TLS_CERT/RELAY_TLS_KEY", "give both the certificate and the key");
+    }
+    if !is_loopback(&listen) && !allow_non_loopback {
+        errors.add(
+            "RELAY_HOST",
+            "must be a loopback address (set RELAY_ALLOW_NON_LOOPBACK=true to listen on a private network)",
+        );
+    }
+    let token = env_secret(env, "RELAY_API_TOKEN", cwd, errors)
+        .or_else(|| file_secret(cwd, file.token, file.token_file, "api.token_file", errors));
+    let admin_token = env_secret(env, "RELAY_ADMIN_TOKEN", cwd, errors).or_else(|| {
+        file_secret(cwd, file.admin_token, file.admin_token_file, "api.admin_token_file", errors)
+    });
+    for (key, t) in [("RELAY_API_TOKEN", &token), ("RELAY_ADMIN_TOKEN", &admin_token)] {
+        if t.as_ref().is_some_and(|t| t.len() < MIN_TOKEN) {
+            errors.add(key, format!("must be at least {MIN_TOKEN} characters"));
+        }
+    }
+    let public_url =
+        env_str(env, "RELAY_PUBLIC_URL").or(file.public_url).map(|u| u.trim_end_matches('/').to_string());
+    if public_url.as_deref().is_some_and(|u| !valid_url(u)) {
+        errors.add("RELAY_PUBLIC_URL", "must be an http(s) URL");
+    }
+
+    let restrict_files = env_flag(env, "RELAY_RESTRICT_FILES", errors).or(file.restrict_files);
+    let send_dirs: Vec<PathBuf> = match env.get("RELAY_SEND_DIRS").filter(|v| !v.trim().is_empty()) {
+        Some(v) => std::env::split_paths(v).map(|p| absolute(cwd, &p.to_string_lossy())).collect(),
+        None => file.send_dirs.iter().map(|p| absolute(cwd, p)).collect(),
+    };
+    ApiConfig {
+        listen,
+        token,
+        admin_token,
+        allow_non_loopback,
+        public_url,
+        tls_cert,
+        tls_key,
+        send_dirs,
+        restrict_files,
+    }
+}
+
+fn webhook_config(file: FileWebhook, env: &Env, cwd: &Path, errors: &mut Errors) -> WebhookConfig {
+    let url = env_str(env, "RELAY_WEBHOOK_URL").or(file.url);
+    if url.as_deref().is_some_and(|u| !valid_url(u)) {
+        errors.add("RELAY_WEBHOOK_URL", "must be an http(s) URL");
+    }
+    let token = env_secret(env, "RELAY_WEBHOOK_TOKEN", cwd, errors)
+        .or_else(|| file_secret(cwd, file.token, file.token_file, "webhook.token_file", errors));
+    let signing_key = env_secret(env, "RELAY_WEBHOOK_SIGNING_KEY", cwd, errors).or_else(|| {
+        file_secret(cwd, file.signing_key, file.signing_key_file, "webhook.signing_key_file", errors)
+    });
+    let signing_key = signing_key.as_deref().map(crate::signing::SigningKey::parse);
+    if let Some(Err(e)) = &signing_key {
+        // Name where the bad secret came from.
+        let from_env = ["RELAY_WEBHOOK_SIGNING_KEY", "RELAY_WEBHOOK_SIGNING_KEY_FILE"]
+            .iter()
+            .any(|k| env_str(env, k).is_some());
+        errors.add(if from_env { "RELAY_WEBHOOK_SIGNING_KEY" } else { "webhook.signing_key" }, e.clone());
+    }
+    let signing_key = signing_key.and_then(Result::ok);
+    let label = |key: &str, file: Option<String>, default: &str, errors: &mut Errors| {
+        let v = env_str(env, key).or(file).unwrap_or_else(|| default.into());
+        if v.is_empty() || v.len() > 64 {
+            errors.add(key, "must be 1-64 characters");
+        }
+        v
+    };
+    let bot_label = label("RELAY_WEBHOOK_BOT_LABEL", file.bot_label, "bot", errors);
+    let relay_label = label("RELAY_WEBHOOK_RELAY_LABEL", file.relay_label, "relay", errors);
+    WebhookConfig {
+        url,
+        token,
+        signing_key,
+        bot_label,
+        relay_label,
+        rejected_retry: std::time::Duration::from_secs(60),
+    }
+}
+
+/// The cap of a batch is never shorter than the quiet time.
+fn debounce_config(file: FileDebounce, env: &Env, errors: &mut Errors) -> DebounceConfig {
+    let quiet_ms = env_ms(env, "RELAY_DEBOUNCE_MS", errors).or(file.quiet_ms).unwrap_or(8_000);
+    let max_wait_ms =
+        env_ms(env, "RELAY_DEBOUNCE_MAX_WAIT_MS", errors).or(file.max_wait_ms).unwrap_or(30_000);
+    let answer_quiet_ms =
+        env_ms(env, "RELAY_ANSWER_DEBOUNCE_MS", errors).or(file.answer_quiet_ms).unwrap_or(3_000);
+    let answer_max_wait_ms = env_ms(env, "RELAY_ANSWER_DEBOUNCE_MAX_WAIT_MS", errors)
+        .or(file.answer_max_wait_ms)
+        .unwrap_or(10_000);
+    DebounceConfig {
+        quiet_ms,
+        max_wait_ms: max_wait_ms.max(quiet_ms),
+        answer_quiet_ms,
+        answer_max_wait_ms: answer_max_wait_ms.max(answer_quiet_ms),
+    }
+}
+
+fn transcription_config(
+    file: FileTranscription,
+    env: &Env,
+    cwd: &Path,
+    errors: &mut Errors,
+) -> TranscriptionConfig {
+    TranscriptionConfig {
+        enabled: env_flag(env, "RELAY_TRANSCRIPTION_ENABLED", errors).or(file.enabled),
+        ffmpeg: tool_path(
+            cwd,
+            env_str(env, "RELAY_FFMPEG_BIN").or(file.ffmpeg).unwrap_or_else(|| "ffmpeg".into()),
+        ),
+        whisper: env_str(env, "RELAY_WHISPER_BIN").or(file.whisper).map(|v| tool_path(cwd, v)),
+        model: env_str(env, "RELAY_WHISPER_MODEL")
+            .or(file.model)
+            .map(|v| absolute(cwd, &v).to_string_lossy().into_owned()),
+        language: env_str(env, "RELAY_WHISPER_LANG").or(file.language).unwrap_or_else(|| "auto".into()),
+        echo: env_flag(env, "RELAY_TRANSCRIPT_ECHO", errors).or(file.echo).unwrap_or(true),
+    }
+}
+
+/// One connector of the file; `at` names it in errors.
+fn connector_config(c: FileConnector, at: &str, errors: &mut Errors) -> ConnectorConfig {
+    if c.id.is_empty() || !c.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+        errors.add(&format!("{at}.id"), "must be letters, digits, - or _");
+    }
+    if !matches!(c.kind.as_str(), "telegram" | "whatsapp-rust" | "external") {
+        errors.add(&format!("{at}.kind"), "must be telegram, whatsapp-rust or external");
+    }
+    if c.kind == "external" && c.command.is_empty() {
+        errors.add(&format!("{at}.command"), "an external connector needs a command");
+    }
+    let settings =
+        c.settings.map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).unwrap_or_else(|| json!({}));
+    if let Some(g) = settings.get("groups")
+        && g.as_str().and_then(GroupMode::parse).is_none()
+    {
+        errors.add(&format!("{at}.settings.groups"), "must be off, mentions or all");
+    }
+    if let Some(g) = settings.get("groupSenders")
+        && !matches!(g.as_str(), Some("allowed" | "anyone"))
+    {
+        errors.add(&format!("{at}.settings.groupSenders"), "must be allowed or anyone");
+    }
+    ConnectorConfig {
+        channel: c.channel.unwrap_or_else(|| default_channel(&c.kind, &c.id)),
+        id: c.id,
+        kind: c.kind,
+        command: c.command,
+        name: c.name,
+        folder: c.folder.map(PathBuf::from),
+        approved: c.approved,
+        secrets: c.secrets,
+        settings,
+        enabled: c.enabled.unwrap_or(true),
+    }
+}
+
 fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<Config, String> {
     let mut errors = Errors(Vec::new());
     let mut ignored = Vec::new();
@@ -501,131 +694,10 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
         .or(fc.database)
         .map_or_else(|| state_dir.join("relay.db"), |p| absolute(&state_dir, &p));
 
-    // API.
-    let host = env_str(env, "RELAY_HOST");
-    let port = env_str(env, "RELAY_PORT");
-    let listen = match (fc.api.listen, host, port) {
-        (listen, None, None) => listen.unwrap_or_else(|| "127.0.0.1:7780".into()),
-        (listen, host, port) => {
-            let from_file: Option<SocketAddr> = listen.as_deref().and_then(|l| l.parse().ok());
-            let host = host.unwrap_or_else(|| from_file.map_or("127.0.0.1".into(), |a| a.ip().to_string()));
-            let port = port.unwrap_or_else(|| from_file.map_or("7780".into(), |a| a.port().to_string()));
-            let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
-            if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
-        }
-    };
-    let listen: SocketAddr = listen.parse().unwrap_or_else(|_| {
-        errors.add("RELAY_HOST/RELAY_PORT", format!("invalid listen address {listen}"));
-        SocketAddr::from(([127, 0, 0, 1], 7780))
-    });
-    let allow_non_loopback =
-        env_flag(env, "RELAY_ALLOW_NON_LOOPBACK", &mut errors).or(fc.api.allow_non_loopback).unwrap_or(false);
-    let tls_cert = env_str(env, "RELAY_TLS_CERT").or(fc.api.tls_cert).map(|p| absolute(cwd, &p));
-    let tls_key = env_str(env, "RELAY_TLS_KEY").or(fc.api.tls_key).map(|p| absolute(cwd, &p));
-    if tls_cert.is_some() != tls_key.is_some() {
-        errors.add("RELAY_TLS_CERT/RELAY_TLS_KEY", "give both the certificate and the key");
-    }
-    if !is_loopback(&listen) && !allow_non_loopback {
-        errors.add(
-            "RELAY_HOST",
-            "must be a loopback address (set RELAY_ALLOW_NON_LOOPBACK=true to listen on a private network)",
-        );
-    }
-    let file_secret = |inline: Option<String>, file: Option<String>, key: &str, errors: &mut Errors| {
-        inline.or_else(|| {
-            file.and_then(|f| {
-                read_secret(&absolute(cwd, &f).to_string_lossy()).map_err(|e| errors.add(key, e)).ok()
-            })
-        })
-    };
-    let token = env_secret(env, "RELAY_API_TOKEN", cwd, &mut errors)
-        .or_else(|| file_secret(fc.api.token, fc.api.token_file, "api.token_file", &mut errors));
-    let admin_token = env_secret(env, "RELAY_ADMIN_TOKEN", cwd, &mut errors).or_else(|| {
-        file_secret(fc.api.admin_token, fc.api.admin_token_file, "api.admin_token_file", &mut errors)
-    });
-    for (key, t) in [("RELAY_API_TOKEN", &token), ("RELAY_ADMIN_TOKEN", &admin_token)] {
-        if t.as_ref().is_some_and(|t| t.len() < MIN_TOKEN) {
-            errors.add(key, format!("must be at least {MIN_TOKEN} characters"));
-        }
-    }
-    let public_url =
-        env_str(env, "RELAY_PUBLIC_URL").or(fc.api.public_url).map(|u| u.trim_end_matches('/').to_string());
-    if public_url.as_deref().is_some_and(|u| !valid_url(u)) {
-        errors.add("RELAY_PUBLIC_URL", "must be an http(s) URL");
-    }
-
-    let restrict_files = env_flag(env, "RELAY_RESTRICT_FILES", &mut errors).or(fc.api.restrict_files);
-    let send_dirs: Vec<PathBuf> = match env.get("RELAY_SEND_DIRS").filter(|v| !v.trim().is_empty()) {
-        Some(v) => std::env::split_paths(v).map(|p| absolute(cwd, &p.to_string_lossy())).collect(),
-        None => fc.api.send_dirs.iter().map(|p| absolute(cwd, p)).collect(),
-    };
-
-    // Webhook.
-    let webhook_url = env_str(env, "RELAY_WEBHOOK_URL").or(fc.webhook.url);
-    if webhook_url.as_deref().is_some_and(|u| !valid_url(u)) {
-        errors.add("RELAY_WEBHOOK_URL", "must be an http(s) URL");
-    }
-    let webhook_token = env_secret(env, "RELAY_WEBHOOK_TOKEN", cwd, &mut errors)
-        .or_else(|| file_secret(fc.webhook.token, fc.webhook.token_file, "webhook.token_file", &mut errors));
-    let signing_key = env_secret(env, "RELAY_WEBHOOK_SIGNING_KEY", cwd, &mut errors).or_else(|| {
-        file_secret(
-            fc.webhook.signing_key,
-            fc.webhook.signing_key_file,
-            "webhook.signing_key_file",
-            &mut errors,
-        )
-    });
-    let signing_key = signing_key.as_deref().map(crate::signing::SigningKey::parse);
-    if let Some(Err(e)) = &signing_key {
-        // Name where the bad secret came from.
-        let from_env = ["RELAY_WEBHOOK_SIGNING_KEY", "RELAY_WEBHOOK_SIGNING_KEY_FILE"]
-            .iter()
-            .any(|k| env_str(env, k).is_some());
-        errors.add(if from_env { "RELAY_WEBHOOK_SIGNING_KEY" } else { "webhook.signing_key" }, e.clone());
-    }
-    let signing_key = signing_key.and_then(Result::ok);
-    let label = |key: &str, file: Option<String>, default: &str, errors: &mut Errors| {
-        let v = env_str(env, key).or(file).unwrap_or_else(|| default.into());
-        if v.is_empty() || v.len() > 64 {
-            errors.add(key, "must be 1-64 characters");
-        }
-        v
-    };
-    let bot_label = label("RELAY_WEBHOOK_BOT_LABEL", fc.webhook.bot_label, "bot", &mut errors);
-    let relay_label = label("RELAY_WEBHOOK_RELAY_LABEL", fc.webhook.relay_label, "relay", &mut errors);
-
-    // Debounce: the cap is never shorter than the quiet time.
-    let quiet_ms = env_ms(env, "RELAY_DEBOUNCE_MS", &mut errors).or(fc.debounce.quiet_ms).unwrap_or(8_000);
-    let max_wait_ms =
-        env_ms(env, "RELAY_DEBOUNCE_MAX_WAIT_MS", &mut errors).or(fc.debounce.max_wait_ms).unwrap_or(30_000);
-    let answer_quiet_ms =
-        env_ms(env, "RELAY_ANSWER_DEBOUNCE_MS", &mut errors).or(fc.debounce.answer_quiet_ms).unwrap_or(3_000);
-    let answer_max_wait_ms = env_ms(env, "RELAY_ANSWER_DEBOUNCE_MAX_WAIT_MS", &mut errors)
-        .or(fc.debounce.answer_max_wait_ms)
-        .unwrap_or(10_000);
-    let debounce = DebounceConfig {
-        quiet_ms,
-        max_wait_ms: max_wait_ms.max(quiet_ms),
-        answer_quiet_ms,
-        answer_max_wait_ms: answer_max_wait_ms.max(answer_quiet_ms),
-    };
-
-    let transcription = TranscriptionConfig {
-        enabled: env_flag(env, "RELAY_TRANSCRIPTION_ENABLED", &mut errors).or(fc.transcription.enabled),
-        ffmpeg: tool_path(
-            cwd,
-            env_str(env, "RELAY_FFMPEG_BIN").or(fc.transcription.ffmpeg).unwrap_or_else(|| "ffmpeg".into()),
-        ),
-        whisper: env_str(env, "RELAY_WHISPER_BIN").or(fc.transcription.whisper).map(|v| tool_path(cwd, v)),
-        model: env_str(env, "RELAY_WHISPER_MODEL")
-            .or(fc.transcription.model)
-            .map(|v| absolute(cwd, &v).to_string_lossy().into_owned()),
-        language: env_str(env, "RELAY_WHISPER_LANG")
-            .or(fc.transcription.language)
-            .unwrap_or_else(|| "auto".into()),
-        echo: env_flag(env, "RELAY_TRANSCRIPT_ECHO", &mut errors).or(fc.transcription.echo).unwrap_or(true),
-    };
-
+    let api = api_config(fc.api, env, cwd, &mut errors);
+    let webhook = webhook_config(fc.webhook, env, cwd, &mut errors);
+    let debounce = debounce_config(fc.debounce, env, &mut errors);
+    let transcription = transcription_config(fc.transcription, env, cwd, &mut errors);
     let all_label = env_str(env, "RELAY_TELEGRAM_ALL_LABEL")
         .or(fc.questions.all_label)
         .unwrap_or_else(|| relay_core::questions::DEFAULT_ALL_LABEL.into());
@@ -636,40 +708,7 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
     // Connectors from the file.
     let mut connectors: Vec<ConnectorConfig> = Vec::new();
     for (i, c) in fc.connectors.into_iter().enumerate() {
-        let at = format!("connector[{i}]");
-        if c.id.is_empty() || !c.id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
-            errors.add(&format!("{at}.id"), "must be letters, digits, - or _");
-        }
-        if !matches!(c.kind.as_str(), "telegram" | "whatsapp-rust" | "external") {
-            errors.add(&format!("{at}.kind"), "must be telegram, whatsapp-rust or external");
-        }
-        if c.kind == "external" && c.command.is_empty() {
-            errors.add(&format!("{at}.command"), "an external connector needs a command");
-        }
-        let settings =
-            c.settings.map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).unwrap_or_else(|| json!({}));
-        if let Some(g) = settings.get("groups")
-            && g.as_str().and_then(GroupMode::parse).is_none()
-        {
-            errors.add(&format!("{at}.settings.groups"), "must be off, mentions or all");
-        }
-        if let Some(g) = settings.get("groupSenders")
-            && !matches!(g.as_str(), Some("allowed" | "anyone"))
-        {
-            errors.add(&format!("{at}.settings.groupSenders"), "must be allowed or anyone");
-        }
-        connectors.push(ConnectorConfig {
-            channel: c.channel.unwrap_or_else(|| default_channel(&c.kind, &c.id)),
-            id: c.id,
-            kind: c.kind,
-            command: c.command,
-            name: c.name,
-            folder: c.folder.map(PathBuf::from),
-            approved: c.approved,
-            secrets: c.secrets,
-            settings,
-            enabled: c.enabled.unwrap_or(true),
-        });
+        connectors.push(connector_config(c, &format!("connector[{i}]"), &mut errors));
     }
 
     apply_telegram_env(env, cwd, &mut connectors, &mut errors);
@@ -707,25 +746,8 @@ fn build(fc: FileConfig, file: Option<&Path>, env: &Env, cwd: &Path) -> Result<C
         state_dir,
         inbox_dir,
         database,
-        api: ApiConfig {
-            listen,
-            token,
-            admin_token,
-            allow_non_loopback,
-            public_url,
-            tls_cert,
-            tls_key,
-            send_dirs,
-            restrict_files,
-        },
-        webhook: WebhookConfig {
-            url: webhook_url,
-            token: webhook_token,
-            signing_key,
-            bot_label,
-            relay_label,
-            rejected_retry: std::time::Duration::from_secs(60),
-        },
+        api,
+        webhook,
         debounce,
         transcription,
         all_label,
