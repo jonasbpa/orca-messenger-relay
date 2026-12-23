@@ -1110,6 +1110,9 @@ pub struct NewBot {
     /// The bot's id in Orca.
     pub id: String,
     pub name: Option<String>,
+    /// Folders it may send files from, besides received files and uploads. Only from this
+    /// computer: they open files here.
+    pub send_dirs: Option<Vec<String>>,
 }
 
 fn central_doc(text: &str) -> Result<DocumentMut, EditError> {
@@ -1135,6 +1138,12 @@ pub fn apply_add_bot(text: &str, bot: &NewBot) -> Result<String, EditError> {
     table.insert("id", value(id));
     if let Some(name) = bot.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         table.insert("name", value(name));
+    }
+    if let Some(dirs) = bot.send_dirs.as_ref().filter(|d| !d.is_empty()) {
+        if !dirs.iter().all(|d| Path::new(d).is_absolute()) {
+            return Err(invalid("sendDirs: write whole paths"));
+        }
+        table.insert("send_dirs", value(dirs.iter().collect::<toml_edit::Array>()));
     }
     doc.entry("bot")
         .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))

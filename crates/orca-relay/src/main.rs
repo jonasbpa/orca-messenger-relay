@@ -391,6 +391,7 @@ fn main() -> ExitCode {
                         "dataDir": setup::user_data_dir(),
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
+                        "databaseVersion": relay_store::SCHEMA_VERSION,
                         "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true, "mcpExactBot": true, "severalBots": true },
                         "build": relay_server::core::build_info(false),
                     })

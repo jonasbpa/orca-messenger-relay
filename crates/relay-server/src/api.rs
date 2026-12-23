@@ -982,7 +982,10 @@ async fn add_bot(
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
     let bot: crate::manage::NewBot =
-        serde_json::from_value(parse_json(&body)?).map_err(|_| bad("expected {id, name?}"))?;
+        serde_json::from_value(parse_json(&body)?).map_err(|_| bad("expected {id, name?, sendDirs?}"))?;
+    if bot.send_dirs.is_some() && !session(&core, &headers) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "sendDirs is set on the relay's computer".into()));
+    }
     let _one = core.edit_lock.lock().await;
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));

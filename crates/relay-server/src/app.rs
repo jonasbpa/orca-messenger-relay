@@ -137,10 +137,29 @@ pub async fn run(
             }
         }
     });
+    let trial = core.central() && crate::trial::asked(&core.config.state_dir);
+    if trial {
+        core.trial.begin();
+    }
     core.start_connectors().await;
     core.rearm_leaves();
-    core.replay();
-    core.listen();
+    if trial {
+        // Connection states are heard; messages, new and old, wait until the update is approved.
+        info!("an update is being checked: messages wait");
+        core.listen();
+        let core = core.clone();
+        tokio::spawn(async move {
+            if crate::trial::approved(&core.config.state_dir, core.stream_stop.subscribe()).await {
+                core.replay();
+                core.trial.pass();
+            } else {
+                core.trial.fail();
+            }
+        });
+    } else {
+        core.replay();
+        core.listen();
+    }
 
     let summary = format!(
         "relay listening on {}://{listen} ({}, connectors: {})",

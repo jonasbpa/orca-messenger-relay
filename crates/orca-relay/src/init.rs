@@ -11,6 +11,10 @@ pub struct InitArgs {
     /// Where to write the file (default: the user config folder).
     #[arg(long)]
     pub path: Option<PathBuf>,
+    /// Write the settings of a relay for several bots, still without any: bots and connections
+    /// are added in the Orca panel, through the API or by hand.
+    #[arg(long, conflicts_with_all = ["bot_name", "webhook_url", "telegram_token", "telegram_users", "whatsapp", "allowed_numbers", "orca_bot_id", "send_dirs"])]
+    pub shared: bool,
     /// Folder for the database, inbox and logs (default: the user data folder).
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
@@ -61,6 +65,16 @@ fn quote(s: &str) -> String {
 
 fn list(items: &[String]) -> String {
     format!("[{}]", items.iter().map(|i| quote(i)).collect::<Vec<_>>().join(", "))
+}
+
+/// The text of a file for several bots. It needs no token: the owner's is made at each start and
+/// written to the discovery file.
+fn render_shared(state_dir: &str, listen: &str) -> String {
+    format!(
+        "# orca-relay configuration for several bots. Keep this file private: it holds tokens.\nversion = 2\nstate_dir = {}\n\n[api]\nlisten = {}\n",
+        quote(state_dir),
+        quote(listen)
+    )
 }
 
 /// The file's text (secrets included; written with private permissions).
@@ -143,13 +157,16 @@ pub fn init(a: InitArgs) -> anyhow::Result<bool> {
         Some(s) => s.clone(),
         None => user_data_dir().ok_or_else(|| anyhow::anyhow!("no user data folder; pass --state-dir"))?,
     };
-    let text = render(&a, &state_dir.to_string_lossy(), &token()?);
+    let state_dir = state_dir.to_string_lossy();
+    let text =
+        if a.shared { render_shared(&state_dir, &a.listen) } else { render(&a, &state_dir, &token()?) };
     if a.force && path.exists() {
         relay_server::private_file::replace(&path, text.as_bytes())?;
     } else {
         write_private(&path, &text)?;
     }
-    println!("wrote {} (the API token is in it)", path.display());
+    let note = if a.shared { "" } else { " (the API token is in it)" };
+    println!("wrote {}{note}", path.display());
     println!("next: fill in what is missing, then `orca-relay doctor` and `orca-relay run`");
     Ok(true)
 }
@@ -162,6 +179,7 @@ mod tests {
     fn writes_a_config_the_relay_accepts() {
         let args = InitArgs {
             path: None,
+            shared: false,
             state_dir: None,
             bot_name: "Nova \"the\" bot".into(),
             webhook_url: Some("https://example.invalid/hook".into()),
@@ -193,6 +211,12 @@ mod tests {
         let config = relay_server::config::load(Some(&file), &Default::default(), &dir).unwrap();
         assert!(config.restricted_files());
         assert_eq!(config.api.send_dirs, limited.send_dirs);
+
+        let file = dir.join("shared.toml");
+        write_private(&file, &render_shared(&dir.join("data").to_string_lossy(), "127.0.0.1:7782")).unwrap();
+        let config = relay_server::config::load(Some(&file), &Default::default(), &dir).unwrap();
+        assert!(config.central.as_ref().is_some_and(|c| c.bots.is_empty() && c.problems.is_empty()));
+        assert_eq!((config.api.listen.port(), config.state_dir), (7782, dir.join("data")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

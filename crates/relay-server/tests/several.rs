@@ -1101,13 +1101,18 @@ async fn a_bot_comes_and_goes_without_the_others_noticing() {
     let (tg, wa) = (&relay.mocks["tg"], &relay.mocks["wa"]);
     let owner = relay.key("");
     let atlas = relay.key("atlas");
-    let new = json!({"id": "comet", "name": "Comet"});
+    let outbox = relay.dir.join("comet-outbox");
+    let new = json!({"id": "comet", "name": "Comet", "sendDirs": [outbox]});
     // Only the owner adds one, and only once.
     assert_eq!(relay.call(&atlas, None, "POST /v1/bots", Some(new.clone())).await.0, 403);
     let (status, body) = relay.call(&owner, None, "POST /v1/bots", Some(new.clone())).await;
     assert_eq!((status, &body["restarting"]), (200, &json!(false)), "{body}");
     assert_eq!(relay.call(&owner, None, "POST /v1/bots", Some(new)).await.0, 409);
     assert_eq!(relay.call(&owner, None, "POST /v1/bots", Some(json!({"id": " "}))).await.0, 400);
+    let relative = json!({"id": "lyra", "sendDirs": ["outbox"]});
+    assert_eq!(relay.call(&owner, None, "POST /v1/bots", Some(relative)).await.0, 400);
+    let text = std::fs::read_to_string(relay.dir.join("relay.toml")).unwrap();
+    assert!(text.contains("comet-outbox"));
     // Its tools find a key, and it answers where the owner puts it.
     assert_ne!(relay.key("comet"), atlas);
     let route = json!({"routes": [{"id": FREE_GROUP, "bot": "comet"}]});
@@ -1150,6 +1155,59 @@ async fn a_bot_comes_and_goes_without_the_others_noticing() {
     let nova = view["bots"].as_array().unwrap().iter().find(|b| b["id"] == "nova").unwrap();
     assert_eq!((&nova["running"], &nova["pending"]["buffered"]), (&json!(true), &json!(0)));
     relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_wait_while_an_update_is_checked() {
+    // One message was left by the version before.
+    let marker = |dir: &Path| dir.join("checking-update");
+    let relay = relay_with(
+        "trial",
+        |t| t,
+        |dir| {
+            waiting(dir, "nova", "telegram", &message("1", "42", "42", "from before"), 0);
+            std::fs::write(marker(dir), "").unwrap();
+        },
+    )
+    .await;
+    let (tg, wa) = (relay.mocks["tg"].clone(), &relay.mocks["wa"]);
+    // Whoever checks sees the connections; the bots get nothing, old or new.
+    let sent = tokio::spawn({
+        let tg = tg.clone();
+        async move { tg.send(message("2", "42", "42", "new")).await }
+    });
+    wa.connected().await;
+    let owner = relay.key("");
+    for _ in 0..100 {
+        let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+        let wa = view["connectors"].as_array().unwrap().iter().find(|c| c["id"] == "wa").unwrap().clone();
+        if wa["state"] == "connected" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!sent.is_finished() && relay.nova.calls().is_empty());
+
+    std::fs::remove_file(marker(&relay.dir)).unwrap();
+    assert!(sent.await.unwrap().unwrap().accepted);
+    eventually(|| {
+        let texts: String = relay.nova.calls().iter().map(|c| c["text"].to_string()).collect();
+        texts.contains("from before") && texts.contains("new")
+    })
+    .await;
+    relay.stop().await;
+
+    // Stopped before a decision: the message was not taken, and the file says so.
+    let mut relay = relay_with("trial-back", |t| t, |dir| std::fs::write(marker(dir), "").unwrap()).await;
+    let tg = relay.mocks["tg"].clone();
+    let sent = tokio::spawn(async move { tg.send(message("3", "42", "42", "too early")).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = relay.stop.take().unwrap().send(());
+    relay.done.await.unwrap().unwrap();
+    assert!(sent.await.unwrap().is_err());
+    assert!(marker(&relay.dir).exists() && relay.nova.calls().is_empty());
+    let _ = std::fs::remove_dir_all(&relay.dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]

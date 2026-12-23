@@ -29,6 +29,7 @@ pub mod stdio;
 #[cfg(feature = "tls")]
 mod tls;
 pub mod transcriber;
+mod trial;
 
 pub use app::{Exit, RunOptions, build, run};
 pub use config::Config;

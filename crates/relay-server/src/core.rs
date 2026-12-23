@@ -307,6 +307,8 @@ pub struct Core {
     pub(crate) problems: RwLock<Vec<crate::central::SectionProblem>>,
     /// Bots and connections that wait for the owner after repeated crashes.
     pub(crate) held: Arc<Held>,
+    /// Whether messages wait for an update to be checked (`trial.rs`).
+    pub(crate) trial: crate::trial::Trial,
 }
 
 impl Core {
@@ -375,6 +377,7 @@ impl Core {
             discovery: Mutex::default(),
             problems,
             held,
+            trial: crate::trial::Trial::default(),
         });
         for bot in core.bots.running() {
             bot.attach(&core);
@@ -493,6 +496,12 @@ impl Core {
         }
         // Another connector already serves its account and has these messages too.
         if handle.duplicate() && !matches!(ev.event, Event::Log(_) | Event::Audit(_)) {
+            return;
+        }
+        if matches!(ev.event, Event::Inbound { .. } | Event::Stranger { .. } | Event::Answer { .. })
+            && !self.trial.passed().await
+        {
+            // Dropped without an answer: the connector offers it again to whoever runs next.
             return;
         }
         match ev.event {
