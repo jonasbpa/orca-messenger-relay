@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "messenger-relay",
   "name": "Messenger Relay",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Talk to an Orca bot from WhatsApp and Telegram. Sets up and runs a relay on your computer and lets you choose who may talk. Unofficial: not affiliated with WhatsApp, Meta or Telegram.",
   "license": "MIT",
   "repository": "https://github.com/jonasbpa/orca-messenger-relay",
