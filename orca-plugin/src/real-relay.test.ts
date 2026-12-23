@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, test } from 'orca/testing'
 import type { Connector, RelayInfo } from './protocol'
+import { forSelected, selectedView } from './selected-view'
 import { mountStrict } from './strict-host'
 import { realSys, relayPaths, type Sys } from './system'
 import * as main from './worker'
@@ -82,7 +83,7 @@ async function scene(bots?: () => unknown) {
       'statusBar.update': { ok: true }
     }
   } as Parameters<typeof mockHost>[0])
-  return { root, sys, env, cli, botHome, rows, host, worker: await mountStrict(main, { host }) }
+  return { root, sys, env, cli, botHome, rows, host, worker: forSelected(await mountStrict(main, { host })) }
 }
 
 optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () => {
@@ -101,21 +102,22 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () =>
     // relay stays up all along.
     const template = join(import.meta.dirname, '..', '..', 'connectors', 'template')
     const bot = { botId: 'e2e-bot' }
-    const found = await worker.request('relay.reviewConnector', { ...bot, path: template })
+    const own = { relay: 'e2e-bot' }
+    const found = await worker.request('relay.reviewConnector', { ...own, path: template })
     assert.ok('review' in found, JSON.stringify(found))
     assert.deepEqual(found.review.watched, { files: ['orca-connector.json', 'package.json', 'src/main.js'], entry: true })
-    let job = await worker.request('relay.startConnectorJob', { ...bot, kind: 'check', review: found.review.digest })
+    let job = await worker.request('relay.startConnectorJob', { ...own, kind: 'check', review: found.review.digest })
     while (job.state === 'running') {
       await new Promise((r) => setTimeout(r, 200))
-      job = await worker.request('relay.connectorJob', { ...bot, id: job.id })
+      job = await worker.request('relay.connectorJob', { ...own, id: job.id })
     }
     assert.equal(job.state, 'done', JSON.stringify(job))
     const id = found.suggest.id
     const planes = (view: unknown) => (view as { relay?: { connectors: Connector[] } }).relay?.connectors.find((c) => c.id === id)
-    const added = planes(await worker.request('relay.saveConnector', { ...bot, id, review: found.review.digest, channel: found.suggest.channel, enabled: true }))
+    const added = planes(await worker.request('relay.saveConnector', { ...own, id, review: found.review.digest, channel: found.suggest.channel, enabled: true }))
     assert.equal(added?.name, 'Paper Planes')
     assert.deepEqual(added?.custom?.settings.map((x) => x.key), ['passphrase', 'folder', 'paper'])
-    await worker.request('relay.saveConnector', { ...bot, id, settings: { passphrase: 'invented' }, addAllowed: ['amelia'] })
+    await worker.request('relay.saveConnector', { ...own, id, settings: { passphrase: 'invented' }, addAllowed: ['amelia'] })
     let now = planes(await worker.request('relay.view'))
     for (let i = 0; i < 40 && now?.state !== 'connected'; i++) {
       await new Promise((r) => setTimeout(r, 250))
@@ -124,16 +126,16 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () =>
     assert.equal(now?.state, 'connected', JSON.stringify(now))
     assert.deepEqual(now?.allowed, ['amelia'])
     assert.ok(!JSON.stringify(now).includes('invented'))
-    assert.equal(planes(await worker.request('relay.removeConnector', { ...bot, id })), undefined)
+    assert.equal(planes(await worker.request('relay.removeConnector', { ...own, id })), undefined)
     // Removing the relay from the bot, stopped and with a webhook Orca no longer has (invented;
     // nothing is sent to it): the relay's own settings file names it. A program still working in
     // the settings folder holds it for a moment, as a connector that is just ending does.
     await worker.request('relay.saveSettings', { ...bot, webhookUrl: 'https://connector.orca.dev/hooks/wh_A1b2C3d4E5f6G7h8/invented' })
-    await worker.request('relay.stop', bot)
+    await worker.request('relay.stop', own)
     const instance = join(relayPaths(sys).configDir, 'bots')
     const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2500)'], { cwd: join(instance, (await readdir(instance))[0]), stdio: 'ignore' })
     await new Promise((r) => holder.once('spawn', r))
-    const gone = await worker.request('relay.removeRelay', bot, { timeoutMs: 60000 } as never)
+    const gone = await worker.request('relay.removeRelay', own, { timeoutMs: 60000 } as never)
     assert.ok(gone.focus === 'bot' && gone.link === null && gone.notice === undefined, JSON.stringify(gone))
     assert.ok(cli.some((args) => args[0] === 'webhooks') && !cli.some((args) => args[0] === 'automations'), JSON.stringify(cli))
     assert.deepEqual(await readdir(instance), [])
@@ -173,6 +175,7 @@ optIn('the running relay of a deleted bot goes with its connector and files, and
   let stray = 0
   try {
     const bot = { botId: 'e2e-bot' }
+    const own = { relay: 'e2e-bot' }
     await worker.request('relay.create', { ...bot, mode: 'orca' }, { timeoutMs: 60000 } as never)
     await worker.request('relay.saveSettings', { ...bot, quietMs: 30000, webhookUrl: `http://127.0.0.1:${(webhook.address() as { port: number }).port}/invented` })
     // The template connector, changed to outlive the relay that started it.
@@ -185,11 +188,11 @@ optIn('the running relay of a deleted bot goes with its connector and files, and
     await writeFile(entry, (await readFile(entry, 'utf8')).replace(/process\.exit\(0\);\s*$/, 'setInterval(() => {}, 1000);') +
       `\n(await import('node:fs')).writeFileSync(${pidFile}, 'x');`)
     await writeFile(entry, `import { writeFileSync } from 'node:fs';\nwriteFileSync(${pidFile}, String(process.pid));\n${await readFile(entry, 'utf8')}`)
-    const found = await worker.request('relay.reviewConnector', { ...bot, path: folder })
+    const found = await worker.request('relay.reviewConnector', { ...own, path: folder })
     assert.ok('review' in found, JSON.stringify(found))
     const { id, channel } = found.suggest
-    await worker.request('relay.saveConnector', { ...bot, id, review: found.review.digest, channel, enabled: true })
-    await worker.request('relay.saveConnector', { ...bot, id, settings: { passphrase: 'invented', folder: hangar }, addAllowed: ['amelia'] })
+    await worker.request('relay.saveConnector', { ...own, id, review: found.review.digest, channel, enabled: true })
+    await worker.request('relay.saveConnector', { ...own, id, settings: { passphrase: 'invented', folder: hangar }, addAllowed: ['amelia'] })
     const relay = async () => (await worker.request('relay.view') as { relay?: RelayInfo }).relay
     const until = async (what: string, ok: () => Promise<boolean>) => {
       for (let i = 0; i < 60; i++) {
@@ -237,14 +240,14 @@ optIn('the running relay of a deleted bot goes with its connector and files, and
 optIn('the panel removes a running relay with no channel left, through Orca’s own checks', { skip }, async () => {
   const { root, sys, host, worker } = await scene()
   try {
-    const request = worker.request as (name: string, input?: unknown) => Promise<unknown>
+    const request = worker.whole.request as (name: string, input?: unknown) => Promise<unknown>
     const panel = new Store({ request: (name, input) => request(name, input) })
     // Both invented, and nothing is sent to them. The second is not a webhook of Orca's.
     for (const webhookUrl of ['https://connector.orca.dev/hooks/wh_A1b2C3d4E5f6G7h8/invented', 'https://hooks.example.invalid/x']) {
       await request('relay.create', { botId: 'e2e-bot', mode: 'orca' })
       await request('relay.saveSettings', { botId: 'e2e-bot', webhookUrl })
       await panel.refresh()
-      const v = panel.state.view
+      const v = panel.state.view && selectedView(panel.state.view)
       assert.ok(v?.focus === 'bot' && v.link?.running && 'relay' in v && v.relay?.webhook.configured && v.relay.connectors.length === 0, JSON.stringify(v))
       panel.askRemove()
       assert.ok(await panel.removeRelay(), panel.state.removeError ?? '')
@@ -264,6 +267,7 @@ optIn('a running relay goes while an open chat runs its own program as the tool'
   let tool: ReturnType<typeof spawn> | undefined
   try {
     const bot = { botId: 'e2e-bot' }
+    const own = { relay: 'e2e-bot' }
     await worker.request('relay.create', { ...bot, mode: 'orca' }, { timeoutMs: 60000 } as never)
     // As an update leaves it: the relay's own program in its data folder, run by the chat's agent.
     const exe = process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay'
@@ -275,7 +279,7 @@ optIn('a running relay goes while an open chat runs its own program as the tool'
     const answered = new Promise((r) => started.stdout.once('data', r))
     started.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}\n')
     await answered
-    const gone = await worker.request('relay.removeRelay', bot, { timeoutMs: 60000 } as never)
+    const gone = await worker.request('relay.removeRelay', own, { timeoutMs: 60000 } as never)
     assert.ok(gone.focus === 'bot' && gone.link === null && gone.notice === undefined, JSON.stringify(gone))
     assert.deepEqual(host.data().storage.managed, {})
     for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
@@ -290,7 +294,7 @@ optIn('a running relay goes while an open chat runs its own program as the tool'
   // The next start of the plugin deletes what was moved aside.
   const aside = async () => (await readdir(dataDir)).includes('removed-programs')
   assert.equal(await aside(), process.platform === 'win32')
-  const next = await mountStrict(main, { host })
+  const next = forSelected(await mountStrict(main, { host }))
   try {
     for (let i = 0; i < 40 && await aside(); i++) await new Promise((r) => setTimeout(r, 100))
     assert.ok(!(await aside()))

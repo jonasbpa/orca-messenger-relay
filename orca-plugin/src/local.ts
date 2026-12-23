@@ -18,6 +18,18 @@ export type Instance = {
   botName: string
   orcaBotId: string | null
   configFile: string | null
+  /** The bots of a relay that serves several; it then has no bot of its own. */
+  bots?: { id: string; name: string }[]
+}
+
+/** The discovery file of the relay for several bots (the others are `relay-<port>.json`). */
+const SHARED_FILE = 'shared.json'
+const DISCOVERY = /^(relay-\d+|shared)\.json$/
+
+/** The bots a discovery file for several names. Their keys stay in the file. */
+function botsOf(value: unknown): { id: string; name: string }[] {
+  return (Array.isArray(value) ? value as ({ id?: unknown; name?: unknown } | null)[] : []).flatMap((b) =>
+    typeof b?.id === 'string' && b.id ? [{ id: b.id, name: typeof b.name === 'string' && b.name ? b.name : b.id }] : [])
 }
 
 /** A relay the plugin set up for a bot. */
@@ -52,7 +64,7 @@ export async function instances(sys: Sys): Promise<Instance[]> {
   const dir = relayPaths(sys).discoveryDir
   const found: Instance[] = []
   for (const name of await sys.list(dir)) {
-    if (!/^relay-\d+\.json$/.test(name)) continue
+    if (!DISCOVERY.test(name)) continue
     let v: Record<string, unknown>
     try {
       v = JSON.parse(await sys.readDiscovery(join(dir, name))) as Record<string, unknown>
@@ -66,7 +78,7 @@ export async function instances(sys: Sys): Promise<Instance[]> {
       const url = new URL(v.url)
       if (!numericLoopback(url.hostname) || !['http:', 'https:'].includes(url.protocol) ||
           url.username || url.password || url.pathname !== '/' || url.search || url.hash ||
-          name !== `relay-${url.port || (url.protocol === 'https:' ? 443 : 80)}.json`) continue
+          (name !== SHARED_FILE && name !== `relay-${url.port || (url.protocol === 'https:' ? 443 : 80)}.json`)) continue
       const res = await sys.fetch(`${url.origin}/healthz`, { redirect: 'error', signal: AbortSignal.timeout(1500) })
       if (!res.ok) continue
       const health = await res.json() as { ok?: boolean; bootId?: unknown }
@@ -86,8 +98,9 @@ export async function instances(sys: Sys): Promise<Instance[]> {
       pid: v.pid,
       version: typeof v.version === 'string' ? v.version : '',
       botName: typeof v.botName === 'string' ? v.botName : '',
-      orcaBotId: typeof v.orcaBotId === 'string' ? v.orcaBotId : null,
-      configFile: typeof v.configFile === 'string' ? v.configFile : null
+      orcaBotId: name !== SHARED_FILE && typeof v.orcaBotId === 'string' ? v.orcaBotId : null,
+      configFile: typeof v.configFile === 'string' ? v.configFile : null,
+      ...(name === SHARED_FILE ? { bots: botsOf(v.bots) } : {})
     })
   }
   return found
@@ -97,7 +110,7 @@ export async function instances(sys: Sys): Promise<Instance[]> {
 export async function unansweringRelay(sys: Sys, configFile: string): Promise<number | null> {
   const dir = relayPaths(sys).discoveryDir
   for (const name of await sys.list(dir)) {
-    if (!/^relay-\d+\.json$/.test(name)) continue
+    if (!DISCOVERY.test(name)) continue
     try {
       const v = JSON.parse(await sys.readDiscovery(pathsOf(sys).join(dir, name))) as Record<string, unknown>
       if (typeof v.configFile !== 'string' || comparablePath(sys, v.configFile) !== comparablePath(sys, configFile)) continue
@@ -114,7 +127,7 @@ export async function unansweringRelay(sys: Sys, configFile: string): Promise<nu
 export async function clearDiscovery(sys: Sys, configFile: string): Promise<void> {
   const dir = relayPaths(sys).discoveryDir
   for (const name of await sys.list(dir)) {
-    if (!/^relay-\d+\.json$/.test(name)) continue
+    if (!DISCOVERY.test(name)) continue
     const file = pathsOf(sys).join(dir, name)
     let v: Record<string, unknown>
     try {

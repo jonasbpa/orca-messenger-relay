@@ -108,7 +108,7 @@ export async function saveConnector(
   fetchImpl: Fetch,
   base: string,
   token: string,
-  edit: Omit<ConnectorEdit, 'botId'>
+  edit: Omit<ConnectorEdit, 'relay' | 'seen'>
 ): Promise<boolean> {
   const { id, ...body } = edit
   const path = `/v1/connectors/${encodeURIComponent(id)}`
@@ -158,17 +158,24 @@ export async function saveSettings(
   base: string,
   token: string,
   edit: Omit<SettingsEdit, 'botId'>
-): Promise<void> {
-  await call(fetchImpl, base, token, '/v1/settings', {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(edit)
-  })
+): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, '/v1/settings', put(edit)))
+}
+
+/** Saves the settings of one bot of a relay for several. Only that bot starts again. */
+export async function saveBot(fetchImpl: Fetch, base: string, token: string, botId: string, edit: Omit<SettingsEdit, 'botId'>): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, `/v1/bots/${encodeURIComponent(botId)}`, put(edit)))
+}
+
+/** Turns on a bot or a connection that waits after repeated crashes. */
+export async function turnOn(fetchImpl: Fetch, base: string, token: string, kind: 'bots' | 'connectors', id: string): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, `/v1/held/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' }))
 }
 
 /** A test message through the path messages take now (`webhook` or `outbox`). */
-export async function sendTest(fetchImpl: Fetch, base: string, token: string): Promise<{ via: string }> {
-  const body = (await call(fetchImpl, base, token, '/v1/test', { method: 'POST' })) as { via?: unknown }
+export async function sendTest(fetchImpl: Fetch, base: string, token: string, botId?: string): Promise<{ via: string }> {
+  const headers: Record<string, string> = botId === undefined ? {} : { 'x-relay-bot': botId }
+  const body = (await call(fetchImpl, base, token, '/v1/test', { method: 'POST', headers })) as { via?: unknown }
   return { via: typeof body.via === 'string' ? body.via : 'unknown' }
 }
 

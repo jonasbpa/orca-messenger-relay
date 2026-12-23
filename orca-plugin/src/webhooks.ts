@@ -3,7 +3,7 @@
 // webhook itself, from the prompt the owner pastes into its chat (see inbox.ts).
 import type { WebhookHook, WebhookInfo } from './protocol'
 import { pathsOf, type Sys } from './system'
-import { isTable, parseToml } from './toml'
+import { isNumber, isTable, parseToml } from './toml'
 
 /**
  * The worker's own runtime variables: a CLI started with them runs as that runtime (Node or Bun)
@@ -147,6 +147,8 @@ export function botNameOfConfig(toml: string): string | null {
 }
 
 export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
+/** One webhook a relay delivers to; `bot` names whose it is in a relay for several. */
+export type UsedWebhook = BoundWebhook & { bot?: string }
 
 /** Whether this is a settings file of another format than `relay.toml` has today, such as one for
  *  several bots: where that keeps a webhook is not known here. */
@@ -174,6 +176,30 @@ export function webhookOfConfig(toml: string): BoundWebhook | null {
     const url = webhook?.url
     if (url === undefined) return { configured: false, orcaHookId: null }
     return typeof url === 'string' ? { configured: true, orcaHookId: orcaHookId(url) } : null
+  } catch {
+    return null
+  }
+}
+
+/** Every webhook a settings file names, one for each bot of a file for several; null: it cannot be
+ *  read, or something in it is not as it should be. */
+export function webhooksOfConfig(toml: string): UsedWebhook[] | null {
+  if (!unknownFormat(toml)) {
+    const hook = webhookOfConfig(toml)
+    return hook && [hook]
+  }
+  try {
+    const { version, bot = [] } = parseToml(toml)
+    if (!isNumber(version, 2) || !Array.isArray(bot)) return null
+    const hooks = bot.map((b): UsedWebhook | null => {
+      if (!isTable(b)) return null
+      const { webhook } = b
+      const url = isTable(webhook) ? webhook.url : undefined
+      if ((webhook !== undefined && !isTable(webhook)) || (url !== undefined && typeof url !== 'string')) return null
+      const name = typeof b.name === 'string' ? b.name : typeof b.id === 'string' ? b.id : undefined
+      return { configured: url !== undefined, orcaHookId: url === undefined ? null : orcaHookId(url), ...(name ? { bot: name } : {}) }
+    })
+    return hooks.every((h) => h !== null) ? hooks as UsedWebhook[] : null
   } catch {
     return null
   }

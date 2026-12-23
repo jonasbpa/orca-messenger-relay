@@ -36,19 +36,29 @@ async function botIn(sys: Sys, folder: string): Promise<string | null | undefine
 }
 
 /** The bots of this computer in `orca bot list`, or null when the answer is an error or not such a list. */
-async function roster(sys: Sys): Promise<{ ids: Set<string>; complete: boolean } | null> {
+async function roster(sys: Sys): Promise<{ ids: Set<string>; names: Map<string, string>; complete: boolean } | null> {
   const listed = await orcaCli(sys, ['bot', 'list'], 20000)
   if (!listed.ok) return null
   const { bots, unreachable } = (listed.result ?? {}) as { bots?: unknown; unreachable?: unknown }
   if (!Array.isArray(bots)) return null
   const ids = new Set<string>()
-  for (const bot of bots as ({ id?: unknown; server?: unknown } | null)[]) {
+  const names = new Map<string, string>()
+  for (const bot of bots as ({ id?: unknown; name?: unknown; server?: unknown } | null)[]) {
     if (typeof bot?.id !== 'string' || !bot.id.trim()) return null
     // A paired server's bot is in the same list and names its server.
-    if (bot.server === undefined || bot.server === null) ids.add(bot.id.trim())
+    if (bot.server !== undefined && bot.server !== null) continue
+    ids.add(bot.id.trim())
+    names.set(bot.id.trim(), typeof bot.name === 'string' && bot.name.trim() ? bot.name.trim() : bot.id.trim())
   }
   // Orca lists no bots of its own while its data is not loaded yet.
-  return { ids, complete: ids.size > 0 && Array.isArray(unreachable) && unreachable.length === 0 }
+  return { ids, names, complete: ids.size > 0 && Array.isArray(unreachable) && unreachable.length === 0 }
+}
+
+/** The bots Orca lists on this computer, by ID, with their names; null: no usable answer (Orca
+ *  lists none of its own while it still starts). */
+export async function listedBots(sys: Sys): Promise<Map<string, string> | null> {
+  const list = await roster(sys)
+  return list?.names.size ? list.names : null
 }
 
 /**

@@ -25,7 +25,9 @@ test('the status bar counts relays and names each bot', () => {
 })
 
 test('a running relay without a connected channel or a webhook is setup still to do', async () => {
-  const { relayHealth } = await import('./status')
+  const status = await import('./status')
+  const { shownRelay } = await import('./shown')
+  const relayHealth = (info: Parameters<typeof shownRelay>[0]) => status.relayHealth(shownRelay(info, 'bot-1'))[0]
   const { relayInfo, telegram } = await import('./fake-relay')
   const none = relayInfo([])
   none.webhook.configured = false
