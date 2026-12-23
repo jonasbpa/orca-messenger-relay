@@ -763,6 +763,30 @@ async fn a_group_goes_to_another_bot() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn folders_a_bot_may_send_from_never_open_the_relays_files() {
+    // The owner lets Nova send from the relay's whole folder.
+    let wide = |t: String| t.replacen("name = \"Nova\"", "name = \"Nova\"\nsend_dirs = [\".\"]", 1);
+    let relay = relay_with("wide", wide, |_| {}).await;
+    let nova = relay.key("nova");
+    std::fs::write(relay.dir.join("connections.db-copy"), "x").unwrap();
+    std::fs::write(relay.dir.join("bots").join("atlas").join("notes.txt"), "x").unwrap();
+    std::fs::write(relay.dir.join("report.txt"), "x").unwrap();
+    for (path, status) in [
+        ("report.txt", 200),
+        ("relay.toml", 400),
+        ("connections.db", 400),
+        ("connections.db-copy", 400),
+        ("instances/shared.json", 400),
+        ("bots/atlas/notes.txt", 400),
+        ("bots/atlas/relay.db", 400),
+    ] {
+        let body = json!({"channel": "telegram", "chatId": "42", "files": [relay.dir.join(path)]});
+        assert_eq!(relay.call(&nova, None, "POST /v1/send", Some(body)).await.0, status, "{path}");
+    }
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_connection_of_a_kind_has_its_own_name() {
     let relay = relay("second").await;
     let owner = relay.key("");

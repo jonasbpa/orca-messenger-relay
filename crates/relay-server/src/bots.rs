@@ -276,7 +276,19 @@ impl Core {
         closed.extend([own.join("connectors"), self.config.inbox_dir.clone(), self.config.database.clone()]);
         closed.extend(self.config.file.clone());
         closed.extend(self.discovery_dir());
-        closed.iter().any(|dir| crate::central::overlap(dir, real))
+        // SQLite keeps the newest messages next to a database (`-wal`), and a copy of a file is
+        // named after it.
+        let beside = |path: &Path| {
+            let (Some(name), Some(dir), Some(real_name)) =
+                (path.file_name(), path.parent(), real.file_name())
+            else {
+                return false;
+            };
+            let name = name.to_string_lossy().to_lowercase();
+            real_name.to_string_lossy().to_lowercase().starts_with(&name)
+                && real.parent().is_some_and(|p| std::fs::canonicalize(dir).is_ok_and(|d| d == p))
+        };
+        closed.iter().any(|path| crate::central::overlap(path, real) || (path.is_file() && beside(path)))
     }
 
     /// The ids of the bots a connection has, for the ones that can only be found by asking all.
