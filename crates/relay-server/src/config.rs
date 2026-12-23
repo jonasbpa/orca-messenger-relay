@@ -193,6 +193,9 @@ pub struct Route {
     /// The bot of the private chats; `None`: nobody answers there.
     pub bot: Option<String>,
     pub groups: Vec<GroupRoute>,
+    /// A group of the file could not be told apart (its id cannot be read), so any group that is
+    /// not listed may be the one that was meant: nobody writes there and none is left.
+    pub unclear: bool,
 }
 
 /// One group: whose it is and what is read there.
@@ -202,6 +205,9 @@ pub struct GroupRoute {
     pub bot: Option<String>,
     pub mode: GroupMode,
     pub anyone: bool,
+    /// Its entry has a mistake, so whose it is stays open: until that is corrected no bot
+    /// writes there, unlike in a group that has no bot on purpose.
+    pub closed: bool,
 }
 
 impl Route {

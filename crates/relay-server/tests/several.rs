@@ -13,8 +13,8 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use relay_connector::{
     Answer, Capabilities, Command, CommandResult, Connector, ConnectorContext, ConnectorError, ConnectorInfo,
-    Direction, EventSink, FileCaps, Group, Inbound, InboundResult, InitializeResult, Media, MessageKind,
-    PollCaps, QuestionCaps, TextCaps, TypingCaps,
+    ConnectorState, Direction, EventSink, FileCaps, Group, Inbound, InboundResult, InitializeResult, Media,
+    MessageKind, PollCaps, QuestionCaps, Status, TextCaps, TypingCaps,
 };
 use relay_server::config::Env;
 use relay_server::{ConnectorFactory, Exit, RunOptions};
@@ -31,6 +31,8 @@ struct Mock {
     starts: AtomicUsize,
     /// Calls never return.
     hangs: AtomicBool,
+    /// Downloads never return.
+    downloads_hang: AtomicBool,
 }
 
 #[async_trait]
@@ -56,12 +58,21 @@ impl Connector for Mock {
         q.buttons = Some(true);
         q.polls = Some(PollCaps::new(10, true));
         caps.questions = Some(q);
+        caps.leave_groups = Some(true);
         Ok(InitializeResult::new(ConnectorInfo::new("mock", self.platform, "0"), caps))
     }
 
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
         if self.hangs.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
+        }
+        let download = matches!(command, Command::MediaDownload(_));
+        if download {
+            self.commands.lock().unwrap().push(command.clone());
+            if self.downloads_hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            return Err(ConnectorError::failed("no file here"));
         }
         let mut commands = self.commands.lock().unwrap();
         commands.push(command.clone());
@@ -88,6 +99,23 @@ impl Mock {
 
     fn count(&self) -> usize {
         self.commands.lock().unwrap().len()
+    }
+
+    async fn connected(&self) {
+        let sink = self.sink.lock().unwrap().clone().expect("started");
+        sink.status(Status::new(ConnectorState::Connected, None)).await;
+    }
+
+    /// The groups it was told to leave.
+    fn left(&self) -> Vec<String> {
+        let commands = self.commands.lock().unwrap();
+        commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::LeaveGroup(g) => Some(g.chat.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn texts(&self) -> Vec<(String, String)> {
@@ -840,4 +868,69 @@ async fn after_repeated_crashes_the_owner_turns_the_parts_on() {
     done.await.unwrap().unwrap();
     assert!(!file.exists(), "a normal stop ends the count");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A group request old enough to be left at once, as an earlier run kept it.
+fn overdue(dir: &Path, groups: &[&str]) {
+    let store = relay_store::Store::open(&dir.join("connections.db")).unwrap();
+    let list: Vec<Value> = groups
+        .iter()
+        .map(|g| json!({"kind": "group", "id": g, "firstSeen": 1, "lastSeen": 1, "count": 1}))
+        .collect();
+    store.set_kv("relay:requests:tg", &json!(list).to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_with_a_mistake_is_open_to_nobody_and_never_left() {
+    const STRANGE: &str = "-1009";
+    let atlas = format!("id = \"{ATLAS_GROUP}\"\nbot = \"atlas\"\nread = \"all\"\nsenders = \"anyone\"");
+    let entry = |text: &str| text.replace("ID", ATLAS_GROUP);
+    // Each with whether the relay can still tell the group apart from others.
+    let cases = [
+        ("read", entry("id = \"ID\"\nbot = \"atlas\"\nread = \"al\""), true),
+        ("senders", entry("id = \"ID\"\nbot = \"atlas\"\nsenders = 1"), true),
+        ("field", entry("id = \"ID\"\nbto = \"atlas\""), true),
+        ("bot", entry("id = \"ID\"\nbot = \"atlsa\""), true),
+        (
+            "twice",
+            entry("id = \"ID\"\nbot = \"atlas\"\n[[connection.group]]\nid = \"ID\"\nbot = \"nova\""),
+            true,
+        ),
+        ("number", entry("id = ID\nbot = \"atlas\""), true),
+        ("no-id", entry("di = \"ID\"\nbot = \"atlas\""), false),
+        ("no-minus", entry("id = \"1002\"\nbot = \"atlas\""), false),
+    ];
+    for (name, wrong, known) in cases {
+        let edit = |t: String| {
+            assert!(t.contains(&atlas));
+            let t = t.replacen(&atlas, &wrong, 1);
+            t.replacen(
+                "people = [\"42\"]",
+                "people = [\"42\"]\nsettings = { autoLeave = true, autoLeaveMinutes = 1 }",
+                1,
+            )
+        };
+        let relay =
+            relay_with(&format!("mistake-{name}"), edit, |dir| overdue(dir, &[ATLAS_GROUP, STRANGE])).await;
+        let tg = &relay.mocks["tg"];
+        tg.connected().await;
+        let say = |to: &str| Some(json!({"channel": "telegram", "chatId": to, "text": "hi"}));
+        for bot in ["nova", "atlas"] {
+            let (status, body) = relay.call(&relay.key(bot), None, "POST /v1/send", say(ATLAS_GROUP)).await;
+            assert_eq!(status, 400, "{name} {bot}: {body}");
+        }
+        assert_eq!(relay.call(&relay.key("nova"), None, "POST /v1/send", say("42")).await.0, 200, "{name}");
+        assert!(!tg.send(in_group(message("1", ATLAS_GROUP, "42", "hi"), true)).await.unwrap().accepted);
+        // A group nobody allowed is left as before, but only while it cannot be the one meant.
+        if known {
+            eventually(|| !tg.left().is_empty()).await;
+            assert_eq!(tg.left(), [STRANGE], "{name}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(tg.left(), [""; 0], "{name}");
+        }
+        let (_, view) = relay.call(&relay.key(""), None, "GET /v1/connectors", None).await;
+        assert!(!view["problems"].as_array().unwrap().is_empty(), "{name}: the owner sees it");
+        relay.stop().await;
+    }
 }

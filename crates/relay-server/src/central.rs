@@ -421,7 +421,58 @@ pub(crate) fn channel_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// What a `[[connection]]` can have, besides its settings.
+const CONNECTION_KEYS: [&str; 14] = [
+    "id", "kind", "channel", "command", "name", "folder", "approved", "secrets", "enabled", "settings",
+    "platform", "bot", "people", "group",
+];
+
+/// Sections of a connection under a name that means nothing here (`[[connection.gruop]]`).
+fn strange_sections(v: &toml::Value) -> Vec<String> {
+    let sections =
+        |v: &toml::Value| v.is_table() || v.as_array().is_some_and(|a| a.iter().any(toml::Value::is_table));
+    let table = v.as_table().into_iter().flatten();
+    table
+        .filter(|(k, v)| !CONNECTION_KEYS.contains(&k.as_str()) && sections(v))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// The id of a group entry, also when it was written as a number.
+fn group_id(v: &toml::Value) -> Option<String> {
+    match v.get("id")? {
+        toml::Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        toml::Value::Integer(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// What a group entry says: its bot, what is read there and from whom.
+fn group_entry(v: toml::Value) -> Result<(Option<String>, GroupMode, bool), String> {
+    let known = ["id", "bot", "read", "senders"];
+    if let Some(key) = v.as_table().and_then(|t| t.keys().find(|k| !known.contains(&k.as_str()))) {
+        // Taken for a detail, a misspelled `bot` would give the group away.
+        return Err(format!("unknown field {key}"));
+    }
+    let g: FileGroup = section(Some(v))?;
+    let mode = match g.read.as_deref() {
+        None | Some("mentions") => GroupMode::Mentions,
+        Some("all") => GroupMode::All,
+        Some(_) => return Err("read must be mentions or all".into()),
+    };
+    let anyone = match g.senders.as_deref() {
+        None | Some("allowed") => false,
+        Some("anyone") => true,
+        Some(_) => return Err("senders must be allowed or anyone".into()),
+    };
+    Ok((g.bot.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()), mode, anyone))
+}
+
+const NOBODY: &str = "so no bot answers or writes there";
+const NO_GROUP: &str = "so no bot writes to a group that is not listed, and none is left";
+
 fn connection(value: toml::Value, at: &str, central: &mut Central) -> Result<ConnectorConfig, String> {
+    let strange = strange_sections(&value);
     let f: FileConnection = section(Some(value))?;
     let mut errors = Errors(Vec::new());
     if f.connector.id.is_empty() {
@@ -435,62 +486,56 @@ fn connection(value: toml::Value, at: &str, central: &mut Central) -> Result<Con
         return Err(errors.0.join("; "));
     }
     c.platform = f.platform.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
-    let mut known = |id: Option<String>, place: &str| {
-        let id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
-        if central.knows(&id) {
-            return Some(id);
-        }
-        central.note(
-            "connection",
-            at,
-            format!("{place} names a bot this relay does not have, so nobody answers there"),
-        );
-        None
-    };
-    let mut route = Route { bot: known(f.bot, "bot"), groups: Vec::new() };
-    let mut twice: Vec<String> = Vec::new();
+    // With a route the platform is known by more than the channel's name.
+    c.route = Some(Route::default());
+    let platform = c.platform().to_string();
+    let mut route = Route::default();
     let mut bad = Vec::new();
-    for g in f.group {
-        let g: FileGroup = match section(Some(g)) {
-            Ok(g) => g,
-            Err(e) => {
-                bad.push(format!("a group: {e}"));
-                continue;
-            }
-        };
-        let id = g.id.trim().to_string();
-        if id.is_empty() {
-            bad.push("a group has no id".to_string());
-            continue;
+    if let Some(bot) = f.bot.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if central.knows(&bot) {
+            route.bot = Some(bot);
+        } else {
+            bad.push("bot names a bot this relay does not have, so nobody answers there".to_string());
         }
-        let mode = match g.read.as_deref() {
-            None | Some("mentions") => GroupMode::Mentions,
-            Some("all") => GroupMode::All,
-            Some(_) => {
-                bad.push(format!("group {id}: read must be mentions or all"));
-                continue;
-            }
-        };
-        let anyone = match g.senders.as_deref() {
-            None | Some("allowed") => false,
-            Some("anyone") => true,
-            Some(_) => {
-                bad.push(format!("group {id}: senders must be allowed or anyone"));
-                continue;
-            }
-        };
-        if route.group(&id).is_some() {
-            twice.push(id);
-            continue;
-        }
-        route.groups.push(GroupRoute { bot: known(g.bot, &format!("group {id}")), id, mode, anyone });
     }
-    for id in twice {
-        // Which of the two is meant is a guess, and a wrong one shows a chat to the wrong bot.
-        if let Some(g) = route.groups.iter_mut().find(|g| g.id == id) {
-            g.bot = None;
+    for key in strange {
+        bad.push(format!("unknown section {key}, {NO_GROUP}"));
+        route.unclear = true;
+    }
+    for g in f.group {
+        let Some(id) = group_id(&g) else {
+            bad.push(format!("a group has no id that can be read, {NO_GROUP}"));
+            route.unclear = true;
+            continue;
+        };
+        if crate::manage::group_list(&platform, std::slice::from_ref(&id)).is_err() {
+            bad.push(format!("group {id}: this is no group ID of {platform}, {NO_GROUP}"));
+            route.unclear = true;
         }
-        bad.push(format!("group {id} is listed twice, so nobody answers there"));
+        if let Some(same) = route.groups.iter_mut().find(|x| x.id == id) {
+            // Which of the two is meant is a guess, and a wrong one shows a chat to the wrong bot.
+            same.bot = None;
+            same.closed = true;
+            bad.push(format!("group {id} is listed twice, {NOBODY}"));
+            continue;
+        }
+        let mut entry = GroupRoute { id, ..GroupRoute::default() };
+        match group_entry(g) {
+            Ok((bot, mode, anyone)) => {
+                (entry.mode, entry.anyone) = (mode, anyone);
+                entry.closed = bot.as_ref().is_some_and(|b| !central.knows(b));
+                if entry.closed {
+                    bad.push(format!("group {} names a bot this relay does not have, {NOBODY}", entry.id));
+                } else {
+                    entry.bot = bot;
+                }
+            }
+            Err(e) => {
+                bad.push(format!("group {}: {e}, {NOBODY}", entry.id));
+                entry.closed = true;
+            }
+        }
+        route.groups.push(entry);
     }
     for message in bad {
         central.note("connection", at, message);
@@ -532,6 +577,7 @@ fn one_name_per_bot(connectors: &mut [ConnectorConfig], central: &mut Central) {
             }
             for g in route.groups.iter_mut().filter(|g| mine(&g.bot)) {
                 g.bot = None;
+                g.closed = true;
             }
             central.note(
                 "connection",

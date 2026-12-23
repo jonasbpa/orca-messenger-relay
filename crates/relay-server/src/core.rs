@@ -176,29 +176,40 @@ impl Handle {
         bot.channels.get(&self.config.id).unwrap_or(&self.config.channel).clone()
     }
 
+    /// Whether a chat is certainly no group. Where the platform's ids do not tell, that is only
+    /// known of the people in the settings.
+    fn is_private(&self, chat: &str) -> bool {
+        match self.config.platform() {
+            "whatsapp" | "telegram" => !self.is_group(chat),
+            _ => self.allowed.iter().any(|a| a == chat),
+        }
+    }
+
     /// The chat a bot may write to, as the connector gets it; `None` when it may not. A bot of
     /// some groups writes to those only. The bot of the private chats also writes first, as a
-    /// relay's only bot always could, but never into another bot's group.
+    /// relay's only bot always could, but never into another bot's group,
+    /// nor into one the settings leave unclear.
     pub fn may_write(&self, bot: &str, chat: &str) -> Option<String> {
         let Some(route) = &self.config.route else { return Some(chat.into()) };
         let chat = chat.trim();
         let private = route.bot.as_deref() == Some(bot);
         if let Some(g) = route.group(chat) {
-            let ok = g.bot.as_deref() == Some(bot) || (g.bot.is_none() && private);
+            let ok = !g.closed && (g.bot.as_deref() == Some(bot) || (g.bot.is_none() && private));
             return ok.then(|| chat.into());
         }
-        if !private {
+        if !private || (route.unclear && !self.is_private(chat)) {
             return None;
         }
         let others: Vec<&str> = route
             .groups
             .iter()
-            .filter(|g| g.bot.as_deref().is_some_and(|b| b != bot))
+            .filter(|g| g.closed || g.bot.as_deref().is_some_and(|b| b != bot))
             .map(|g| g.id.as_str())
             .collect();
         // A platform may accept several spellings of one chat: only the plain one was compared
         // with the other bots' groups.
-        let plain = others.is_empty() || plain_chat(self.config.platform(), chat, &others);
+        let plain =
+            (others.is_empty() && !route.unclear) || plain_chat(self.config.platform(), chat, &others);
         plain.then(|| chat.into())
     }
 
@@ -810,6 +821,8 @@ pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(10)
         .clamp(1, 7 * 24 * 60);
+    // A group whose entry cannot be read looks like one nobody allowed.
+    let on = on && !c.route.as_ref().is_some_and(|r| r.unclear);
     on.then(|| std::time::Duration::from_secs(minutes * 60))
 }
 

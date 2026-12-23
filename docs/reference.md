@@ -350,7 +350,7 @@ senders = "allowed"          # allowed (default: the people above) or anyone
 
 A `relay.toml` without `version = 2` describes one bot and works as before.
 
-A `[[bot]]` also takes `token` or `token_file` (for a bot on another computer), `state_dir` (default `bots/<id>` in the relay's), `inbox_dir`, `database`, `send_dirs` (default `outbox` in its `state_dir`), `[bot.debounce]`, `[bot.questions]` and `[bot.channels]`. Two bots cannot share a folder or a token. `RELAY_*` variables name no bot, so they set nothing here and the relay warns about them. A group listed twice, or with a bot the file does not have, belongs to nobody.
+A `[[bot]]` also takes `token` or `token_file` (for a bot on another computer), `state_dir` (default `bots/<id>` in the relay's), `inbox_dir`, `database`, `send_dirs` (default `outbox` in its `state_dir`), `[bot.debounce]`, `[bot.questions]` and `[bot.channels]`. Two bots cannot share a folder or a token. `RELAY_*` variables name no bot, so they set nothing here and the relay warns about them. A group entry with a mistake (a wrong value, an unknown field, a bot the file does not have, or a group listed twice) is closed: no bot answers or writes there, and the relay never leaves it. When the ID itself cannot be read or is no group ID, the relay cannot tell which group was meant. Until that is corrected, no bot writes to a group of that connection that is not listed, and `autoLeave` does not apply to it.
 
 **Who gets a message.** A group's messages go to its bot, by that group's own `read` and `senders`. A private chat goes to the connection's `bot`. Where nobody answers, nothing is kept. When a chat moves to another bot, what the first one received stays with it: the new one starts with an empty history, and a button of an earlier question no longer answers.
 
@@ -366,7 +366,7 @@ The admin and session tokens open no bot by themselves: with one, those calls, `
 
 This keeps bots from acting as each other by mistake. It does not protect them from a bot that runs commands as your user, which can read `shared.json`, `relay.toml` and every database.
 
-**The API.** `GET /v1/connectors` has `bots` (each with `id`, `name`, `running`, `problem`, `held`, `channels` and its own `settings`, `transcription`, `delivery`, `webhook` and `pending`) and `problems` in place of those fields at the top. Each connector adds `bot`, `routes` (`{ id, bot, read, senders }` for each group) and `held`. `GET /v1/status` has `bots` too, and events about a bot carry `bot`.
+**The API.** `GET /v1/connectors` has `bots` (each with `id`, `name`, `running`, `problem`, `held`, `channels` and its own `settings`, `transcription`, `delivery`, `webhook` and `pending`) and `problems` in place of those fields at the top. Each connector adds `bot`, `routes` (`{ id, bot, read, senders }` for each group, with `closed: true` for one with a mistake) and `held`. `GET /v1/status` has `bots` too, and events about a bot carry `bot`.
 
 | Edit | Fields |
 | --- | --- |

@@ -263,7 +263,7 @@ fn allowed_list(channel: &str, format: IdFormat, list: &[String]) -> Result<Vec<
 const MAX_GROUPS: usize = 100;
 
 /// Checks and normalizes a list of group chat ids for a channel.
-fn group_list(channel: &str, list: &[String]) -> Result<Vec<String>, EditError> {
+pub(crate) fn group_list(channel: &str, list: &[String]) -> Result<Vec<String>, EditError> {
     if list.len() > MAX_GROUPS {
         return Err(invalid(format!("allowedGroups: at most {MAX_GROUPS} groups")));
     }
@@ -1385,12 +1385,16 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
     if let Some(route) = &c.route {
         out["bot"] = json!(route.bot);
         let routes = route.groups.iter().map(|g| {
-            json!({
+            let mut out = json!({
                 "id": g.id,
                 "bot": g.bot,
                 "read": g.mode.as_str(),
                 "senders": if g.anyone { "anyone" } else { "allowed" },
-            })
+            });
+            if g.closed {
+                out["closed"] = json!(true);
+            }
+            out
         });
         out["routes"] = routes.collect();
     }
