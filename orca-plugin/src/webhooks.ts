@@ -100,6 +100,23 @@ export async function listWebhooks(sys: Sys, botId: string): Promise<WebhookInfo
   return { available: true, hooks: shown, error: null }
 }
 
+/**
+ * The names of this bot's webhook automations. Without Orca's webhook service (such as signed out of
+ * Orca Cloud) its list of automations still has them; `error` is set when neither could say.
+ */
+export async function namedWebhooks(sys: Sys, botId: string): Promise<{ names: string[]; error: string | null }> {
+  const listed = await listWebhooks(sys, botId)
+  if (listed.available) return { names: listed.hooks.map((h) => h.automation ?? h.id).filter(Boolean), error: null }
+  const r = await orcaCli(sys, ['automations', 'list'], 20000)
+  const all = r.ok ? (r.result as { automations?: unknown } | null)?.automations : null
+  const names = (Array.isArray(all) ? all as Record<string, unknown>[] : []).flatMap((a) => {
+    const mine = (a?.bot as { botId?: unknown } | null | undefined)?.botId === botId
+    const hook = Array.isArray(a?.on) && (a.on as { source?: unknown }[]).some((on) => on?.source === 'webhook')
+    return mine && hook ? [str(a.name) ?? 'without a name'] : []
+  })
+  return { names, error: names.length ? null : listed.error }
+}
+
 function deletableAutomation(hook: Record<string, unknown>, botId: string): string | undefined {
   const id = str(hook.automationId)
   return hook.botId === botId && hook.deletesAutomation === true && id && /^[A-Za-z0-9][\w-]*$/.test(id)

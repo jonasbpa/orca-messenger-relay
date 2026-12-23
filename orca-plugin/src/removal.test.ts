@@ -19,7 +19,7 @@ const DATA = `/home/u/.local/share/orca-relay/bots/${INSTANCE}`
 const SHARED = '/home/u/.local/share/orca-relay/bin/orca-relay'
 const CLI = '/opt/orca/bin/orca'
 
-type Hook = { hookId: string; botId: string; automationId: string; deletesAutomation: boolean }
+type Hook = { hookId: string; botId: string; automationId: string; automationName: string; deletesAutomation: boolean }
 type Options = { mode?: 'orca' | 'service'; running?: boolean; hookUrl?: string | null; record?: Record<string, unknown>; botId?: string; others?: Record<string, Record<string, string | number | boolean>> }
 
 const toml = (botId: string, url: string | null) => [
@@ -52,8 +52,8 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
   /** What Orca holds, and what goes wrong. */
   const orca = {
     hooks: [
-      { hookId: HOOK, botId: BOT.id, automationId: 'auto-1', deletesAutomation: true },
-      { hookId: OTHER_HOOK, botId: BOT.id, automationId: 'auto-2', deletesAutomation: true }
+      { hookId: HOOK, botId: BOT.id, automationId: 'auto-1', automationName: 'Messenger inbox', deletesAutomation: true },
+      { hookId: OTHER_HOOK, botId: BOT.id, automationId: 'auto-2', automationName: 'Other inbox', deletesAutomation: true }
     ] as Hook[],
     tools: [{ name: 'orca-relay', detail: `"${SHARED}" mcp --bot ${BOT.id}` }, { name: 'notion', detail: 'npx notion' }],
     listFails: false,
@@ -76,6 +76,11 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
           : { code: 1, stdout: '{"ok":false,"error":{"code":"runtime_error","message":"webhook_not_found"}}', stderr: '' }
       }
       if (args[0] === 'webhooks') return orca.listFails ? refuse : answer({ hooks: orca.hooks.filter((h) => h.botId === args[3]) })
+      if (args[0] === 'automations' && args[1] === 'list') {
+        const row = (name: string, bot: string, source: string) => ({ name, bot: { botId: bot }, on: [{ source, event: 'call' }] })
+        return orca.listFails ? refuse : answer({ automations: [...orca.hooks.map((h) => row(h.automationName, h.botId, 'webhook')),
+          row('Theirs', 'bot-2', 'webhook'), row('Mornings', BOT.id, 'schedule'), { name: 'Bare', bot: null }] })
+      }
       if (args[0] === 'automations') {
         if (orca.removeFails) return refuse
         orca.hooks = orca.hooks.filter((h) => h.automationId !== args[3])
@@ -191,7 +196,8 @@ test('a webhook that is not only this relay’s stays in Orca, and the answer sa
   await stop?.()
   // A URL of another service, or of an Orca the panel cannot see.
   const custom = await scene({ hookUrl: 'https://example.invalid/hook' })
-  assert.match((await custom.run()).notice ?? '', /not one of this Orca/)
+  assert.match((await custom.run()).notice ?? '', /^Could not tell which webhook.*none was deleted in Orca.*“Messenger inbox”, “Other inbox”.*delete the one that was for this relay/)
+  assert.ok(custom.bound())
   custom.gone()
   await stop?.()
   // Without Orca's command line nothing can be deleted there: that does not hold the relay back.
@@ -409,13 +415,13 @@ test('a webhook another relay uses stays, also when the relay being removed is s
 test('a webhook that cannot be identified is never passed over in silence', async () => {
   const missing = await scene({ running: false })
   missing.sys.files.delete(CONFIG)
-  assert.match((await missing.run()).notice ?? '', /could not be identified/)
+  assert.match((await missing.run()).notice ?? '', /^Could not tell which webhook/)
   missing.gone()
   await stop?.()
   // The program says one is set; the file does not show which.
   const unread = await scene({ running: false })
   unread.sys.files.set(CONFIG, `orca_bot_id = "${BOT.id}"\n[webhook]\nurl = "https://connector.orca.dev/hooks/${HOOK}/key`)
-  assert.match((await unread.run()).notice ?? '', /could not be identified/)
+  assert.match((await unread.run()).notice ?? '', /^Could not tell which webhook/)
   assert.ok(unread.bound())
   unread.gone()
   await stop?.()
@@ -428,6 +434,25 @@ test('a webhook that cannot be identified is never passed over in silence', asyn
   theirs.orca.hooks[0].botId = 'bot-2'
   assert.match((await theirs.run()).notice ?? '', /another bot/)
   assert.ok(theirs.bound())
+})
+
+test('an unknown webhook with Orca’s webhook service away still names what may be left', async () => {
+  const hookUrl = 'https://example.invalid/hook'
+  const away = await scene({ hookUrl })
+  away.orca.offline = true
+  const notice = (await away.run()).notice ?? ''
+  assert.match(notice, /^Could not tell which webhook.*“Messenger inbox”, “Other inbox”/)
+  assert.ok(!/Theirs|Mornings|Bare/.test(notice))
+  away.gone()
+  await stop?.()
+  const silent = await scene({ hookUrl })
+  silent.orca.offline = silent.orca.listFails = true
+  assert.match((await silent.run()).notice ?? '', /could not list this bot’s webhooks either \(Orca cannot reach its webhook service right now\): look there for one, such as “Messenger inbox”/)
+  silent.gone()
+  await stop?.()
+  const none = await scene({ hookUrl })
+  none.orca.hooks = []
+  assert.match((await none.run()).notice ?? '', /Orca lists no webhook of this bot\.$/)
 })
 
 test('why a webhook stayed is in the error, and still in the answer of a second attempt', async () => {

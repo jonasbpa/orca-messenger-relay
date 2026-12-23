@@ -5,7 +5,7 @@ import { removeRelayTool } from './bot-tools'
 import { clearDiscovery, comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
 import { RelayError } from './relay'
 import { pathsOf, relayPaths, type Sys } from './system'
-import { botNameOfConfig, boundAutomation, mayUseWebhook, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
+import { botNameOfConfig, boundAutomation, mayUseWebhook, namedWebhooks, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
 
 export type Removal = {
   sys: Sys
@@ -55,7 +55,18 @@ export async function removeFolder(sys: Sys, folder: string, close = 'Close what
   }
 }
 
-const UNIDENTIFIED = 'The webhook could not be identified, so if it had one, that is still in Orca. Check this bot’s webhooks there.'
+/** What to say when nothing tells which webhook a relay had: what this bot still has in Orca. */
+async function unidentified(sys: Sys, botId: string): Promise<string> {
+  const start = 'Could not tell which webhook this relay used, so none was deleted in Orca.'
+  const { names, error } = await namedWebhooks(sys, botId)
+  if (names.length) {
+    const shown = names.slice(0, 5).map((name) => `“${name.slice(0, 60)}”`).join(', ')
+    return `${start} This bot still has the webhook automation${names.length > 1 ? 's' : ''} ${shown}${names.length > 5 ? ' and more' : ''} there: ` +
+      `delete ${names.length > 1 ? 'the one that was' : 'it if it was'} for this relay.`
+  }
+  return error === null ? `${start} Orca lists no webhook of this bot.`
+    : `${start} Orca could not list this bot’s webhooks either (${message(error).slice(0, -1)}): look there for one, such as “Messenger inbox”.`
+}
 
 /** The settings file of another relay the panel set up, and its bot. */
 export type OtherConfig = { file: string; botId: string; bot?: string }
@@ -132,7 +143,7 @@ export async function webhookToDelete(use: WebhookUse, hookId: string): Promise<
       return kept(`The webhook belongs to ${bot ? `the bot ${bot.slice(0, 60)}` : 'another bot'}, so it was left in Orca.`)
     }
     case 'unconfirmed':
-      return kept(UNIDENTIFIED)
+      return kept(await unidentified(use.sys, use.botId))
     case 'shared':
       return kept('The webhook’s automation is not only for this webhook, so it was left in Orca. Manage it there.')
     case 'unsupported':
@@ -211,9 +222,10 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
     if (!hook) {
       // An earlier attempt may have settled it, before the settings went.
       const settled = m.removal?.webhook
-      notice = !settled ? UNIDENTIFIED : 'notice' in settled ? settled.notice : null
+      notice = !settled ? await unidentified(sys, botId) : 'notice' in settled ? settled.notice : null
     } else if (hook.configured && !hookId) {
-      notice = 'The webhook is not one of this Orca’s, so it was left alone.'
+      // Set, but not in the form Orca gives: that alone does not say whose it is.
+      notice = await unidentified(sys, botId)
     } else if (hookId) {
       const use = { sys, botId, ownConfig: m.configFile, others: running.filter((i) => i !== live), otherConfigs: r.otherConfigs, webhookOf: r.webhookOf }
       ;({ automation, notice } = await webhookToDelete(use, hookId).catch((err) => {
