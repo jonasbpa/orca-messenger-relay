@@ -267,9 +267,20 @@ pub(crate) fn parse(mut table: toml::Table, file: &Path, env: &Env, cwd: &Path) 
     });
     let shared = config::transcription_config(shared, &none, cwd, &mut errors);
 
+    // A section with a name that means nothing here may hold a group of any connection.
+    let mut lost = false;
+    for (name, text) in strange_sections(&table, "", &RELAY_KEYS) {
+        central.note("relay", &name, text);
+        lost = true;
+    }
+
     for (i, value) in bots.into_iter().enumerate() {
         let id = id_of(&value);
         let at = id.clone().unwrap_or_else(|| format!("bot[{i}]"));
+        for (_, text) in value.as_table().into_iter().flat_map(|t| strange_sections(t, "bot.", &BOT_KEYS)) {
+            central.note("bot", &at, text);
+            lost = true;
+        }
         let paths = named_paths(&value, &state_dir, cwd);
         let problem = match bot(value, &api, &state_dir, cwd, &shared) {
             Ok(b) => match clash(&central, &b, &api, &state_dir) {
@@ -286,8 +297,18 @@ pub(crate) fn parse(mut table: toml::Table, file: &Path, env: &Env, cwd: &Path) 
     }
 
     let mut connectors: Vec<ConnectorConfig> = Vec::new();
+    // Sections that are off and have groups, by the id they name.
+    let mut unused: Vec<String> = Vec::new();
     for (i, value) in connections.into_iter().enumerate() {
         let at = id_of(&value).unwrap_or_else(|| format!("connection[{i}]"));
+        for (_, text) in
+            value.as_table().into_iter().flat_map(|t| strange_sections(t, "connection.", &CONNECTION_KEYS))
+        {
+            central.note("connection", &at, text);
+            lost = true;
+        }
+        let has_groups = value.get("group").is_some();
+        let before = connectors.len();
         match connection(value, &at, &mut central) {
             Ok(c) if connectors.iter().any(|x| x.id.eq_ignore_ascii_case(&c.id)) => {
                 central.off(
@@ -299,7 +320,11 @@ pub(crate) fn parse(mut table: toml::Table, file: &Path, env: &Env, cwd: &Path) 
             Ok(c) => connectors.push(c),
             Err(e) => central.off("connection", &at, e),
         }
+        if has_groups && connectors.len() == before {
+            unused.push(at);
+        }
     }
+    place_groups(&mut connectors, &mut central, lost, &unused);
     one_name_per_bot(&mut connectors, &mut central);
     for c in &mut connectors {
         combine(c);
@@ -451,15 +476,107 @@ const CONNECTION_KEYS: [&str; 14] = [
     "platform", "bot", "people", "group",
 ];
 
-/// Sections of a connection under a name that means nothing here (`[[connection.gruop]]`).
-fn strange_sections(v: &toml::Value) -> Vec<String> {
-    let sections =
-        |v: &toml::Value| v.is_table() || v.as_array().is_some_and(|a| a.iter().any(toml::Value::is_table));
-    let table = v.as_table().into_iter().flatten();
-    table
-        .filter(|(k, v)| !CONNECTION_KEYS.contains(&k.as_str()) && sections(v))
-        .map(|(k, _)| k.clone())
-        .collect()
+/// What a `[[bot]]` can have.
+const BOT_KEYS: [&str; 13] = [
+    "id",
+    "name",
+    "state_dir",
+    "inbox_dir",
+    "database",
+    "token",
+    "token_file",
+    "send_dirs",
+    "webhook",
+    "debounce",
+    "transcription",
+    "questions",
+    "channels",
+];
+
+/// What the file itself can have.
+const RELAY_KEYS: [&str; 6] = ["version", "state_dir", "api", "transcription", "bot", "connection"];
+
+fn is_section(v: &toml::Value) -> bool {
+    v.is_table() || v.as_array().is_some_and(|a| a.iter().any(toml::Value::is_table))
+}
+
+/// A section as its header is written, down to the first part that says something, with the ids
+/// of its entries: `[[conection.group]] (id -1001)`.
+fn header(path: &str, v: &toml::Value) -> String {
+    if let Some(entries) = v.as_array() {
+        let ids: Vec<String> = entries.iter().filter_map(group_id).collect();
+        let ids = if ids.is_empty() { String::new() } else { format!(" (id {})", ids.join(", ")) };
+        return format!("[[{path}]]{ids}");
+    }
+    let parts: Vec<(&String, &toml::Value)> = v.as_table().into_iter().flatten().collect();
+    match parts.first() {
+        Some((key, inner)) if parts.iter().all(|(_, x)| is_section(x)) => {
+            let plain = key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            let key = if plain { key.to_string() } else { format!("\"{key}\"") };
+            header(&format!("{path}.{key}"), inner)
+        }
+        _ => format!("[{path}]"),
+    }
+}
+
+/// The sections of a table that have none of the known names, each with what to tell the owner.
+fn strange_sections(table: &toml::Table, inside: &str, known: &[&str]) -> Vec<(String, String)> {
+    let strange = table.iter().filter(|(k, v)| !known.contains(&k.as_str()) && is_section(v));
+    let told = strange.map(|(k, v)| {
+        let text = format!(
+            "unknown section {}: correct its name or remove it. A group is a [[connection.group]] below its connection. Until then no bot writes to a group that is not listed, on any connection, and none is left",
+            header(&format!("{inside}{k}"), v)
+        );
+        (k.clone(), text)
+    });
+    told.collect()
+}
+
+/// Marks the connections a group may belong to that is written in the wrong place: until it is
+/// moved, a group they do not list may be the one that was meant. `lost`: a section could not be
+/// read at all, so that goes for every connection. `unused`: ids of sections that are off.
+fn place_groups(connectors: &mut [ConnectorConfig], central: &mut Central, lost: bool, unused: &[String]) {
+    let fits =
+        |c: &ConnectorConfig, id: &str| crate::manage::group_list(c.platform(), &[id.to_string()]).is_ok();
+    let mut unclear = vec![lost; connectors.len()];
+    for (i, c) in connectors.iter().enumerate() {
+        for g in c.route.iter().flat_map(|r| &r.groups).filter(|g| !fits(c, &g.id)) {
+            let others: Vec<usize> = (0..connectors.len()).filter(|n| fits(&connectors[*n], &g.id)).collect();
+            unclear[i] = true;
+            let (id, platform) = (&g.id, c.platform());
+            let message = if others.is_empty() {
+                // It is not known what was meant, so neither is where.
+                unclear.fill(true);
+                format!(
+                    "[[connection.group]] with id {id}: this is no group ID of {platform}. Correct it. Until then no bot writes to a group that is not listed, on any connection, and none is left"
+                )
+            } else {
+                others.iter().for_each(|n| unclear[*n] = true);
+                let names: Vec<&str> = others.iter().map(|n| connectors[*n].id.as_str()).collect();
+                let names = names.join(" or ");
+                format!(
+                    "[[connection.group]] with id {id}: this is no group ID of {platform}. Move the entry below connection {names}. Until then no bot writes to a group that is not listed there or here, and none is left"
+                )
+            };
+            central.note("connection", &c.id, message);
+        }
+        if unused.iter().any(|id| id.eq_ignore_ascii_case(&c.id)) {
+            unclear[i] = true;
+            central.note(
+                "connection",
+                &c.id,
+                format!(
+                    "another [[connection]] with the id {} is off, and its groups with it. Move its [[connection.group]] entries below the one that is used. Until then no bot writes to a group that is not listed there, and none is left",
+                    c.id
+                ),
+            );
+        }
+    }
+    for (c, _) in connectors.iter_mut().zip(unclear).filter(|(_, unclear)| *unclear) {
+        if let Some(route) = &mut c.route {
+            route.unclear = true;
+        }
+    }
 }
 
 /// The id of a group entry, also when it was written as a number.
@@ -493,10 +610,8 @@ fn group_entry(v: toml::Value) -> Result<(Option<String>, GroupMode, bool), Stri
 }
 
 const NOBODY: &str = "so no bot answers or writes there";
-const NO_GROUP: &str = "so no bot writes to a group that is not listed, and none is left";
 
 fn connection(value: toml::Value, at: &str, central: &mut Central) -> Result<ConnectorConfig, String> {
-    let strange = strange_sections(&value);
     let f: FileConnection = section(Some(value))?;
     let mut errors = Errors(Vec::new());
     if f.connector.id.is_empty() {
@@ -510,9 +625,6 @@ fn connection(value: toml::Value, at: &str, central: &mut Central) -> Result<Con
         return Err(errors.0.join("; "));
     }
     c.platform = f.platform.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
-    // With a route the platform is known by more than the channel's name.
-    c.route = Some(Route::default());
-    let platform = c.platform().to_string();
     let mut route = Route::default();
     let mut bad = Vec::new();
     if let Some(bot) = f.bot.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
@@ -522,20 +634,12 @@ fn connection(value: toml::Value, at: &str, central: &mut Central) -> Result<Con
             bad.push("bot names a bot this relay does not have, so nobody answers there".to_string());
         }
     }
-    for key in strange {
-        bad.push(format!("unknown section {key}, {NO_GROUP}"));
-        route.unclear = true;
-    }
     for g in f.group {
         let Some(id) = group_id(&g) else {
-            bad.push(format!("a group has no id that can be read, {NO_GROUP}"));
+            bad.push("a [[connection.group]] has no id that can be read, so no bot writes to a group that is not listed, and none is left".to_string());
             route.unclear = true;
             continue;
         };
-        if crate::manage::group_list(&platform, std::slice::from_ref(&id)).is_err() {
-            bad.push(format!("group {id}: this is no group ID of {platform}, {NO_GROUP}"));
-            route.unclear = true;
-        }
         if let Some(same) = route.groups.iter_mut().find(|x| x.id == id) {
             // Which of the two is meant is a guess, and a wrong one shows a chat to the wrong bot.
             same.bot = None;
@@ -745,6 +849,38 @@ id = "120300000000000003@g.us"
         assert!(route.group("120300000000000002@g.us").unwrap().bot.is_none());
         assert!(route.bot.is_none());
         assert_eq!(central(&c).problems.iter().filter(|p| !p.off).count(), 2);
+    }
+
+    #[test]
+    fn a_misplaced_group_leaves_only_what_it_may_mean_unclear() {
+        let unclear = |text: &str| {
+            let c = load(text).unwrap();
+            let marks: Vec<bool> = c.connectors.iter().map(|c| c.route.as_ref().unwrap().unclear).collect();
+            (marks, central(&c).problems.iter().map(|p| p.message.clone()).collect::<Vec<_>>())
+        };
+        let more = "\n[[connection]]\nid = \"tg\"\nkind = \"telegram\"\nbot = \"nova\"\n[connection.settings]\ntoken = \"x\"\n\n[[connection]]\nid = \"wa2\"\nkind = \"whatsapp-rust\"\nchannel = \"whatsapp-2\"\nbot = \"nova\"\n";
+        let file = format!("{FILE}{more}");
+        assert_eq!(unclear(&file), (vec![false; 3], vec![]), "nothing is closed without a mistake");
+        let group = |id: &str| format!("[[connection.group]]\nid = \"{id}\"\nbot = \"atlas\"\n");
+        // Below wa2, where a Telegram group cannot be.
+        let (marks, told) = unclear(&format!("{file}{}", group("-1002")));
+        assert_eq!(marks, [false, true, true]);
+        assert!(told[0].contains("id -1002") && told[0].contains("below connection tg."), "{told:?}");
+        // No group of any of them.
+        assert_eq!(unclear(&format!("{file}{}", group("1002"))).0, [true; 3]);
+        // A plain value is no section.
+        assert_eq!(unclear(&file.replacen("version = 2", "version = 2\nnote = \"x\"", 1)).0, [false; 3]);
+        for (section, name) in [
+            ("[[group]]\nid = \"-1002\"", "[[group]] (id -1002)"),
+            ("[[conection.group]]\nid = \"-1002\"", "[[conection.group]] (id -1002)"),
+            ("[groups.\"-1002\"]\nbot = \"atlas\"", "[groups.-1002]"),
+            ("[[connection.gruop]]\nid = \"-1002\"", "[[connection.gruop]] (id -1002)"),
+            ("[[bot.group]]\nid = \"-1002\"", "[[bot.group]] (id -1002)"),
+        ] {
+            let (marks, told) = unclear(&format!("{file}{section}\n"));
+            assert_eq!(marks, [true; 3], "{section}");
+            assert!(told.len() == 1 && told[0].contains(&format!("unknown section {name}:")), "{told:?}");
+        }
     }
 
     #[test]

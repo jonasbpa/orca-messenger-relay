@@ -936,6 +936,56 @@ async fn a_group_with_a_mistake_is_open_to_nobody_and_never_left() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_group_in_the_wrong_place_is_open_to_nobody_and_never_left() {
+    let atlas = format!(
+        "[[connection.group]]\nid = \"{ATLAS_GROUP}\"\nbot = \"atlas\"\nread = \"all\"\nsenders = \"anyone\"\n"
+    );
+    // Each stands at the end of the file, below the WhatsApp connection, with what the owner is
+    // told to look for.
+    let cases = [
+        ("top", "[[group]]\nid = \"ID\"\nbot = \"atlas\"", "[[group]] (id ID)"),
+        ("misspelled", "[[conection.group]]\nid = \"ID\"\nbot = \"atlas\"", "[[conection.group]] (id ID)"),
+        ("other", "[[connection.group]]\nid = \"ID\"\nbot = \"atlas\"", "[[connection.group]] with id ID"),
+        ("table", "[connection.groups.\"ID\"]\nbot = \"atlas\"", "[connection.groups.ID]"),
+        ("bot", "[[bot.group]]\nid = \"ID\"\nbot = \"atlas\"", "[[bot.group]] (id ID)"),
+        (
+            "again",
+            "[[connection]]\nid = \"tg\"\n[[connection.group]]\nid = \"ID\"\nbot = \"atlas\"",
+            "another [[connection]] with the id tg",
+        ),
+    ];
+    for (name, wrong, told) in cases {
+        let edit = |t: String| {
+            assert!(t.contains(&atlas));
+            let t = t.replacen(&atlas, "", 1).replacen(
+                "people = [\"42\"]",
+                "people = [\"42\"]\nsettings = { autoLeave = true, autoLeaveMinutes = 1 }",
+                1,
+            );
+            format!("{t}{}\n", wrong.replace("ID", ATLAS_GROUP))
+        };
+        let relay = relay_with(&format!("place-{name}"), edit, |dir| overdue(dir, &[ATLAS_GROUP])).await;
+        let tg = &relay.mocks["tg"];
+        tg.connected().await;
+        let nova = relay.key("nova");
+        for (to, status) in [(ATLAS_GROUP, 400), (NOVA_GROUP, 200), (FREE_GROUP, 200), ("42", 200)] {
+            let body = json!({"channel": "telegram", "chatId": to, "text": "hi"});
+            assert_eq!(relay.call(&nova, None, "POST /v1/send", Some(body)).await.0, status, "{name} {to}");
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(tg.left(), [""; 0], "{name}");
+        let (_, view) = relay.call(&relay.key(""), None, "GET /v1/connectors", None).await;
+        let problems = view["problems"].as_array().unwrap();
+        let told = told.replace("ID", ATLAS_GROUP);
+        assert!(
+            problems.iter().any(|p| p["message"].as_str().unwrap().contains(&told)),
+            "{name}: {problems:?}"
+        );
+        relay.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_group_hears_that_its_only_bot_is_off() {
     // Atlas is off, and no other bot is on either connection.
     let alone = |t: String| {
