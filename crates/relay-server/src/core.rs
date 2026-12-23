@@ -18,6 +18,7 @@ use crate::audit::Audit;
 use crate::bot::Bot;
 use crate::bots::{BotSlot, Bots, Part};
 use crate::config::{Config, ConnectorConfig, GroupMode, GroupPolicy};
+use crate::recovery::{Held, Kind};
 
 /// Relay version, announced to connectors and in `/v1/status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -293,6 +294,8 @@ pub struct Core {
     pub(crate) discovery: Mutex<Option<crate::discovery::Written>>,
     /// Parts of the settings that are switched off, as last loaded (several bots only).
     pub(crate) problems: RwLock<Vec<crate::central::SectionProblem>>,
+    /// Bots and connections that wait for the owner after repeated crashes.
+    pub(crate) held: Arc<Held>,
 }
 
 impl Core {
@@ -307,7 +310,10 @@ impl Core {
         let mut handles = Vec::new();
         for c in config.connectors.iter().filter(|c| c.enabled) {
             // Checked here, so a relay whose build lacks a connector says so at start.
-            crate::connectors::create(&factory, &config.base_dir, c)?;
+            // With several bots a connection this build cannot run is off by itself.
+            if config.central.is_none() {
+                crate::connectors::create(&factory, &config.base_dir, c)?;
+            }
             handles.push(crate::connectors::build_handle(&store, c, &slots, None)?);
         }
         let connectors = RwLock::new(config.connectors.clone());
@@ -315,8 +321,20 @@ impl Core {
         let session_token = random_hex()?;
         let boot_id = random_hex()?;
         let events_out = tokio::sync::broadcast::channel(64).0;
+        let held = Arc::new(Held::default());
+        if config.central.is_some() && crate::recovery::keeps_crashing(&config.state_dir) {
+            error!(
+                "the relay stopped unexpectedly several times: its bots and connections wait to be turned on"
+            );
+            for c in &config.connectors {
+                held.hold(Kind::Connection, &c.id);
+            }
+            for b in config.bots() {
+                held.hold(Kind::Bot, &b.id);
+            }
+        }
         let bots = match &config.central {
-            Some(central) => Bots::several(central, &events_out)?,
+            Some(central) => Bots::several(central, &events_out, held.clone())?,
             None => {
                 Bots::one(Bot::new(config.bot(), store.clone(), audit.clone(), events_out.clone(), None)?)
             }
@@ -345,6 +363,7 @@ impl Core {
             stream_stop: tokio::sync::watch::channel(false).0,
             discovery: Mutex::default(),
             problems,
+            held,
         });
         for bot in core.bots.running() {
             bot.attach(&core);

@@ -21,6 +21,7 @@ pub mod manage;
 pub mod outbox;
 pub mod private_file;
 pub mod process;
+mod recovery;
 pub mod requests;
 mod send;
 pub mod signing;

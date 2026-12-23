@@ -16,6 +16,7 @@ use crate::bot::Bot;
 use crate::central::Central;
 use crate::config::BotConfig;
 use crate::core::{Core, random_hex};
+use crate::recovery::{HELD, Held, Kind};
 
 /// How long a chat is not told again that its bot is off.
 const TOLD_AGAIN_MS: i64 = 10 * 60 * 1000;
@@ -72,6 +73,7 @@ pub(crate) struct Bots {
     queue: Arc<Semaphore>,
     /// Bots that start again hand over one at a time, in order.
     turnover: Arc<tokio::sync::Mutex<()>>,
+    held: Arc<Held>,
 }
 
 impl Bots {
@@ -89,15 +91,21 @@ impl Bots {
             list: RwLock::new(vec![Arc::new(slot)]),
             queue: Arc::new(Semaphore::new(1)),
             turnover: Arc::default(),
+            held: Arc::default(),
         }
     }
 
     pub fn several(
         central: &Central,
         events: &tokio::sync::broadcast::Sender<Value>,
+        held: Arc<Held>,
     ) -> anyhow::Result<Self> {
-        let bots =
-            Self { list: RwLock::default(), queue: Arc::new(Semaphore::new(1)), turnover: Arc::default() };
+        let bots = Self {
+            list: RwLock::default(),
+            queue: Arc::new(Semaphore::new(1)),
+            turnover: Arc::default(),
+            held,
+        };
         let slots = bots.build(central, events)?;
         *bots.list.write().unwrap_or_else(|e| e.into_inner()) = slots.into_iter().map(|(s, _)| s).collect();
         Ok(bots)
@@ -120,12 +128,15 @@ impl Bots {
                 out.push((old.clone(), false));
                 continue;
             }
-            let part = match open(config, events, &self.queue) {
-                Ok(bot) => Part::Running(bot),
-                Err(e) => {
-                    error!("bot {}: off: {e:#}", config.id);
-                    Part::Off(format!("Its data could not be opened: {e:#}"))
-                }
+            let part = match self.held.has(Kind::Bot, &config.id) {
+                true => Part::Off(HELD.into()),
+                false => match open(config, events, &self.queue) {
+                    Ok(bot) => Part::Running(bot),
+                    Err(e) => {
+                        error!("bot {}: off: {e:#}", config.id);
+                        Part::Off(format!("Its data could not be opened: {e:#}"))
+                    }
+                },
             };
             out.push((
                 Arc::new(BotSlot {

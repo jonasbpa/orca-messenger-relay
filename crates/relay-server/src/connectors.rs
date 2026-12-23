@@ -27,6 +27,7 @@ use crate::core::{
 };
 use crate::custom::Launch;
 use crate::manage::EditError;
+use crate::recovery::{HELD, Kind};
 
 /// How long an edit waits for the sends in progress before it stops the connector anyway.
 const IN_FLIGHT: Duration = Duration::from_secs(30);
@@ -390,6 +391,10 @@ impl Core {
             }
         };
         tokio::pin!(superseded);
+        if self.held.has(Kind::Connection, id) {
+            self.failed(&handle, HELD);
+            return;
+        }
         let connector = match create(&self.factory, &self.config.base_dir, &handle.config) {
             Ok(c) => c,
             Err(e) => {
@@ -422,6 +427,18 @@ impl Core {
                 _ = &mut superseded => {}
             }
         }
+    }
+
+    /// Turns on a connection held after repeated crashes; `false` when it was not held.
+    pub(crate) async fn release(self: &Arc<Self>, id: &str) -> bool {
+        if !self.held.release(Kind::Connection, id) {
+            return false;
+        }
+        self.converge(id).await;
+        if let Some(h) = self.by_id(id) {
+            self.publish_connector(&h);
+        }
+        true
     }
 
     fn failed(&self, handle: &Handle, message: &str) {

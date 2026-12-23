@@ -250,17 +250,22 @@ async fn relay_with(name: &str, edit: impl FnOnce(String) -> String, prepare: im
     let factory: ConnectorFactory =
         Arc::new(move |c| all.get(c.id.as_str()).map(|m| m.clone() as Arc<dyn Connector>));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let discovery = Some(dir.join("instances"));
+    let discovery = dir.join("instances");
+    let held = dir.join("starts.json").exists();
     let done = tokio::spawn(relay_server::run(
         config,
-        RunOptions { factory, legacy_telegram: None, discovery },
+        RunOptions { factory, legacy_telegram: None, discovery: Some(discovery.clone()) },
         async move {
             let _ = stopped.await;
         },
     ));
     let base = format!("http://127.0.0.1:{port}");
     // Not only an answer on the port: another test's relay could have taken it.
-    eventually(|| mocks.values().all(|m| m.starts.load(Ordering::SeqCst) == 1)).await;
+    if held {
+        eventually(|| discovery.join("shared.json").exists()).await;
+    } else {
+        eventually(|| mocks.values().all(|m| m.starts.load(Ordering::SeqCst) == 1)).await;
+    }
     reqwest::get(format!("{base}/healthz")).await.unwrap();
     Relay { base, dir, mocks, nova, atlas, stop: Some(stop), done }
 }
@@ -773,4 +778,37 @@ async fn a_second_connection_of_a_kind_has_its_own_name() {
     assert_eq!(relay.call(ATLAS_TOKEN, None, "POST /v1/send", Some(mine)).await.0, 400);
     assert_eq!(relay.mocks["tg"].starts.load(Ordering::SeqCst), 1);
     relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_repeated_crashes_the_owner_turns_the_parts_on() {
+    let crashed = |dir: &Path| {
+        let now = relay_core::time::now_ms();
+        std::fs::write(dir.join("starts.json"), json!([now - 3000, now - 2000, now - 1000]).to_string())
+            .unwrap();
+        std::fs::write(dir.join("connections.db"), "no database either".repeat(100)).unwrap();
+    };
+    let relay = relay_with("crashes", |t| t, crashed).await;
+    let (tg, wa) = (&relay.mocks["tg"], &relay.mocks["wa"]);
+    let owner = relay.key("");
+    let (status, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+    assert_eq!(status, 200);
+    for part in ["bots", "connectors"] {
+        assert!(view[part].as_array().unwrap().iter().all(|p| p["held"] == true), "{view}");
+    }
+    let start = |path: &'static str| relay.call(&owner, None, path, None);
+    assert_eq!(start("DELETE /v1/held/connectors/tg").await.0, 200);
+    assert_eq!(start("DELETE /v1/held/connectors/tg").await.0, 404);
+    // Its bot is still off: nothing is taken and lost.
+    assert!(tg.send(message("1", "42", "42", "too early")).await.is_err());
+    assert_eq!(start("DELETE /v1/held/bots/nova").await.0, 200);
+    tg.send(message("1", "42", "42", "too early")).await.unwrap();
+    assert_eq!(relay.nova.wait(1).await[0]["text"], "too early");
+    assert_eq!((tg.starts.load(Ordering::SeqCst), wa.starts.load(Ordering::SeqCst)), (1, 0));
+    let file = relay.dir.join("starts.json");
+    let (stop, done, dir) = (relay.stop.unwrap(), relay.done, relay.dir);
+    let _ = stop.send(());
+    done.await.unwrap().unwrap();
+    assert!(!file.exists(), "a normal stop ends the count");
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -195,6 +195,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/connectors/{id}/invites", post(new_invite))
         .route("/v1/connectors/{id}/invites/{invite}", axum::routing::delete(drop_invite))
         .route("/v1/connectors/{id}/requests", axum::routing::put(mark_request))
+        .route("/v1/held/{kind}/{id}", axum::routing::delete(release))
         .route("/v1/outbox", get(outbox))
         .route("/v1/outbox/{id}/done", post(outbox_done))
         .route("/v1/test", post(test_message))
@@ -537,6 +538,9 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
         .iter()
         .map(|c| {
             let mut v = crate::manage::describe(&core.config, c);
+            if core.central() {
+                v["held"] = json!(core.held.has(crate::recovery::Kind::Connection, &c.id));
+            }
             v["custom"] = json!(own.get(&c.id));
             if let Some(h) = core.by_id(&c.id) {
                 let s = h.snapshot();
@@ -596,6 +600,7 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
             v["name"] = json!(slot.name);
             v["running"] = json!(slot.running().is_some());
             v["problem"] = json!(slot.problem());
+            v["held"] = json!(core.held.has(crate::recovery::Kind::Bot, &slot.id));
             // The name it knows each of its connections by.
             let handles = core.handles();
             let mine = slot.config.iter().flat_map(|c| {
@@ -702,6 +707,30 @@ fn applied(core: &Arc<Core>) -> Result<Json<Value>, ApiError> {
         core.request_restart();
     }
     Ok(Json(json!({"ok": true, "restarting": restarting})))
+}
+
+/// Turns on a bot (`bots`) or a connection (`connectors`) that waits after repeated crashes.
+async fn release(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath((kind, id)): UrlPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::recovery::Kind;
+    guard(&core, &headers, Scope::Config)?;
+    let _one = core.edit_lock.lock().await;
+    let released = match kind.as_str() {
+        "bots" => core.held.release(Kind::Bot, &id),
+        "connectors" => core.release(&id).await,
+        _ => false,
+    };
+    if !released {
+        return Err(ApiError(StatusCode::NOT_FOUND, "that part is not held".into()));
+    }
+    core.audit.write("part-released", json!({"kind": kind, "id": id}));
+    if kind == "bots" {
+        return applied(&core);
+    }
+    Ok(Json(json!({"ok": true, "restarting": false})))
 }
 
 /// Why a connector of the owner's own was refused.

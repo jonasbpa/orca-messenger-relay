@@ -65,7 +65,10 @@ pub async fn run(
         .with_context(|| format!("cannot create {}", config.state_dir.display()))?;
     std::fs::create_dir_all(&config.inbox_dir)
         .with_context(|| format!("cannot create {}", config.inbox_dir.display()))?;
-    let store = Store::open(&config.database)?;
+    let store = match config.central {
+        Some(_) => crate::recovery::open_connections(&config.database)?,
+        None => Store::open(&config.database)?,
+    };
     for bot in config.bots() {
         report(&bot, config.central.is_some());
     }
@@ -85,6 +88,9 @@ pub async fn run(
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
     let bound = listener.local_addr()?;
+    if core.central() {
+        crate::recovery::started(&core.config.state_dir);
+    }
     let discovery = options.discovery.as_ref().and_then(|dir| {
         let mut address = bound;
         if address.ip().is_unspecified() {
@@ -161,6 +167,9 @@ pub async fn run(
         crate::discovery::remove(path);
     }
     core.shutdown().await;
+    if core.central() {
+        crate::recovery::ended(&core.config.state_dir);
+    }
     Ok(if core.restart_requested() { Exit::Restart } else { Exit::Stopped })
 }
 

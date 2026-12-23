@@ -188,6 +188,16 @@ pub enum StoreError {
     Open { path: String, message: String },
 }
 
+impl StoreError {
+    /// Whether the file is damaged or no database at all, so trying again cannot help.
+    pub fn is_damaged(&self) -> bool {
+        matches!(self, Self::Sqlite(e) if matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+        ))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone)]
