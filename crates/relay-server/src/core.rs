@@ -158,6 +158,13 @@ impl Handle {
         }
     }
 
+    /// Whether the owner decided about a group: a bot takes part in it, or nobody on purpose.
+    /// Any other is a request, and may be left after a while.
+    pub fn knows_group(&self, chat: &str) -> bool {
+        self.groups.allowed.iter().any(|g| g == chat)
+            || self.config.route.as_ref().is_some_and(|r| r.group(chat).is_some())
+    }
+
     /// Whether a bot answers anywhere on this connection.
     pub fn serves(&self, bot: &str) -> bool {
         self.config.route.as_ref().is_none_or(|r| r.bots().contains(&bot))
@@ -724,7 +731,7 @@ impl Core {
                 seen.insert(0, SeenGroup { id: id.to_string(), name, last_seen: now });
                 let mut nearby = 0;
                 seen.retain(|g| {
-                    if handle.groups.allowed.contains(&g.id) {
+                    if handle.knows_group(&g.id) {
                         return true;
                     }
                     nearby += 1;
@@ -798,7 +805,7 @@ impl Core {
         let mut result = relay_connector::StrangerResult::default();
         if let Some(group) = &s.group {
             self.remember_group(handle, &s.chat, group.name.clone());
-            if handle.groups.allowed.contains(&s.chat) {
+            if handle.knows_group(&s.chat) {
                 return result;
             }
         }
@@ -993,7 +1000,7 @@ impl Core {
         tokio::spawn(async move {
             let waiting = |handle: &Handle| {
                 auto_leave(&handle.config).is_some()
-                    && !handle.groups.allowed.contains(&chat)
+                    && !handle.knows_group(&chat)
                     && handle
                         .requests
                         .lock()
@@ -1059,7 +1066,7 @@ impl Core {
             })
             .unwrap_or_default();
         for (chat, first) in pending {
-            if !handle.groups.allowed.iter().any(|g| g == &chat) {
+            if !handle.knows_group(&chat) {
                 self.arm_leave(handle, chat, first);
             }
         }

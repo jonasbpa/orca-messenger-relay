@@ -196,7 +196,9 @@ pub(crate) fn build_handle(
         }
         requests.retain(|r| match r.kind.as_str() {
             "person" => !allowed.contains(&r.id),
-            _ => !groups.allowed.contains(&r.id),
+            _ => {
+                !groups.allowed.contains(&r.id) && !c.route.as_ref().is_some_and(|x| x.group(&r.id).is_some())
+            }
         });
         if before.0 != *seen {
             store.set_kv(&seen_groups_key(&c.id), &serde_json::to_string(&*seen)?)?;

@@ -107,11 +107,16 @@ struct Hook {
     url: String,
     calls: Arc<Mutex<Vec<Value>>>,
     hangs: Arc<AtomicBool>,
+    /// Answers 503.
+    busy: Arc<AtomicBool>,
 }
 
 async fn hook(State(h): State<Hook>, body: axum::body::Bytes) -> StatusCode {
     if h.hangs.load(Ordering::SeqCst) {
         std::future::pending::<()>().await;
+    }
+    if h.busy.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE;
     }
     h.calls.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
     StatusCode::OK
@@ -633,4 +638,139 @@ async fn what_hangs_holds_back_only_its_own() {
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), sent).await.unwrap().0, 200);
     relay.done.abort();
     let _ = std::fs::remove_dir_all(&relay.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_one_bot_reconnects_nothing() {
+    let relay = relay("restart").await;
+    let (tg, wa) = (&relay.mocks["tg"], &relay.mocks["wa"]);
+    let starts = || (tg.starts.load(Ordering::SeqCst), wa.starts.load(Ordering::SeqCst));
+    let (owner, nova, atlas) = (relay.key(""), relay.key("nova"), relay.key("atlas"));
+    let put = |path: &'static str, body: Value| {
+        let (relay, owner) = (&relay, owner.clone());
+        async move { relay.call(&owner, None, path, Some(body)).await }
+    };
+    // A batch of Atlas that its webhook does not take goes on with the new settings.
+    relay.atlas.busy.store(true, Ordering::SeqCst);
+    wa.send(message("w1", WA_CHAT, "15550100100", "kept meanwhile")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other = Hook::start().await;
+    let edit = json!({"webhookUrl": other.url, "quietMs": 50, "botName": "Atlas Two"});
+    let (status, body) = put("PUT /v1/bots/atlas", edit).await;
+    assert_eq!((status, &body["restarting"]), (200, &json!(false)), "{body}");
+    tg.send(in_group(message("t1", ATLAS_GROUP, "7", "after"), false)).await.unwrap();
+    eventually(|| other.texts().len() >= 2).await;
+    let mut got = other.texts();
+    got.sort();
+    assert_eq!(got, ["after", "kept meanwhile"]);
+    // The platform delivers it again: the new part knows it.
+    wa.send(message("w1", WA_CHAT, "15550100100", "kept meanwhile")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(other.texts().len(), 2);
+    assert_eq!(starts(), (1, 1));
+    assert_eq!((relay.key("nova"), relay.key("atlas")), (nova.clone(), atlas), "open tools keep their key");
+    assert_eq!(relay.shared()["bots"][1]["name"], "Atlas Two");
+
+    // What only the whole relay has, a bot that is not here, and a bot's own key.
+    assert_eq!(put("PUT /v1/bots/atlas", json!({"transcription": {"ffmpeg": "/x"}})).await.0, 400);
+    assert_eq!(put("PUT /v1/bots/comet", json!({"quietMs": 1})).await.0, 404);
+    assert_eq!(put("PUT /v1/settings", json!({"quietMs": 1})).await.0, 400);
+    assert_eq!(relay.call(&nova, None, "PUT /v1/bots/nova", Some(json!({"quietMs": 1}))).await.0, 403);
+    assert_eq!(put("PUT /v1/settings", json!({"transcription": {"language": "pt"}})).await.0, 200);
+    let text = std::fs::read_to_string(relay.dir.join("relay.toml")).unwrap();
+    let config = relay_server::config::load(Some(&relay.dir.join("relay.toml")), &Env::new(), &relay.dir);
+    let bots = config.unwrap().central.unwrap().bots;
+    assert!(bots.iter().all(|b| b.transcription.language == "pt"), "{text}");
+    assert_eq!((bots[0].debounce.quiet_ms, bots[1].debounce.quiet_ms), (100, 50));
+    assert_eq!(starts(), (1, 1));
+    tg.send(message("t2", "42", "42", "nova goes on")).await.unwrap();
+    relay.nova.wait(1).await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_goes_to_another_bot() {
+    let relay = relay("switch").await;
+    let (tg, wa) = (&relay.mocks["tg"], &relay.mocks["wa"]);
+    let (owner, nova, atlas) = (relay.key(""), relay.key("nova"), relay.key("atlas"));
+    let ask = json!({"channel": "telegram", "chatId": NOVA_GROUP, "text": "Go?", "buttons": {"questions": "Go?:Yes|No"}});
+    let (_, asked) = relay.call(&nova, None, "POST /v1/send", Some(ask)).await;
+    let route = |r: Value| json!({"routes": [r]});
+    let put = |body: Value| relay.call(&owner, None, "PUT /v1/connectors/tg", Some(body));
+    let (status, body) = put(route(json!({"id": NOVA_GROUP, "bot": "atlas"}))).await;
+    assert_eq!((status, &body["restarting"]), (200, &json!(false)), "{body}");
+    // The same people and groups: the connector was not told anything, nor started again.
+    assert_eq!(tg.starts.load(Ordering::SeqCst), 1);
+    tg.send(in_group(message("1", NOVA_GROUP, "42", "who is there"), true)).await.unwrap();
+    assert_eq!(relay.atlas.wait(1).await[0]["text"], "who is there");
+    let say = |to: &str| Some(json!({"channel": "telegram", "chatId": to, "text": "hi"}));
+    assert_eq!(relay.call(&nova, None, "POST /v1/send", say(NOVA_GROUP)).await.0, 400);
+    assert_eq!(relay.call(&atlas, None, "POST /v1/send", say(NOVA_GROUP)).await.0, 200);
+    let history = format!("GET /v1/history?channel=telegram&chatId={NOVA_GROUP}");
+    let (_, theirs) = relay.call(&atlas, None, &history, None).await;
+    assert_eq!(theirs["messages"].as_array().unwrap().len(), 2, "nothing of the bot before: {theirs}");
+    let mut tap = Answer::default();
+    tap.chat = Some(NOVA_GROUP.into());
+    tap.sender = "42".into();
+    tap.message_id = asked["messageId"].as_str().map(String::from);
+    tap.data = Some("a:0:0".into());
+    let sink = tg.sink.lock().unwrap().clone().unwrap();
+    sink.answer(tap).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(relay.nova.calls.lock().unwrap().is_empty());
+
+    // Nobody, a new group, a forgotten one, and what is refused.
+    let edits = json!({"routes": [
+        {"id": NOVA_GROUP, "bot": ""},
+        {"id": "-1007", "read": "all"},
+        {"id": FREE_GROUP, "remove": true},
+    ]});
+    assert_eq!(put(edits).await.0, 200);
+    let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+    let c = view["connectors"].as_array().unwrap().iter().find(|c| c["id"] == "tg").unwrap();
+    let routes: Vec<(&str, Option<&str>)> = c["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap(), r["bot"].as_str()))
+        .collect();
+    assert_eq!(routes, [(NOVA_GROUP, None), (ATLAS_GROUP, Some("atlas")), ("-1007", Some("nova"))]);
+    assert_eq!(c["bot"], "nova");
+    let before = std::fs::read_to_string(relay.dir.join("relay.toml")).unwrap();
+    for bad in [
+        json!({"groups": "all"}),
+        json!({"addGroups": ["-5"]}),
+        json!({"bot": "comet"}),
+        route(json!({"id": "-5", "bot": "comet"})),
+        route(json!({"id": "5"})),
+        route(json!({"id": "-5", "read": "some"})),
+        route(json!({"id": ""})),
+    ] {
+        assert_eq!(put(bad.clone()).await.0, 400, "{bad}");
+    }
+    assert_eq!(std::fs::read_to_string(relay.dir.join("relay.toml")).unwrap(), before);
+
+    // Nova has a channel named whatsapp already; one of that name moved to it gets another.
+    let people = json!({"addAllowed": ["15550100102"], "bot": "nova"});
+    assert_eq!(relay.call(&owner, None, "PUT /v1/connectors/wa", Some(people)).await.0, 200);
+    eventually(|| wa.settings.lock().unwrap()["allowed"] == json!(["15550100100", "15550100102"])).await;
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_connection_of_a_kind_has_its_own_name() {
+    let relay = relay("second").await;
+    let owner = relay.key("");
+    let add = json!({"preset": "telegram", "allowed": ["42"], "bot": "nova", "token": format!("123456:{}", "x".repeat(35))});
+    // This build's scripted connections have no third one, so it is refused before the file
+    // changes.
+    let before = std::fs::read_to_string(relay.dir.join("relay.toml")).unwrap();
+    assert_eq!(relay.call(&owner, None, "PUT /v1/connectors/tg2", Some(add)).await.0, 409);
+    assert_eq!(std::fs::read_to_string(relay.dir.join("relay.toml")).unwrap(), before);
+    // Taking one away leaves the other alone.
+    assert_eq!(relay.call(&owner, None, "DELETE /v1/connectors/wa", None).await.0, 200);
+    let mine = json!({"channel": "whatsapp", "chatId": WA_CHAT, "text": "hi"});
+    assert_eq!(relay.call(ATLAS_TOKEN, None, "POST /v1/send", Some(mine)).await.0, 400);
+    assert_eq!(relay.mocks["tg"].starts.load(Ordering::SeqCst), 1);
+    relay.stop().await;
 }

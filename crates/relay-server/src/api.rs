@@ -189,6 +189,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/custom/jobs", post(start_job))
         .route("/v1/custom/jobs/{id}", get(show_job).delete(cancel_job))
         .route("/v1/settings", axum::routing::put(edit_settings))
+        .route("/v1/bots/{id}", axum::routing::put(edit_bot))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
         .route("/v1/connectors/{id}/invites", post(new_invite))
@@ -595,6 +596,15 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
             v["name"] = json!(slot.name);
             v["running"] = json!(slot.running().is_some());
             v["problem"] = json!(slot.problem());
+            // The name it knows each of its connections by.
+            let handles = core.handles();
+            let mine = slot.config.iter().flat_map(|c| {
+                handles
+                    .iter()
+                    .filter(|h| h.serves(&c.id))
+                    .map(|h| (h.config.id.clone(), json!(h.name_for(c))))
+            });
+            v["channels"] = Value::Object(mine.collect());
             v
         });
         out["bots"] = bots.collect();
@@ -662,10 +672,7 @@ async fn edit_connector(
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
     }
-    crate::manage::write(&core.config, &core.connectors(), &id, &edit).map_err(|e| match e {
-        crate::manage::EditError::Invalid(m) => bad(m),
-        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
-    })?;
+    crate::manage::write(&core.config, &core.connectors(), &id, &edit).map_err(not_edited)?;
     core.audit.write("connector-edited", json!({"connector": id}));
     applied(&core)
 }
@@ -681,10 +688,7 @@ async fn remove_connector(
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
     }
-    crate::manage::remove(&core.config, &core.connectors(), &id).map_err(|e| match e {
-        crate::manage::EditError::Invalid(m) => bad(m),
-        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
-    })?;
+    crate::manage::remove(&core.config, &core.connectors(), &id).map_err(not_edited)?;
     core.audit.write("connector-removed", json!({"connector": id}));
     applied(&core)
 }
@@ -903,7 +907,56 @@ async fn edit_settings(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    let edit: crate::manage::SettingsEdit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
+    let edit = settings_edit(&core, &headers, &body)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::write_settings(&core.config, &edit).map_err(not_edited)?;
+    core.audit.write("settings-edited", json!({}));
+    if core.central() {
+        // Only the bots start again with the new programs; the connections stay.
+        return applied(&core);
+    }
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
+/// Changes one bot of a relay with several. Only that bot starts again: its connections and the
+/// other bots do not notice.
+async fn edit_bot(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let edit = settings_edit(&core, &headers, &body)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    if core.central() && core.bots.get(&id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "this relay does not have that bot".into()));
+    }
+    crate::manage::write_bot(&core.config, &id, &edit).map_err(not_edited)?;
+    core.audit.write("bot-edited", json!({"bot": id}));
+    applied(&core)
+}
+
+fn not_edited(e: crate::manage::EditError) -> ApiError {
+    match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    }
+}
+
+fn settings_edit(
+    core: &Core,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<crate::manage::SettingsEdit, ApiError> {
+    let edit: crate::manage::SettingsEdit = serde_json::from_value(parse_json(body)?).map_err(|e| {
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
@@ -911,24 +964,14 @@ async fn edit_settings(
         }
     })?;
     if edit.transcription.as_ref().is_some_and(crate::manage::TranscriptionEdit::changes_paths)
-        && !session(&core, &headers)
+        && !session(core, headers)
     {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "Transcription paths can only be changed on the relay host.".into(),
         ));
     }
-    let _one = core.edit_lock.lock().await;
-    if core.restart_requested() || core.stopping() {
-        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
-    }
-    crate::manage::write_settings(&core.config, &edit).map_err(|e| match e {
-        crate::manage::EditError::Invalid(m) => bad(m),
-        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
-    })?;
-    core.audit.write("settings-edited", json!({}));
-    core.request_restart();
-    Ok(Json(json!({"ok": true, "restarting": true})))
+    Ok(edit)
 }
 
 async fn pairing(

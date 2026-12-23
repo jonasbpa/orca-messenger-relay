@@ -92,6 +92,10 @@ pub struct Edit {
     /// The connector's own settings, as its manifest declares them; `null` or `""` clears one.
     /// Session token only.
     pub settings: Option<serde_json::Map<String, Value>>,
+    /// A relay with several bots: who answers the private chats (an id; `""`: nobody).
+    pub bot: Option<String>,
+    /// A relay with several bots: its groups, each set by itself. Groups not named stay.
+    pub routes: Option<Vec<RouteEdit>>,
     /// The review named by `review`, found and checked again by the API.
     #[serde(skip)]
     pub reviewed: Option<crate::custom::Review>,
@@ -100,7 +104,31 @@ pub struct Edit {
     pub manifest: Option<Manifest>,
 }
 
+/// One group of a connection in a relay with several bots. What is left out stays; a group that
+/// is new goes to the bot of the private chats, which reads what mentions it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RouteEdit {
+    pub id: String,
+    /// `""`: nobody answers there.
+    pub bot: Option<String>,
+    /// `mentions` or `all`.
+    pub read: Option<String>,
+    /// `allowed` or `anyone`.
+    pub senders: Option<String>,
+    /// Forget the group.
+    #[serde(default)]
+    pub remove: bool,
+}
+
 impl Edit {
+    /// Whether the edit sets the groups of a connection as a whole.
+    fn groups_as_one(&self) -> bool {
+        self.groups.is_some()
+            || self.group_senders.is_some()
+            || [&self.allowed_groups, &self.add_groups, &self.remove_groups].iter().any(|l| l.is_some())
+    }
+
     /// Whether the edit adds a connector of its own (a command line).
     pub fn custom(&self) -> bool {
         self.channel.is_some() || self.command.is_some()
@@ -297,12 +325,28 @@ fn string_array(items: &[String]) -> Array {
     a
 }
 
-/// The `[[connector]]` entry with this id, if the file has one.
-fn find<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<&'a mut Table> {
-    doc.get_mut("connector")?
+/// Whether the file is one for several bots (`central.rs`).
+fn several(doc: &DocumentMut) -> bool {
+    doc.get("version").and_then(Item::as_integer) == Some(2)
+}
+
+/// What the file calls its connections.
+fn section(doc: &DocumentMut) -> &'static str {
+    if several(doc) { "connection" } else { "connector" }
+}
+
+/// The `[[<section>]]` entry with this id, if the file has one.
+fn entry<'a>(doc: &'a mut DocumentMut, section: &str, id: &str) -> Option<&'a mut Table> {
+    doc.get_mut(section)?
         .as_array_of_tables_mut()?
         .iter_mut()
-        .find(|t| t.get("id").and_then(Item::as_str) == Some(id))
+        .find(|t| t.get("id").and_then(Item::as_str).map(str::trim) == Some(id))
+}
+
+/// The entry of a connection, if the file has one.
+fn find<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<&'a mut Table> {
+    let section = section(doc);
+    entry(doc, section, id)
 }
 
 /// Sets `key` in a table: an existing key keeps its comments and the spacing around its value.
@@ -399,7 +443,7 @@ pub fn apply(
             if edit.reviewed.is_some() && (c.kind != "external" || preset_of(c).is_some()) {
                 return Err(invalid("review: this connector is one of the relay's own"));
             }
-            (c.kind.clone(), c.channel.clone())
+            (c.kind.clone(), c.platform().to_string())
         }
         None if edit.reviewed.is_some() => {
             if edit.preset.is_some() || edit.command.is_some() {
@@ -423,6 +467,15 @@ pub fn apply(
             (p.kind.to_string(), p.channel.to_string())
         }
     };
+    let central = several(&doc);
+    if central && edit.groups_as_one() {
+        return Err(invalid(
+            "groups: this relay serves several bots, so each group is set by itself (routes)",
+        ));
+    }
+    if !central && (edit.bot.is_some() || edit.routes.is_some()) {
+        return Err(EditError::Conflict("bot: this relay serves one bot".into()));
+    }
     if edit.token.is_some() && !secret_keys(&kind).contains(&"token") {
         return Err(invalid(format!("token: the {kind} connector takes no token")));
     }
@@ -439,6 +492,9 @@ pub fn apply(
     let allowed_groups = edit.allowed_groups.as_deref().map(|l| group_list(&channel, l)).transpose()?;
 
     if find(&mut doc, id).is_none() {
+        // Another connection of the same kind needs a name of its own.
+        let own_name = central.then(|| free_name(&channel, &channel_names(&doc)));
+        let section = section(&doc);
         if existing.is_some() {
             return Err(EditError::Conflict(format!("connector {id} is not in relay.toml")));
         }
@@ -463,11 +519,14 @@ pub fn apply(
                 );
             }
         }
+        if let Some(name) = own_name {
+            t.insert("channel", value(name));
+        }
         let tables = doc
-            .entry("connector")
+            .entry(section)
             .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
             .as_array_of_tables_mut()
-            .ok_or_else(|| EditError::Conflict("relay.toml: `connector` is not a list of tables".into()))?;
+            .ok_or_else(|| EditError::Conflict(format!("relay.toml: `{section}` is not a list of tables")))?;
         tables.push(t);
     }
     let table = find(&mut doc, id).expect("present");
@@ -493,10 +552,19 @@ pub fn apply(
     if let Some(enabled) = edit.enabled {
         put(table, "enabled", enabled.into());
     }
-    if let Some(list) = allowed {
-        set_setting(table, "allowed", toml_edit::Value::Array(string_array(&list)))?;
-    } else if existing.is_none() {
-        set_setting(table, "allowed", toml_edit::Value::Array(Array::new()))?;
+    if let Some(list) = allowed.or_else(|| existing.is_none().then(Vec::new)) {
+        let list = toml_edit::Value::Array(string_array(&list));
+        if central {
+            put(table, "people", list);
+        } else {
+            set_setting(table, "allowed", list)?;
+        }
+    }
+    if let Some(bot) = &edit.bot {
+        put_bot(table, bot);
+    }
+    for route in edit.routes.iter().flatten() {
+        edit_route(table, &channel, route)?;
     }
     if let Some(t) = token {
         set_setting(table, "token", t.into())?;
@@ -519,7 +587,158 @@ pub fn apply(
         }
         set_setting(table, "autoLeaveMinutes", (m as i64).into())?;
     }
+    if central {
+        name_apart(&mut doc, id)?;
+    }
     Ok(doc.to_string())
+}
+
+fn put_bot(t: &mut Table, bot: &str) {
+    match bot.trim() {
+        "" => {
+            t.remove("bot");
+        }
+        bot => put(t, "bot", bot.into()),
+    }
+}
+
+/// Changes, adds or removes one group of a connection.
+fn edit_route(connection: &mut Table, platform: &str, edit: &RouteEdit) -> Result<(), EditError> {
+    let ids = group_list(platform, std::slice::from_ref(&edit.id))?;
+    let id = ids.first().ok_or_else(|| invalid("routes: each group needs its id"))?;
+    if edit.read.as_deref().is_some_and(|r| !matches!(r, "mentions" | "all")) {
+        return Err(invalid("routes: read is mentions or all"));
+    }
+    if edit.senders.as_deref().is_some_and(|s| !matches!(s, "allowed" | "anyone")) {
+        return Err(invalid("routes: senders is allowed or anyone"));
+    }
+    let private = connection.get("bot").and_then(Item::as_str).map(String::from);
+    let unreadable = || EditError::Conflict("relay.toml: `group` is not a list of tables".into());
+    // A list written on one line becomes sections, which is what is edited here.
+    if let Some(Item::Value(_)) = connection.get("group") {
+        let groups = connection.remove("group").and_then(|g| g.into_array_of_tables().ok());
+        connection.insert("group", Item::ArrayOfTables(groups.ok_or_else(unreadable)?));
+    }
+    let groups = connection
+        .entry("group")
+        .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .ok_or_else(unreadable)?;
+    let is_it = |t: &Table| t.get("id").and_then(Item::as_str).map(str::trim) == Some(id);
+    if edit.remove {
+        groups.retain(|t| !is_it(t));
+        if groups.is_empty() {
+            connection.remove("group");
+        }
+        return Ok(());
+    }
+    if !groups.iter().any(is_it) {
+        if groups.len() >= MAX_GROUPS {
+            return Err(invalid(format!("routes: at most {MAX_GROUPS} groups")));
+        }
+        let mut t = Table::new();
+        t.insert("id", value(id.as_str()));
+        if let Some(bot) = private {
+            t.insert("bot", value(bot));
+        }
+        groups.push(t);
+    }
+    let group = groups.iter_mut().find(|t| is_it(t)).expect("present");
+    if let Some(bot) = &edit.bot {
+        put_bot(group, bot);
+    }
+    if let Some(read) = &edit.read {
+        put(group, "read", read.as_str().into());
+    }
+    if let Some(senders) = &edit.senders {
+        put(group, "senders", senders.as_str().into());
+    }
+    Ok(())
+}
+
+/// A connection as the names are worked out: its id, its channel and the bots it has.
+struct Named {
+    id: String,
+    channel: String,
+    bots: Vec<String>,
+}
+
+fn named(doc: &DocumentMut) -> Vec<Named> {
+    let text = |t: &Table, key: &str| t.get(key).and_then(Item::as_str).map(|s| s.trim().to_string());
+    let connections = doc.get("connection").and_then(Item::as_array_of_tables);
+    connections
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            let groups: Vec<String> = match t.get("group") {
+                Some(Item::ArrayOfTables(a)) => a.iter().filter_map(|g| text(g, "bot")).collect(),
+                Some(Item::Value(toml_edit::Value::Array(a))) => a
+                    .iter()
+                    .filter_map(|g| g.as_inline_table()?.get("bot")?.as_str().map(|s| s.trim().to_string()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let kind = text(t, "kind").unwrap_or_default();
+            let default = if kind == "whatsapp-rust" { "whatsapp".to_string() } else { kind };
+            Named {
+                id: text(t, "id").unwrap_or_default(),
+                channel: text(t, "channel").unwrap_or(default),
+                bots: text(t, "bot").into_iter().chain(groups).collect(),
+            }
+        })
+        .collect()
+}
+
+/// The name a bot's section gives a connection.
+fn alias(doc: &DocumentMut, bot: &str, connection: &str) -> Option<String> {
+    let bots = doc.get("bot")?.as_array_of_tables()?;
+    let bot = bots.iter().find(|t| t.get("id").and_then(Item::as_str).map(str::trim) == Some(bot))?;
+    Some(bot.get("channels")?.as_table_like()?.get(connection)?.as_str()?.to_string())
+}
+
+/// Every channel name the file uses.
+fn channel_names(doc: &DocumentMut) -> Vec<String> {
+    let bots = doc.get("bot").and_then(Item::as_array_of_tables);
+    let aliases = bots.into_iter().flatten().filter_map(|t| t.get("channels")?.as_table_like());
+    let aliases = aliases.flat_map(|t| t.iter().filter_map(|(_, v)| v.as_str().map(String::from)));
+    named(doc).into_iter().map(|c| c.channel).chain(aliases).collect()
+}
+
+/// `name`, or the first of `name-2`, `name-3`… that is free.
+fn free_name(name: &str, taken: &[String]) -> String {
+    let base: String = name.chars().take(36).collect();
+    std::iter::once(name.to_string())
+        .chain((2..).map(|n| format!("{base}-{n}")))
+        .find(|n| !taken.contains(n))
+        .unwrap_or_default()
+}
+
+/// A bot tells its connections apart by their names. Where this one has the name of another
+/// that one of its bots already has, that bot gets a second name for it.
+fn name_apart(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> {
+    let all = named(doc);
+    let Some(this) = all.iter().find(|c| c.id == id) else { return Ok(()) };
+    let mut bots = this.bots.clone();
+    bots.sort();
+    bots.dedup();
+    for bot in bots {
+        let name = |c: &Named| alias(doc, &bot, &c.id).unwrap_or_else(|| c.channel.clone());
+        let others: Vec<String> =
+            all.iter().filter(|c| c.id != id && c.bots.contains(&bot)).map(&name).collect();
+        let now = name(this);
+        if !others.contains(&now) {
+            continue;
+        }
+        let free = free_name(&now, &[others, channel_names(doc)].concat());
+        let Some(section) = entry(doc, "bot", &bot) else { continue };
+        let names = section
+            .entry("channels")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| EditError::Conflict("relay.toml: `channels` of a bot is not a table".into()))?;
+        put(names, id, free.into());
+    }
+    Ok(())
 }
 
 /// Applies an edit to the relay's `relay.toml`: refused for connectors the environment sets,
@@ -612,21 +831,39 @@ fn write_connector(
     let text = std::fs::read_to_string(file)
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
     let next = update(&text, file, existing)?;
-    // The same checks as at start, with the connector variables the relay runs with.
-    config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
+    checked(config, file, &text, &next)?;
+    write_private(file, &next)
+        .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
+}
+
+/// The edited file as the relay would load it, with the same checks as at start and the
+/// connector variables the relay runs with. With several bots a mistake switches off only its
+/// part, so an edit that brings one is refused here.
+fn checked(config: &Config, file: &Path, before: &str, next: &str) -> Result<Config, EditError> {
+    let parse = |text: &str| config::parse(text, file, &config.managed_env.0, &config.base_dir);
+    let parsed = parse(next).map_err(|e| {
         let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
         EditError::Invalid(e)
     })?;
-    write_private(file, &next)
-        .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
+    if let Some(central) = &parsed.central {
+        let old = parse(before).ok().and_then(|c| c.central).map(|c| c.problems).unwrap_or_default();
+        let new = central.problems.iter().find(|p| {
+            !old.iter().any(|o| o.id == p.id && o.section == p.section && (o.off || o.message == p.message))
+        });
+        if let Some(p) = new {
+            return Err(EditError::Invalid(p.message.clone()));
+        }
+    }
+    Ok(parsed)
 }
 
 /// The new text of `relay.toml` without the connector `id`.
 pub fn apply_remove(text: &str, id: &str) -> Result<String, EditError> {
     let mut doc: DocumentMut =
         text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    let section = section(&doc);
     let tables = doc
-        .get_mut("connector")
+        .get_mut(section)
         .and_then(Item::as_array_of_tables_mut)
         .ok_or_else(|| EditError::Conflict(format!("connector {id} is not in relay.toml")))?;
     let at = tables
@@ -635,7 +872,14 @@ pub fn apply_remove(text: &str, id: &str) -> Result<String, EditError> {
         .ok_or_else(|| EditError::Conflict(format!("connector {id} is not in relay.toml")))?;
     tables.remove(at);
     if tables.is_empty() {
-        doc.remove("connector");
+        doc.remove(section);
+    }
+    // The names bots gave it go too.
+    let bots = doc.get_mut("bot").filter(|_| section == "connection");
+    for bot in bots.and_then(Item::as_array_of_tables_mut).into_iter().flat_map(|b| b.iter_mut()) {
+        if let Some(names) = bot.get_mut("channels").and_then(Item::as_table_like_mut) {
+            names.remove(id);
+        }
     }
     Ok(doc.to_string())
 }
@@ -661,10 +905,7 @@ pub fn remove(config: &Config, connectors: &[ConnectorConfig], id: &str) -> Resu
     let text = std::fs::read_to_string(file)
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
     let next = apply_remove(&text, id)?;
-    config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
-        let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
-        EditError::Invalid(e)
-    })?;
+    checked(config, file, &text, &next)?;
     write_private(file, &next)
         .map_err(|e| EditError::Conflict(format!("cannot write {}: {e}", file.display())))
 }
@@ -690,6 +931,20 @@ pub struct SettingsEdit {
     /// Clears a bound Orca webhook only if its ID still matches the confirmation.
     pub clear_orca_hook: Option<String>,
     pub transcription: Option<TranscriptionEdit>,
+}
+
+impl SettingsEdit {
+    /// Whether it sets something each bot has for itself, in a relay with several.
+    fn of_a_bot(&self) -> bool {
+        self.echo.is_some()
+            || self.quiet_ms.is_some()
+            || self.orca_bot_id.is_some()
+            || self.bot_name.is_some()
+            || self.webhook_url.is_some()
+            || self.webhook_token.is_some()
+            || self.webhook_signing_key.is_some()
+            || self.clear_orca_hook.is_some()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -785,8 +1040,8 @@ fn opting_out_preserves_existing_transcription_files_and_language() {
 /// Longest quiet time the API sets (the cap, `max_wait_ms`, is raised to it when lower).
 pub const MAX_QUIET_MS: u64 = 120_000;
 
-/// Sets a key of a top-level table, creating the table when the file has none.
-fn set_in(doc: &mut DocumentMut, table: &str, key: &str, v: toml_edit::Value) -> Result<(), EditError> {
+/// Sets a key of a table in `doc`, creating the table when the file has none.
+fn set_in(doc: &mut Table, table: &str, key: &str, v: toml_edit::Value) -> Result<(), EditError> {
     let t = doc
         .entry(table)
         .or_insert_with(|| {
@@ -804,6 +1059,40 @@ fn set_in(doc: &mut DocumentMut, table: &str, key: &str, v: toml_edit::Value) ->
 pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditError> {
     let mut doc: DocumentMut =
         text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    if several(&doc) && edit.of_a_bot() {
+        return Err(invalid(
+            "this relay serves several bots: change a bot's settings by its id (/v1/bots/<id>)",
+        ));
+    }
+    settings_in(doc.as_table_mut(), edit, "bot_name")?;
+    Ok(doc.to_string())
+}
+
+/// The new text of `relay.toml` with one bot's settings changed, in a relay with several.
+pub fn apply_bot(text: &str, id: &str, edit: &SettingsEdit) -> Result<String, EditError> {
+    let mut doc: DocumentMut =
+        text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
+    if !several(&doc) {
+        return Err(EditError::Conflict(
+            "this relay serves one bot: change its settings in /v1/settings".into(),
+        ));
+    }
+    if edit.orca_bot_id.is_some() {
+        return Err(invalid("orcaBotId: a bot's id does not change; add another bot instead"));
+    }
+    if edit.transcription.as_ref().is_some_and(TranscriptionEdit::changes_paths) {
+        return Err(invalid(
+            "transcription: its programs and model are set for the whole relay (/v1/settings)",
+        ));
+    }
+    let bot = entry(&mut doc, "bot", id)
+        .ok_or_else(|| EditError::Conflict("that bot is not in relay.toml".into()))?;
+    settings_in(bot, edit, "name")?;
+    Ok(doc.to_string())
+}
+
+/// Changes settings in the table that holds them: the whole file, or a bot's section.
+fn settings_in(doc: &mut Table, edit: &SettingsEdit, name_key: &str) -> Result<(), EditError> {
     if let Some(expected) = &edit.clear_orca_hook {
         if edit.webhook_url.is_some() || edit.webhook_signing_key.is_some() || edit.webhook_token.is_some() {
             return Err(invalid("clearOrcaHook cannot be combined with other webhook edits"));
@@ -823,11 +1112,11 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
         webhook.remove("token_file");
     }
     if let Some(echo) = edit.echo {
-        set_in(&mut doc, "transcription", "echo", echo.into())?;
+        set_in(doc, "transcription", "echo", echo.into())?;
     }
     if let Some(t) = &edit.transcription {
         if let Some(enabled) = t.enabled {
-            set_in(&mut doc, "transcription", "enabled", enabled.into())?;
+            set_in(doc, "transcription", "enabled", enabled.into())?;
         }
         for (key, path) in [("ffmpeg", &t.ffmpeg), ("whisper", &t.whisper), ("model", &t.model)] {
             if let Some(path) = path {
@@ -836,7 +1125,7 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
                 if !Path::new(path).is_absolute() || path.chars().any(char::is_control) {
                     return Err(invalid(format!("transcription {key}: enter an absolute file path")));
                 }
-                set_in(&mut doc, "transcription", key, path.into())?;
+                set_in(doc, "transcription", key, path.into())?;
             }
         }
         if let Some(language) = &t.language {
@@ -848,7 +1137,7 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
                     "transcription language: use auto or a two- or three-letter language code",
                 ));
             }
-            set_in(&mut doc, "transcription", "language", language.into())?;
+            set_in(doc, "transcription", "language", language.into())?;
         }
     }
     if let Some(id) = &edit.orca_bot_id {
@@ -859,7 +1148,7 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
             return Err(invalid("orcaBotId: 1-128 printable characters"));
         } else {
             // Top-level keys go before the first table.
-            put(doc.as_table_mut(), "orca_bot_id", id.into());
+            put(doc, "orca_bot_id", id.into());
         }
     }
     if let Some(url) = &edit.webhook_url {
@@ -892,13 +1181,13 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
                 ));
             }
         }
-        set_in(&mut doc, "webhook", "url", url.into())?;
+        set_in(doc, "webhook", "url", url.into())?;
     }
     if let Some(token) = &edit.webhook_token {
         if !token.is_empty() {
             reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| invalid("webhookToken: invalid bearer token"))?;
-            set_in(&mut doc, "webhook", "token", token.as_str().into())?;
+            set_in(doc, "webhook", "token", token.as_str().into())?;
         }
         if let Some(webhook) = doc.get_mut("webhook").and_then(Item::as_table_like_mut) {
             webhook.remove("token_file");
@@ -920,7 +1209,7 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
                 "webhookSigningKey: a Standard Webhooks secret (whsec_...), or \"\" to remove it",
             ));
         } else {
-            set_in(&mut doc, "webhook", "signing_key", key.into())?;
+            set_in(doc, "webhook", "signing_key", key.into())?;
             // A key given here replaces one read from a file.
             if let Some(t) = doc.get_mut("webhook").and_then(Item::as_table_like_mut) {
                 t.remove("signing_key_file");
@@ -932,16 +1221,16 @@ pub fn apply_settings(text: &str, edit: &SettingsEdit) -> Result<String, EditErr
         if name.is_empty() || name.chars().count() > 64 {
             return Err(invalid("botName: 1-64 characters"));
         }
-        put(doc.as_table_mut(), "bot_name", name.into());
+        put(doc, name_key, name.into());
     }
     if let Some(ms) = edit.quiet_ms {
         if ms > MAX_QUIET_MS {
             return Err(invalid(format!("quietMs: at most {MAX_QUIET_MS}")));
         }
         let ms = i64::try_from(ms).unwrap_or(i64::MAX);
-        set_in(&mut doc, "debounce", "quiet_ms", ms.into())?;
+        set_in(doc, "debounce", "quiet_ms", ms.into())?;
     }
-    Ok(doc.to_string())
+    Ok(())
 }
 
 /// A path as typed or pasted: trimmed, without one pair of surrounding quotes.
@@ -958,6 +1247,15 @@ fn origin_changed(old: Option<&str>, new: &str) -> bool {
 /// Applies a relay-wide settings edit to `relay.toml` (refused where a `RELAY_*` variable
 /// decides), checked and written like a connector edit. The caller restarts the relay.
 pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditError> {
+    write_settings_of(config, None, edit)
+}
+
+/// Applies an edit of one bot's settings, in a relay with several. The caller applies the file.
+pub fn write_bot(config: &Config, id: &str, edit: &SettingsEdit) -> Result<(), EditError> {
+    write_settings_of(config, Some(id), edit)
+}
+
+fn write_settings_of(config: &Config, bot: Option<&str>, edit: &SettingsEdit) -> Result<(), EditError> {
     let file = config.file.as_deref().ok_or_else(|| {
         EditError::Conflict(
             "this relay runs without a relay.toml; its settings come from RELAY_* variables".into(),
@@ -1006,11 +1304,11 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
     let file = &std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let text = std::fs::read_to_string(file)
         .map_err(|e| EditError::Conflict(format!("cannot read {}: {e}", file.display())))?;
-    let next = apply_settings(&text, edit)?;
-    let parsed = config::parse(&next, file, &config.managed_env.0, &config.base_dir).map_err(|e| {
-        let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
-        EditError::Invalid(e)
-    })?;
+    let next = match bot {
+        None => apply_settings(&text, edit)?,
+        Some(id) => apply_bot(&text, id, edit)?,
+    };
+    let parsed = checked(config, file, &text, &next)?;
     if let Some(t) = trans {
         if t.changes_paths()
             && [&t.ffmpeg, &t.whisper, &t.model]
@@ -1024,7 +1322,9 @@ pub fn write_settings(config: &Config, edit: &SettingsEdit) -> Result<(), EditEr
             crate::transcriber::validate_model(Path::new(unquote(model))).map_err(invalid)?;
         }
         if t.enabled == Some(true) {
-            let check = crate::transcriber::Transcriber::new(parsed.transcription, parsed.inbox_dir);
+            let one = parsed.bots().into_iter().find(|b| Some(b.id.as_str()) == bot).map(|b| b.transcription);
+            let settings = one.unwrap_or(parsed.transcription);
+            let check = crate::transcriber::Transcriber::new(settings, parsed.inbox_dir);
             if check.unavailable().is_some() {
                 return Err(invalid("Transcription needs FFmpeg, whisper-cli, and a readable Whisper model"));
             }
@@ -1066,7 +1366,7 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
         })
         .collect();
     let groups = c.groups();
-    json!({
+    let mut out = json!({
         "id": c.id,
         "kind": c.kind,
         "channel": c.channel,
@@ -1081,7 +1381,20 @@ pub fn describe(config: &Config, c: &ConnectorConfig) -> Value {
             "allowed": groups.allowed,
             "senders": if groups.anyone { "anyone" } else { "allowed" },
         },
-    })
+    });
+    if let Some(route) = &c.route {
+        out["bot"] = json!(route.bot);
+        let routes = route.groups.iter().map(|g| {
+            json!({
+                "id": g.id,
+                "bot": g.bot,
+                "read": g.mode.as_str(),
+                "senders": if g.anyone { "anyone" } else { "allowed" },
+            })
+        });
+        out["routes"] = routes.collect();
+    }
+    out
 }
 
 /// What the panel shows of a connector of the owner's own: its manifest's texts and the values
@@ -1495,5 +1808,95 @@ settings = { allowed = ["15550100"] }
             Err(EditError::Conflict(_))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relay with several bots: one has a WhatsApp number, the other a group on it.
+    const SEVERAL: &str = r#"version = 2
+
+[[bot]]
+id = "nova"
+name = "Nova"
+
+[[bot]]
+id = "atlas" # the second one
+
+[[connection]]
+id = "whatsapp"
+kind = "external"
+channel = "whatsapp"
+command = ["whatsmeow-connector"]
+bot = "nova"
+people = ["15550100100"]
+group = [{ id = "1203001@g.us", bot = "atlas" }]
+"#;
+
+    fn central_of(text: &str) -> Config {
+        let dir = std::env::temp_dir().join("relay-manage-several");
+        config::parse(text, &dir.join("relay.toml"), &Env::new(), &dir).unwrap()
+    }
+
+    #[test]
+    fn a_second_number_gets_its_own_name() {
+        let add = |bot: &str| Edit {
+            preset: Some("whatsmeow".into()),
+            allowed: Some(vec!["+1 555 010 0101".into()]),
+            bot: Some(bot.into()),
+            ..Edit::default()
+        };
+        let text = apply(SEVERAL, "second", &add("nova"), None).unwrap();
+        assert!(text.contains("# the second one"), "comments stay: {text}");
+        let c = central_of(&text);
+        assert_eq!(c.central.as_ref().unwrap().problems, []);
+        assert_eq!(c.connectors[1].channel, "whatsapp-2");
+        assert_eq!(c.connectors[1].allowed(), ["15550100101"], "cleaned like any WhatsApp number");
+        let third = central_of(&apply(&text, "third", &add("atlas"), None).unwrap());
+        assert_eq!(third.connectors[2].channel, "whatsapp-3");
+        // Removing it leaves the first.
+        let back = central_of(&apply_remove(&text, "second").unwrap());
+        assert_eq!(back.connectors.len(), 1);
+    }
+
+    #[test]
+    fn a_bot_with_two_connections_of_one_name_gets_a_second_name() {
+        // Written by hand, or moved here from a relay of its own: both are called whatsapp.
+        let text = format!(
+            "{SEVERAL}\n[[connection]]\nid = \"second\"\nkind = \"whatsapp-rust\"\nbot = \"atlas\"\npeople = []\n"
+        );
+        // Atlas has a group on the first one, so there the second is without a bot until named.
+        assert!(!central_of(&text).central.unwrap().problems.is_empty());
+        let existing = central_of(&text).connectors[1].clone();
+        let edit = Edit { bot: Some("atlas".into()), ..Edit::default() };
+        let named = apply(&text, "second", &edit, Some(&existing)).unwrap();
+        let c = central_of(&named);
+        assert_eq!(c.central.as_ref().unwrap().problems, [], "{named}");
+        assert_eq!(c.central.unwrap().bots[1].channels["second"], "whatsapp-2");
+        // The bot's section keeps it apart from the relay's: nothing else changed.
+        assert!(!apply_remove(&named, "second").unwrap().contains("whatsapp-2"));
+    }
+
+    #[test]
+    fn one_bots_settings_change_in_its_own_section() {
+        let edit = SettingsEdit {
+            webhook_url: Some("https://example.com/hooks/atlas".into()),
+            quiet_ms: Some(2_000),
+            bot_name: Some("Atlas".into()),
+            transcription: Some(TranscriptionEdit { language: Some("pt".into()), ..Default::default() }),
+            ..SettingsEdit::default()
+        };
+        let text = apply_bot(SEVERAL, "atlas", &edit).unwrap();
+        let bots = central_of(&text).central.unwrap().bots;
+        assert_eq!((bots[1].name.as_str(), bots[1].debounce.quiet_ms), ("Atlas", 2_000));
+        assert_eq!(bots[1].webhook.url.as_deref(), Some("https://example.com/hooks/atlas"));
+        assert_eq!(bots[1].transcription.language, "pt");
+        assert_eq!((bots[0].name.as_str(), &bots[0].webhook.url), ("Nova", &None));
+        assert!(apply_bot(SEVERAL, "comet", &edit).is_err());
+        assert!(apply_settings(SEVERAL, &edit).is_err());
+        assert!(apply_bot(FILE, "atlas", &edit).is_err());
+        // Bots and single groups are for a relay with several.
+        let route = Edit { bot: Some("nova".into()), ..Edit::default() };
+        assert!(matches!(
+            apply(FILE, "telegram", &route, None),
+            Err(EditError::Conflict(_) | EditError::Invalid(_))
+        ));
     }
 }
