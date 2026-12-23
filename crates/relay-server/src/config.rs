@@ -57,6 +57,25 @@ impl std::fmt::Debug for ManagedEnv {
     }
 }
 
+/// What one bot's part of the relay runs with (`bot.rs`): its webhook, its files and how it
+/// treats messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotConfig {
+    /// The bot's name in the relay's own notices.
+    pub name: String,
+    pub orca_bot_id: Option<String>,
+    pub state_dir: PathBuf,
+    pub inbox_dir: PathBuf,
+    pub database: PathBuf,
+    pub webhook: WebhookConfig,
+    pub debounce: DebounceConfig,
+    pub transcription: TranscriptionConfig,
+    pub all_label: String,
+    pub public_url: Option<String>,
+    pub send_dirs: Vec<PathBuf>,
+    pub restricted_files: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiConfig {
     pub listen: SocketAddr,
@@ -90,6 +109,17 @@ pub struct WebhookConfig {
     pub relay_label: String,
     /// First wait before a batch refused with `401` or `403` is tried again (not a setting).
     pub rejected_retry: std::time::Duration,
+}
+
+impl WebhookConfig {
+    /// What the webhook body and the history show for a stored sender value (`bot`, `relay`, `owner`).
+    pub fn label(&self, from: &str) -> String {
+        match from {
+            "bot" => self.bot_label.clone(),
+            "relay" => self.relay_label.clone(),
+            other => other.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -874,13 +904,27 @@ fn apply_whatsapp_env(env: &Env, connectors: &mut Vec<ConnectorConfig>, errors: 
 }
 
 impl Config {
+    /// The bot these settings describe.
+    pub fn bot(&self) -> BotConfig {
+        BotConfig {
+            name: self.bot_name.clone(),
+            orca_bot_id: self.orca_bot_id.clone(),
+            state_dir: self.state_dir.clone(),
+            inbox_dir: self.inbox_dir.clone(),
+            database: self.database.clone(),
+            webhook: self.webhook.clone(),
+            debounce: self.debounce,
+            transcription: self.transcription.clone(),
+            all_label: self.all_label.clone(),
+            public_url: self.api.public_url.clone(),
+            send_dirs: self.api.send_dirs.clone(),
+            restricted_files: self.restricted_files(),
+        }
+    }
+
     /// The webhook label for a stored sender value (`bot`, `relay`, `owner`).
     pub fn label(&self, from: &str) -> String {
-        match from {
-            "bot" => self.webhook.bot_label.clone(),
-            "relay" => self.webhook.relay_label.clone(),
-            other => other.to_string(),
-        }
+        self.webhook.label(from)
     }
 
     /// Whether the API is served on a loopback address.
