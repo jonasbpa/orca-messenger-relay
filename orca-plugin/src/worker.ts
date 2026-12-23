@@ -535,8 +535,10 @@ class Relays {
     const m = (await this.managed())[botId]
     if (!m || m.cleanupError || this.closing) return
     const sends = await this.sendsWhenStopped(botId, m)
-    if (sends === undefined || sends === 0) await this.removeWithoutBot(botId, m)
-    else if (!this.waiting.has(botId)) {
+    if (sends === undefined || sends === 0) {
+      // Removing another one may have taken a while: the bot can be back since the last look.
+      if ((await this.bots.now(botId)) === 'gone' && !this.closing) await this.removeWithoutBot(botId, m)
+    } else if (!this.waiting.has(botId)) {
       this.waiting.add(botId)
       this.notify()
     }

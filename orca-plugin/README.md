@@ -55,9 +55,9 @@ A dot on a tab says something there needs a look. The status bar shows how many 
 
 A few minutes after you delete a bot in Orca, the plugin removes the relay it set up for that bot, and leaves a note in its log. It cleans this computer only: it ends the relay, then deletes its logon service, settings and data. It never starts the relay, logs an account out, or touches a webhook, so a copy of the bot on another computer keeps working. Relays the plugin did not set up are left alone.
 
-It does so only when it is certain: two complete lists of Orca's bots, some minutes apart, lack the bot's ID, and either the bot's folder is gone too or the plugin saw the bot in Orca since Orca started. An error, an empty or partial list, or a server out of reach never counts as deleted. In these cases the relay stays, and the panel shows it as **Relay without a bot**, on the **Service** tab and where no bot is selected, with the reason and **Remove relay of <bot>…**:
+It does so only when it is certain: two complete lists of Orca's bots, some minutes apart, lack the bot's ID, and either the bot's folder is gone too or Orca listed the bot earlier, since the plugin started. It looks once more right before it removes the relay. An error, an empty or partial list, or a server out of reach never counts as deleted. In these cases the relay stays, and the panel shows it as **Relay without a bot**, on the **Service** tab and where no bot is selected, with the reason and **Remove relay of <bot>…**:
 
-- Orca does not list the bot, but its folder is still there: the bot may belong to another Orca profile.
+- Orca does not list the bot, but it may still exist: its folder is still there (the bot may belong to another Orca profile), a bot folder cannot be read or has no `bot.json` (such as a link to a drive that is not connected), or the list is empty or incomplete.
 - It runs at logon and messages are waiting in it: stopping it sends them to its webhook. It goes by itself once none waits.
 - A step of the removal failed: the panel says which one and what is still there.
 

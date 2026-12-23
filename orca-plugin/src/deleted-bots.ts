@@ -17,7 +17,7 @@ type Presence = 'here' | 'unknown' | 'gone' | 'unlisted'
 
 type Home = { path: string; id: string }
 
-/** The bot ID in a folder's bot.json; null: not a bot's folder; undefined: it cannot be read. */
+/** The bot ID in a folder's bot.json; null: there is none; undefined: it cannot be read. */
 async function botIn(sys: Sys, folder: string): Promise<string | null | undefined> {
   let text: string
   try {
@@ -46,9 +46,10 @@ async function roster(sys: Sys): Promise<{ ids: Set<string>; complete: boolean }
 }
 
 /**
- * Where each of these bots is. `seen` holds the bots this run of the plugin already found in Orca,
- * and gets the ones found now: switching profiles restarts Orca, so one of them that is missing
- * later was deleted, also when its folder was kept.
+ * Where each of these bots is. `seen` holds the bots Orca's bot list already had in this run of the
+ * plugin, and gets the ones it has now: switching profiles restarts Orca, so one of them that is
+ * missing later was deleted, also when its folder was kept. An open folder with a bot.json is not
+ * enough for that: it can be another profile's bot, or a copy.
  */
 async function botPresence(sys: Sys, orca: OrcaWorkerApi, botIds: string[], seen: Set<string>): Promise<Map<string, Presence>> {
   const all = (presence: Presence) => new Map(botIds.map((id) => [id, presence]))
@@ -69,9 +70,8 @@ async function botPresence(sys: Sys, orca: OrcaWorkerApi, botIds: string[], seen
     else if (id === undefined) unreadable = true
   }
   const hosted = new Set(homes.map((home) => home.id))
-  for (const id of hosted) seen.add(id)
-  // Every bot has its folder there: no need to ask Orca's command line.
-  if (botIds.every((id) => hosted.has(id))) return all('here')
+  // Each was in the bot list and still has its folder open: no need to ask Orca's command line.
+  if (botIds.every((id) => hosted.has(id) && seen.has(id))) return all('here')
 
   const list = await roster(sys)
   // The two lists must be of the same Orca, and the bot list may not lack a bot that has a folder.
@@ -99,7 +99,7 @@ export type Standing = 'here' | 'unknown' | 'missing' | 'unlisted' | 'gone'
 
 /** Follows which bots Orca has, from one look to the next. */
 export class BotWatch {
-  /** Bots this run of the plugin found in Orca. */
+  /** Bots that Orca's bot list had in this run of the plugin. */
   private seen = new Set<string>()
   /** Bots Orca does not have: since when, since when for certain, and what that amounts to. */
   private absent = new Map<string, { since: number; goneSince: number | null; standing: Standing }>()
@@ -147,7 +147,8 @@ export class BotWatch {
   }
 }
 
-/** Whether no bot folder is this bot's any more, where Orca keeps the folders of its bots. */
+/** Whether no bot folder is this bot's any more, where Orca keeps the folders of its bots. One that
+ *  cannot be looked into may be: a link to a drive that is not there, or without its bot.json. */
 async function folderGone(sys: Sys, botId: string, known: Home[]): Promise<boolean> {
   const { join, dirname, basename } = pathsOf(sys)
   const roots = new Set([join(sys.home, '.orca', 'bots'), ...known.map((home) => dirname(home.path))])
@@ -158,6 +159,8 @@ async function folderGone(sys: Sys, botId: string, known: Home[]): Promise<boole
     for (const name of names) {
       const id = await botIn(sys, join(root, name))
       if (id === undefined || id === botId) return false
+      // Only a stray file, such as Finder's .DS_Store, can be read itself.
+      if (id === null && !(await sys.readText(join(root, name)).then(() => true, () => false))) return false
     }
   }
   return true

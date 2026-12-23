@@ -1087,7 +1087,7 @@ function whyLeft(l: LeftRelay): string {
   if (l.why === 'waiting') {
     return `${l.bot} was deleted in Orca. Its relay was not removed by itself, because messages ${l.sends ? 'are' : 'may be'} waiting in it and stopping it sends them to its webhook.`
   }
-  return `Orca does not list ${l.bot}. Its relay was not removed by itself, because the bot may belong to another Orca profile.`
+  return `Orca does not list ${l.bot}, but that list may be incomplete, or the bot may belong to another Orca profile. So its relay was not removed by itself.`
 }
 
 /** The relays without a bot, on the Service tab and where no bot is selected. */
@@ -1128,7 +1128,7 @@ function ConfirmRemoveLeft() {
           <li>deletes its settings and its data, with the WhatsApp session and history{l.sends === undefined ? ', and messages still waiting' : ''}.</li>
         </ul>
         <p class="muted small">Accounts and webhooks are left as they are: a copy of this bot on another computer keeps working.</p>
-        {l.why === 'unlisted' ? <Note tone="warn">If {l.bot} belongs to another Orca profile, it loses its relay.</Note> : null}
+        {l.why === 'unlisted' ? <Note tone="warn">If {l.bot} still exists, such as in another Orca profile, it loses its relay.</Note> : null}
         {l.sends === undefined ? null : (
           <Note tone="warn">
             {l.sends

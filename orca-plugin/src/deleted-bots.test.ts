@@ -256,14 +256,97 @@ test('a bot back in the list, or a look without an answer, starts the count agai
 test('with its folder kept, only a bot this run saw in Orca counts as deleted', async () => {
   const s = await scene({ folderKept: true })
   s.orca.rows.push(home(GONE))
+  const without = s.orca.list
+  s.orca.list = { bots: [KEPT, GONE], unreachable: [] }
   await s.check()
-  assert.deepEqual(s.calls, [], 'its folder is in Orca’s own list: no need to ask')
+  assert.deepEqual(s.calls, [['bot', 'list']], 'an open folder does not say that Orca has the bot')
+  await s.check()
+  assert.equal(s.calls.length, 1, 'once its list did, the open folder is enough')
   s.orca.rows = [home(KEPT)]
+  s.orca.list = without
   await s.check()
   untouched(s)
   await s.check()
   cleared(s)
   assert.ok(s.sys.files.has(`${BOTS}/nova/bot.json`), 'the bot’s folder is not the plugin’s')
+})
+
+test('opening the folder of another profile’s bot, or a copy of it, is not having seen the bot', async () => {
+  for (const path of [`${BOTS}/nova`, '/home/u/copies/nova']) {
+    const s = await scene({ folderKept: true })
+    s.sys.files.set(`${path}/bot.json`, JSON.stringify(GONE))
+    s.orca.rows.push({ ...home(GONE), path })
+    await s.check()
+    await s.check()
+    s.orca.rows = [home(KEPT)]
+    for (let i = 0; i < 3; i++) await s.check()
+    untouched(s)
+    assert.equal((await s.worker.request('relay.view')).left?.[0].why, 'unlisted')
+    await stop?.()
+  }
+})
+
+test('a bot folder that cannot be looked into may be the bot’s; a stray file is not', async () => {
+  const failing = (code: string) => (s: Scene) => {
+    const { readText, list } = s.sys
+    s.sys.list = async (dir) => (dir === BOTS ? [...(await list(dir)), 'away'] : list(dir))
+    s.sys.readText = async (p) => {
+      if (p.startsWith(`${BOTS}/away`)) throw Object.assign(new Error(code), { code })
+      return readText(p)
+    }
+  }
+  const cases: Record<string, (s: Scene) => void> = {
+    'a link to a drive that is not there': failing('ENOENT'),
+    'no access': failing('EACCES'),
+    'a folder without a bot.json': (s) => { s.sys.files.set(`${BOTS}/away/notes.txt`, 'x') }
+  }
+  for (const [name, set] of Object.entries(cases)) {
+    const s = await scene()
+    set(s)
+    for (let i = 0; i < 3; i++) await s.check()
+    untouched(s)
+    assert.equal((await s.worker.request('relay.view')).left?.[0].why, 'unlisted', name)
+    await s.worker.request('relay.removeLeft', { botId: GONE.id })
+    cleared(s)
+    await stop?.()
+  }
+  // Windows says ENOENT, not ENOTDIR, for a path below a file.
+  for (const code of ['ENOTDIR', 'ENOENT']) {
+    const s = await scene()
+    s.sys.files.set(`${BOTS}/.DS_Store`, 'x')
+    const { readText } = s.sys
+    s.sys.readText = async (p) => {
+      if (p === `${BOTS}/.DS_Store/bot.json`) throw Object.assign(new Error(code), { code })
+      return readText(p)
+    }
+    await s.check()
+    await s.check()
+    cleared(s)
+    await stop?.()
+  }
+})
+
+test('with several deleted bots, one that comes back while another’s relay goes keeps its own', async () => {
+  const second = { id: 'bot-4', name: 'Vega' }
+  const instance = instanceName(second)
+  const config = `/home/u/.config/orca-relay/bots/${instance}/relay.toml`
+  const data = `/home/u/.local/share/orca-relay/bots/${instance}`
+  for (const answer of [{ bots: [KEPT, second], unreachable: [] }, '{"ok":false}'] as unknown[]) {
+    const s = await scene({ others: { [second.id]: { instance, configFile: config, port: 7792, mode: 'orca', stopped: true, botName: 'Vega' } } })
+    s.sys.files.set(config, JSON.stringify({ orcaBotId: second.id, stateDir: data, api: { listen: '127.0.0.1:7792' } }))
+    s.sys.files.set(`${data}/relay.db`, 'db')
+    const { remove } = s.sys
+    s.sys.remove = async (path) => {
+      if (path === DATA) s.orca.list = answer
+      await remove(path)
+    }
+    await s.check()
+    await s.check()
+    cleared(s)
+    assert.ok(s.records()[second.id])
+    assert.ok(s.sys.files.has(config) && s.sys.files.has(`${data}/relay.db`))
+    await stop?.()
+  }
 })
 
 test('only the relays the plugin set up are looked at', async () => {
