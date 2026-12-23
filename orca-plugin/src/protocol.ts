@@ -264,8 +264,8 @@ export type TokenCheck = { ok: true; username: string; name: string } | { ok: fa
 export type LeftRelay = {
   botId: string
   bot: string
-  /** Why it was not removed by itself: Orca does not list the bot, which may be another profile's;
-   *  messages wait that stopping it would send; or removing it failed. */
+  /** Why it was not removed by itself: Orca does not list the bot on this computer, and it may be
+   *  another profile's; messages wait that stopping it would send; or removing it failed. */
   why: 'unlisted' | 'waiting' | 'failed'
   /** What failed. */
   error?: string

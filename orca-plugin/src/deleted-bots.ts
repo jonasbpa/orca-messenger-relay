@@ -4,14 +4,16 @@
 // still starting (an empty list), a bot record it could not read (left out silently), a server out
 // of reach, and another Orca profile (its bots are not listed, while the bot folders and this
 // plugin's storage are shared). So a bot counts as gone only when all of those are ruled out.
+// Both lists also have what is on paired computers. A relay here belongs to a bot of this computer,
+// so those entries are left out: the same bot there is neither here nor seen here.
 // This only answers where a bot is: what happens to a relay then is not decided here.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { pathsOf, type Sys } from './system'
 import { orcaCli } from './webhooks'
 
 /**
- * `here`: Orca has the bot. `unknown`: Orca gave no usable answer. `gone`: deleted, for certain.
- * `unlisted`: Orca does not list it, and it may still be another profile's.
+ * `here`: Orca has the bot on this computer. `unknown`: Orca gave no usable answer. `gone`: deleted,
+ * for certain. `unlisted`: Orca does not list it here, and it may still be another profile's.
  */
 type Presence = 'here' | 'unknown' | 'gone' | 'unlisted'
 
@@ -33,16 +35,20 @@ async function botIn(sys: Sys, folder: string): Promise<string | null | undefine
   }
 }
 
-/** The bots `orca bot list` gives, or null when the answer is an error or not such a list. */
+/** The bots of this computer in `orca bot list`, or null when the answer is an error or not such a list. */
 async function roster(sys: Sys): Promise<{ ids: Set<string>; complete: boolean } | null> {
   const listed = await orcaCli(sys, ['bot', 'list'], 20000)
   if (!listed.ok) return null
   const { bots, unreachable } = (listed.result ?? {}) as { bots?: unknown; unreachable?: unknown }
   if (!Array.isArray(bots)) return null
-  const ids = bots.map((bot) => (bot as { id?: unknown } | null)?.id)
-  if (!ids.every((id): id is string => typeof id === 'string' && !!id.trim())) return null
-  // Orca lists no bots at all while its data is not loaded yet.
-  return { ids: new Set(ids.map((id) => id.trim())), complete: ids.length > 0 && Array.isArray(unreachable) && unreachable.length === 0 }
+  const ids = new Set<string>()
+  for (const bot of bots as ({ id?: unknown; server?: unknown } | null)[]) {
+    if (typeof bot?.id !== 'string' || !bot.id.trim()) return null
+    // A paired server's bot is in the same list and names its server.
+    if (bot.server === undefined || bot.server === null) ids.add(bot.id.trim())
+  }
+  // Orca lists no bots of its own while its data is not loaded yet.
+  return { ids, complete: ids.size > 0 && Array.isArray(unreachable) && unreachable.length === 0 }
 }
 
 /**
@@ -57,7 +63,8 @@ async function botPresence(sys: Sys, orca: OrcaWorkerApi, botIds: string[], seen
   let truncated: boolean
   try {
     const listed = await orca.host.call('workspace.list')
-    rows = listed.workspaces.filter((row) => row.kind === 'folder')
+    // The path of a row on another host is one of that computer. Without a host it is this one.
+    rows = listed.workspaces.filter((row) => row.kind === 'folder' && (row.hostId ?? 'local') === 'local')
     truncated = listed.truncated !== false
   } catch {
     return all('unknown')
@@ -97,7 +104,7 @@ const CONFIRM_MS = 240000
  */
 export type Standing = 'here' | 'unknown' | 'missing' | 'unlisted' | 'gone'
 
-/** Follows which bots Orca has, from one look to the next. */
+/** Follows which bots Orca has on this computer, from one look to the next. */
 export class BotWatch {
   /** Bots that Orca's bot list had in this run of the plugin. */
   private seen = new Set<string>()

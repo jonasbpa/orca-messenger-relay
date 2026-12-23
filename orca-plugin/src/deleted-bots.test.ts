@@ -9,6 +9,9 @@ import * as main from './worker'
 
 const GONE = { id: 'bot-1', name: 'Nova' }
 const KEPT = { id: 'bot-2', name: 'Lyra' }
+/** A bot as `orca bot list` gives it for a paired Orca server: in the same list, with its server. */
+const paired = (bot: { id: string; name: string }) =>
+  ({ ...bot, agent: 'claude', paused: false, linked: [], specialty: null, server: { name: 'new-computer', on: 'new-computer' } })
 const BOTS = '/home/u/.orca/bots'
 const INSTANCE = instanceName(GONE)
 const CONFIG_DIR = `/home/u/.config/orca-relay/bots/${INSTANCE}`
@@ -18,7 +21,7 @@ const PROGRAM = '/home/u/.local/share/orca-relay/bin/orca-relay'
 const CLI = '/opt/orca/bin/orca'
 const MINUTE = 60000
 
-type Row = { id: string; kind: 'folder' | 'worktree'; name: string; path: string; branch: string | null; hostId: string }
+type Row = { id: string; kind: 'folder' | 'worktree'; name: string; path: string; branch: string | null; hostId: string | null }
 const home = (bot: { id: string; name: string }): Row =>
   ({ id: `folder:${bot.id}`, kind: 'folder', name: bot.name.toLowerCase(), path: `${BOTS}/${bot.name.toLowerCase()}`, branch: null, hostId: 'local' })
 
@@ -67,6 +70,7 @@ async function scene({ mode = 'orca', running = false, record, others, folderKep
       }
       return run(program, args, timeout, env)
     }
+    assert.equal(args[args.indexOf('--environment') + 1], 'local', 'only the Orca of this computer is asked')
     calls.push(args.filter((a) => !['--environment', 'local', '--json'].includes(a)))
     if (args[0] === 'bot' && args[1] === 'list') {
       if (typeof orca.list === 'string') return { code: 1, stdout: orca.list, stderr: '' }
@@ -214,6 +218,83 @@ test('an incomplete or doubtful list removes nothing by itself: the relay is off
     untouched(s)
     assert.deepEqual((await s.worker.request('relay.view')).left, [{ botId: GONE.id, bot: 'Nova', why: 'unlisted', mode: 'orca' }], name)
     await stop?.()
+  }
+})
+
+test('a bot listed only on a paired computer is not here: its relay is offered by hand, with no bot selected', async () => {
+  const client = { name: 'new-computer', onClient: 'new-computer', bots: [GONE] }
+  const lists: Record<string, unknown> = {
+    'a paired server': { bots: [paired(GONE)], unreachable: [] },
+    'a paired server with more bots': { bots: [paired(GONE), paired(KEPT)], unreachable: [], clients: [] },
+    'a paired computer that connects to this one': { bots: [], unreachable: [], clients: [client] },
+    both: { bots: [paired(GONE)], unreachable: [], clients: [client] }
+  }
+  for (const [name, list] of Object.entries(lists)) {
+    for (const folderKept of [false, true]) {
+      const s = await scene({ folderKept })
+      s.orca.list = list
+      // Orca also lists the workspaces of a paired server; the path is one of that computer.
+      s.orca.rows = [{ ...home(GONE), hostId: 'runtime:new-computer' }]
+      for (let i = 0; i < 4; i++) await s.check()
+      untouched(s)
+      assert.deepEqual(await s.worker.request('relay.view'),
+        { focus: 'none', left: [{ botId: GONE.id, bot: 'Nova', why: 'unlisted', mode: 'orca' }] }, name)
+      assert.deepEqual(await s.worker.request('relay.removeLeft', { botId: GONE.id }), { focus: 'none' })
+      cleared(s)
+      assert.deepEqual([...new Set(s.calls.map((c) => c.join(' ')))], ['bot list'], 'no webhook or tool step')
+      assert.deepEqual(s.urls.filter((u) => !u.startsWith('GET http://127.0.0.1:7790/')), [])
+      await stop?.()
+    }
+  }
+})
+
+test('a bot that moved to a paired computer loses its relay here by itself only under the usual rule', async () => {
+  // Another bot is here, the lists are complete and the folder is gone.
+  const s = await scene()
+  s.orca.list = { bots: [KEPT, paired(GONE)], unreachable: [] }
+  s.orca.rows.push({ ...home(GONE), hostId: 'runtime:new-computer' })
+  await s.check()
+  untouched(s)
+  await s.check()
+  cleared(s)
+  await stop?.()
+  // Its folder is still here, and this Orca had it earlier in this run.
+  const seen = await scene({ folderKept: true })
+  const now = seen.orca.list
+  seen.orca.list = { bots: [KEPT, GONE, paired(GONE)], unreachable: [] }
+  await seen.check()
+  seen.orca.list = now
+  await seen.check()
+  await seen.check()
+  cleared(seen)
+})
+
+test('having seen a bot on a paired computer is not having seen it here', async () => {
+  const s = await scene({ folderKept: true })
+  const unpaired = s.orca.list
+  s.orca.list = { bots: [KEPT, paired(GONE)], unreachable: [] }
+  s.orca.rows.push({ ...home(GONE), hostId: 'runtime:new-computer' })
+  await s.check()
+  s.orca.list = unpaired
+  s.orca.rows = [home(KEPT)]
+  for (let i = 0; i < 3; i++) await s.check()
+  untouched(s)
+  assert.equal((await s.worker.request('relay.view')).left?.[0].why, 'unlisted')
+})
+
+test('on the computer where the bot lives its relay stays, whatever other computers list', async () => {
+  const client = { name: 'old-computer', onClient: 'old-computer', bots: [GONE] }
+  for (const bots of [[GONE], [GONE, paired(GONE)], [paired(GONE), GONE, KEPT], [KEPT, GONE, paired(KEPT)]]) {
+    // A project-group folder of this computer has no host ID; a bot's folder need not be open.
+    for (const rows of [[home(GONE)], [{ ...home(GONE), hostId: null }], []] as Row[][]) {
+      const s = await scene({ folderKept: true })
+      s.orca.list = { bots, unreachable: [], clients: [client] }
+      s.orca.rows = [...rows, { ...home(GONE), hostId: 'runtime:old-computer' }]
+      for (let i = 0; i < 4; i++) await s.check()
+      untouched(s)
+      assert.equal((await s.worker.request('relay.view')).left, undefined)
+      await stop?.()
+    }
   }
 })
 
