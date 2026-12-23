@@ -934,3 +934,29 @@ async fn a_group_with_a_mistake_is_open_to_nobody_and_never_left() {
         relay.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_hears_that_its_only_bot_is_off() {
+    // Atlas is off, and no other bot is on either connection.
+    let alone = |t: String| {
+        let t = t.replacen("name = \"Atlas\"", "name = 7", 1);
+        t.replace("bot = \"nova\"", "bot = \"atlas\"")
+    };
+    let relay = relay_with("alone", alone, |_| {}).await;
+    let (tg, wa) = (&relay.mocks["tg"], &relay.mocks["wa"]);
+    // WhatsApp does not deliver it again: it is refused for good and the group is told, once.
+    for id in ["1", "2"] {
+        let m = in_group(message(id, WA_GROUP, "15550100100", "anyone?"), true);
+        assert!(wa.send(m).await.unwrap_err().is_client_error());
+    }
+    eventually(|| !wa.texts().is_empty()).await;
+    // Telegram does, so nothing is said and it comes again.
+    let e = tg.send(in_group(message("3", ATLAS_GROUP, "42", "anyone?"), true)).await.unwrap_err();
+    assert!(!e.is_client_error(), "{e}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let told = wa.texts();
+    assert!(told.len() == 1 && told[0].0 == WA_GROUP, "{told:?}");
+    assert!(told[0].1.contains("cannot receive messages right now"));
+    assert_eq!(tg.count(), 0);
+    relay.stop().await;
+}

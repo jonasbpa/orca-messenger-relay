@@ -656,9 +656,10 @@ impl Core {
         }
     }
 
-    /// A message its bot could not keep. The platform delivers it again later, which on some
-    /// platforms holds back everything behind it: with other bots on the connection it is
-    /// refused for good instead, and the chat is told.
+    /// A message its bot could not keep. Telegram delivers it again later, which holds back
+    /// everything behind it: with other bots on the connection it is refused for good instead,
+    /// and the chat is told. WhatsApp does not deliver it again, so there the chat is always
+    /// told; so it is where the relay does not know what the platform does.
     fn not_taken(
         self: &Arc<Self>,
         handle: &Arc<Handle>,
@@ -672,12 +673,17 @@ impl Core {
                 *id != slot.id && self.bots.get(id).is_some_and(|s| matches!(s.part, Part::Running(_)))
             })
         });
-        if !others {
+        let platform = handle.config.platform();
+        // A relay for one bot answers as it always did.
+        if !others && (handle.config.route.is_none() || platform == "telegram") {
             return ConnectorError::failed(error);
         }
-        self.discard_media(handle, message);
+        let comes_again = !others && platform != "whatsapp";
+        if !comes_again {
+            self.discard_media(handle, message);
+        }
         // WhatsApp connectors tell a private chat themselves when a message is not taken.
-        let tells = message.group.is_none() && handle.config.platform() == "whatsapp";
+        let tells = message.group.is_none() && platform == "whatsapp";
         if !tells && slot.may_notify(&message.chat) {
             let handle = handle.clone();
             let mut cmd = relay_connector::SendText::default();
@@ -689,6 +695,9 @@ impl Core {
                     warn!("could not tell a chat that its bot is off: {e}");
                 }
             });
+        }
+        if comes_again {
+            return ConnectorError::failed(error);
         }
         ConnectorError::invalid("the bot of this chat is not available")
     }
