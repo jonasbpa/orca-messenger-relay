@@ -1,7 +1,7 @@
 /** @jsxImportSource preact */
 // The panel's views: the header, the tab bar and one view per tab (Home, WhatsApp, Telegram,
 // Custom, Service, Settings). They read the store's state and call its actions.
-import type { Connector, GroupMode, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
+import type { Connector, GroupMode, LeftRelay, Preset, RelayInfo, RelayMode, RequestItem, SeenGroup } from '../protocol'
 import { Groups, ConnectorHead, InviteCard, Locks, pending, People, Pairing, Problem, RemoveChannel, Requests } from './channel'
 import { Custom } from './custom'
 import { OptionalTranscription, Transcription } from './transcription'
@@ -113,7 +113,7 @@ function TabBar() {
       {TABS.map((t) => {
         const on = s.state.tab === t.id
         const hl = t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? tabHealth(relay, t.id) : null
-        const flag = hl?.tone ?? (t.id === 'settings' && relay && !relay.webhook.configured ? 'warn' : null)
+        const flag = hl?.tone ?? (t.id === 'settings' && relay && !relay.webhook.configured ? 'warn' : t.id === 'service' && v?.left ? 'warn' : null)
         const waiting =
           t.id === 'telegram' || t.id === 'whatsapp' || t.id === 'custom' ? connectorsOn(relay, t.id).reduce((n, c) => n + pending(c).length, 0) : 0
         return (
@@ -927,6 +927,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
         <InstallCard v={v} />
         <Program v={v} />
         <NeedRelay what="Running the relay" />
+        <LeftRelays />
       </div>
     )
   }
@@ -1014,6 +1015,7 @@ function Service({ v }: { v: Linked | Unlinked }) {
       )}
       <Program v={v} />
       {link.mode ? <RemoveRelayCard v={lv} /> : null}
+      <LeftRelays />
     </div>
   )
 }
@@ -1071,6 +1073,75 @@ function ConfirmRemove() {
             Cancel
           </Button>
           <Button icon="trash" variant="danger" busy="removeRelay" onClick={() => s.removeRelay()}>
+            Remove relay
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Why a relay whose bot Orca does not have was not removed by itself. */
+function whyLeft(l: LeftRelay): string {
+  if (l.why === 'failed') return `${l.bot} is not in Orca any more, and removing its relay did not finish. ${l.error ?? ''}`
+  if (l.why === 'waiting') {
+    return `${l.bot} was deleted in Orca. Its relay was not removed by itself, because messages ${l.sends ? 'are' : 'may be'} waiting in it and stopping it sends them to its webhook.`
+  }
+  return `Orca does not list ${l.bot}. Its relay was not removed by itself, because the bot may belong to another Orca profile.`
+}
+
+/** The relays without a bot, on the Service tab and where no bot is selected. */
+function LeftRelays() {
+  const s = useStore()
+  return (
+    <>
+      {(s.state.view?.left ?? []).map((l) => (
+        <Card key={l.botId} title="Relay without a bot" icon="trash">
+          <div class="stack">
+            <Note tone={l.why === 'failed' ? 'danger' : 'warn'}>{whyLeft(l)}</Note>
+            <div class="row">
+              <Button icon="trash" variant="danger" onClick={() => s.askRemoveLeft(l.botId)}>
+                Remove relay of {l.bot}…
+              </Button>
+            </div>
+          </div>
+        </Card>
+      ))}
+    </>
+  )
+}
+
+function ConfirmRemoveLeft() {
+  const s = useStore()
+  const l = s.leftToRemove
+  if (!l) return null
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="remove-left-title">
+        <h2 id="remove-left-title">
+          <Icon name="trash" />
+          Remove the relay of {l.bot}?
+        </h2>
+        <p>This cannot be undone. On this computer only, it:</p>
+        <ul class="list-plain">
+          <li>stops the relay and removes its {l.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
+          <li>deletes its settings and its data, with the WhatsApp session and history{l.sends === undefined ? ', and messages still waiting' : ''}.</li>
+        </ul>
+        <p class="muted small">Accounts and webhooks are left as they are: a copy of this bot on another computer keeps working.</p>
+        {l.why === 'unlisted' ? <Note tone="warn">If {l.bot} belongs to another Orca profile, it loses its relay.</Note> : null}
+        {l.sends === undefined ? null : (
+          <Note tone="warn">
+            {l.sends
+              ? `${l.sends} ${l.sends === 1 ? 'message is' : 'messages are'} waiting. Stopping the relay still sends ${l.sends === 1 ? 'it' : 'them'} to its webhook.`
+              : 'Stopping the relay still sends any message that waits then to its webhook.'}
+          </Note>
+        )}
+        {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
+        <div class="row end">
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmLeft: null })}>
+            Cancel
+          </Button>
+          <Button icon="trash" variant="danger" busy="removeLeft" onClick={() => s.removeLeft()}>
             Remove relay
           </Button>
         </div>
@@ -1518,8 +1589,16 @@ function Body() {
   const s = useStore()
   const v = s.state.view
   if (v === null) return <Loading />
-  if (v.focus === 'none') return <Empty art={<Icon name="bot" size={30} />} title="Select a bot" text="Pick a bot in the left sidebar to connect it to WhatsApp and your other channels." />
-  if (v.focus === 'unknown') return <ErrorState title="No bot selected" text={v.reason} onRetry={() => s.refresh()} />
+  if (v.focus !== 'bot') {
+    return (
+      <>
+        {v.focus === 'none'
+          ? <Empty art={<Icon name="bot" size={30} />} title="Select a bot" text="Pick a bot in the left sidebar to connect it to WhatsApp and your other channels." />
+          : <ErrorState title="No bot selected" text={v.reason} onRetry={() => s.refresh()} />}
+        {v.left ? <div class="body stack-lg"><LeftRelays /></div> : null}
+      </>
+    )
+  }
   const tab = s.state.tab
   let content
   if (!v.link) {
@@ -1560,6 +1639,7 @@ export function App() {
         <Body />
       </div>
       <ConfirmRemove />
+      <ConfirmRemoveLeft />
       <ConfirmProgram />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />

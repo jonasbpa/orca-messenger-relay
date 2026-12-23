@@ -15,12 +15,25 @@ import type { Fetch } from './relay'
 
 export type RunResult = { code: number | null; stdout: string; stderr: string }
 
+/** The processes below one, from `ps -o pid=,ppid=`. */
+export function descendants(pid: number, table: string): number[] {
+  const rows = table.split('\n').map((line) => line.trim().split(/\s+/).map(Number)).filter(([a, b]) => a > 0 && b > 0)
+  const found: number[] = []
+  for (let level = [pid]; level.length; ) {
+    level = rows.filter(([child, parent]) => level.includes(parent) && child !== pid && !found.includes(child)).map(([child]) => child)
+    found.push(...level)
+  }
+  return found
+}
+
 /** A relay the worker started itself ("inside Orca"). */
 export type Child = {
   pid: number | undefined
   /** Closing it stops the relay (`--exit-with-stdin`), as the worker's own end does. */
   closeInput(): void
   kill(): void
+  /** Ends it at once, with the programs it started: it gets no chance to finish anything. */
+  killTree(): Promise<void>
   onExit(handler: (code: number | null) => void): void
 }
 
@@ -340,6 +353,25 @@ export function realSys(): Sys {
         closeInput: () => child.stdin?.end(),
         kill: () => {
           child.kill()
+        },
+        killTree: async () => {
+          if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+          if (process.platform === 'win32') {
+            const taskkill = win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe')
+            spawnSync(taskkill, ['/PID', String(child.pid), '/T', '/F'], { timeout: 10000, windowsHide: true, stdio: 'ignore' })
+          } else {
+            // Connectors have process groups of their own: found before their parent is gone.
+            const started = descendants(child.pid, spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 10000 }).stdout ?? '')
+            child.kill('SIGKILL')
+            for (const pid of started) {
+              try {
+                process.kill(pid, 'SIGKILL')
+              } catch {
+                // It ended by itself.
+              }
+            }
+          }
+          child.kill('SIGKILL')
         },
         onExit: (handler) => {
           child.on('exit', (code) => handler(code))

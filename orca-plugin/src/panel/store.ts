@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { Bot, Connector, ConnectorEdit, ConnectorSetting, Job, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RequestItem, Review, ReviewAnswer, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
+import type { Bot, Connector, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RequestItem, Review, ReviewAnswer, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkChannel,
@@ -98,6 +98,8 @@ export type State = {
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
+  /** The relay without a bot whose removal is being confirmed, by bot ID. */
+  confirmLeft: string | null
   /** The step the last attempt failed at and what is left, shown in the confirmation. */
   removeError: string | null
   /** The confirmation to delete the downloaded programs is open. */
@@ -149,6 +151,7 @@ export function initial(): State {
     asked: false,
     invites: {},
     confirmRemove: false,
+    confirmLeft: null,
     removeError: null,
     confirmProgram: false,
     keepWebhook: false,
@@ -990,6 +993,37 @@ export class Store {
     if (v?.focus !== 'bot' || v.bot.id !== bot.id) return false
     // Gone after all, such as when only the answer took too long.
     this.set(v.link?.mode ? { removeHookId: this.boundHook() } : { confirmRemove: false })
+    return false
+  }
+
+  /** A relay whose bot Orca does not have: no bot has to be selected. */
+  get leftToRemove(): LeftRelay | undefined {
+    return this.state.view?.left?.find((l) => l.botId === this.state.confirmLeft)
+  }
+
+  askRemoveLeft(botId: string): void {
+    this.set({ confirmLeft: botId, removeError: null })
+  }
+
+  async removeLeft(): Promise<boolean> {
+    const relay = this.leftToRemove
+    if (!relay) return false
+    this.set({ removeError: null })
+    let notice: string | undefined
+    let removed = false
+    await this.act('removeLeft', async () => {
+      const next = await this.bridge.request('relay.removeLeft', { botId: relay.botId }, SLOW) as View & { notice?: string }
+      removed = true
+      notice = next.notice
+      return next
+    }, `The relay of ${relay.bot} was removed.`)
+    if (removed) {
+      this.set({ confirmLeft: null, ...(notice ? { toast: { tone: 'info', text: `The relay of ${relay.bot} was removed. ${notice}`, at: Date.now(), stays: true } } : {}) })
+      return true
+    }
+    this.set({ removeError: this.state.toast?.text ?? null, toast: null })
+    await this.refresh()
+    if (!this.leftToRemove) this.set({ confirmLeft: null, toast: this.state.removeError ? { tone: 'danger', text: this.state.removeError, at: Date.now() } : null })
     return false
   }
 

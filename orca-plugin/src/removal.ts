@@ -2,7 +2,7 @@
 // as done, and a step that fails says what is left. The bot's record goes last, so a removal that
 // stopped halfway can always be tried again.
 import { removeRelayTool } from './bot-tools'
-import { comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
+import { clearDiscovery, comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
 import { RelayError } from './relay'
 import { pathsOf, relayPaths, type Sys } from './system'
 import { botNameOfConfig, boundAutomation, mayUseWebhook, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
@@ -15,6 +15,9 @@ export type Removal = {
   configDir: string
   dataDir: string
   keepWebhook: boolean
+  /** Orca does not have the bot any more: there is no tool to take from it and no webhook to look
+   *  up, and a copy of the bot may live on another computer. Only this computer is cleaned. */
+  botGone?: boolean
   /** The webhook the confirmation named; null: it said there is none; undefined: it could not say. */
   expectedHookId?: string | null
   /** The relay's program, when it can still run. */
@@ -161,6 +164,7 @@ async function portReleased(sys: Sys, port: number): Promise<boolean> {
 /** Removes the relay; answers what the owner should know about a webhook that was not deleted. */
 export async function removeManagedRelay(r: Removal): Promise<string | null> {
   const { sys, botId, configDir, dataDir } = r
+  const keepWebhook = r.keepWebhook || !!r.botGone
   let m = r.managed
   const oneFolder = configDir === dataDir
 
@@ -186,7 +190,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   let hookId: string | null = null
 
   const left = ['webhook automation', 'logon service', 'relay tool', 'data', 'settings'].filter((part) =>
-    !(part === 'webhook automation' && r.keepWebhook) && !(part === 'logon service' && !service))
+    !(part === 'webhook automation' && keepWebhook) && !(part === 'logon service' && !service) && !(part === 'relay tool' && r.botGone))
   const done = (part: string) => {
     const at = left.indexOf(part)
     if (at >= 0) left.splice(at, 1)
@@ -196,7 +200,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
     return new RelayError(`Could not ${what}: ${message(err)} Still there: ${list}. Remove relay again to finish.${notice ? ` ${notice}` : ''}`, 'conflict')
   }
 
-  if (!r.keepWebhook) {
+  if (!keepWebhook) {
     let hook = (live && (await r.webhookOf(live))) || (text === null ? null : webhookOfConfig(text))
     // The program reads the same file: it must not know of a webhook this did not find.
     if (hook && !hook.configured && config?.webhook?.url) hook = null
@@ -220,7 +224,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   // From here on Orca must not start it again by itself.
   m = { ...m, stopped: true }
   // Settled already: nothing to delete, or a reason not to.
-  if (!r.keepWebhook && !automation) m.removal = { ...m.removal, webhook: notice ? { notice } : { deleted: true } }
+  if (!keepWebhook && !automation) m.removal = { ...m.removal, webhook: notice ? { notice } : { deleted: true } }
   await r.save(m)
   try {
     let refused: { err: unknown } | null = null
@@ -241,6 +245,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
         throw new Error(`its port ${port} is still in use, so it may still run. End orca-relay, or the program that uses the port`)
       }
     }
+    if (r.botGone) await clearDiscovery(sys, m.configFile)
   } catch (err) {
     throw failed('stop the relay', err)
   }
@@ -276,11 +281,13 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   // Before the data: a chat that opens now must not start a program from that folder again. The
   // bot works without its relay's tool gone, so the rest does not wait for it.
   let toolError: unknown = null
-  try {
-    await removeRelayTool(sys, botId)
-    done('relay tool')
-  } catch (err) {
-    toolError = err
+  if (!r.botGone) {
+    try {
+      await removeRelayTool(sys, botId)
+      done('relay tool')
+    } catch (err) {
+      toolError = err
+    }
   }
   try {
     await removeFolder(sys, dataDir)

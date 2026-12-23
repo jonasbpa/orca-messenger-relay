@@ -35,7 +35,7 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
   - Press **Copy URL** on the card (also under **Settings › Bots › <bot> › Webhooks**) and paste it into **Webhook URL**. During replacement, the active URL continues to receive deliveries. Once saved, the field shows only the public hook ID, with **Replace** and **Send test message** below it.
   - Optional, recommended: on the webhook's **Set up a webhook** card in the bot's chat, open **Key and signing secret** and press **Add…** next to **Signing secret**. In **Settings › Bots › <bot> › Webhooks**, the button is **Add signing secret…**. Choose **Orca makes one**, press **Generate secret**, then **Copy secret** and paste the `whsec_` value into **Signing secret**, which activates a pending URL with it. **Continue without a secret** activates the URL unsigned. The panel shows **Secret set** with **Replace** and **Remove**.
   - **Delete webhook automation** beside **Check again** deletes a verified, bound webhook automation and its Orca run history after confirmation, and clears the URL the relay has saved. When Orca no longer lists that webhook for the bot, **Clear saved webhook…** takes its place. The automation stays in Orca, and the panel says why, in the same cases as when removing the relay (below). Incoming messages wait until you set another webhook.
-  - **Remove relay from <bot>** also deletes the webhook automation bound to it, unless you select **Keep webhook**. Removal stops the relay and deletes its service, tool, data and settings; the relay can be running or stopped. What is already gone counts as done. When a step fails, the confirmation says which one and what is still there, and **Remove relay** again goes on from there. The webhook stays, and the panel says why, naming the other relay or bot when it can, when another relay on this computer uses it or may use it, its automation is not only for this webhook, it belongs to another bot or host, or it cannot be identified (such as with `relay.toml` missing). Nothing is deleted while the relay may still run, or while the `orca-relay` program needed to remove a logon service is missing: **Service › Install orca-relay** brings it back.
+  - **Remove relay from <bot>** also deletes the webhook automation bound to it, unless you select **Keep webhook**. Removal stops the relay and deletes its service, tool, data and settings; the relay can be running or stopped. What is already gone counts as done. When a step fails, the confirmation says which one and what is still there, and **Remove relay** again goes on from there. The webhook stays, and the panel says why, naming the other relay or bot when it can, when another relay on this computer uses it or may use it, its automation is not only for this webhook, it belongs to another bot or host, or it cannot be identified (such as with `relay.toml` missing or in a format this version does not know). Nothing is deleted while the relay may still run, or while the `orca-relay` program needed to remove a logon service is missing: **Service › Install orca-relay** brings it back.
 
 **Who can talk** shows names the relay learned from messages, approved requests, invites, or a lookup of existing Telegram private chats. People whose names the relay has yet to learn appear by ID. Telegram authorization still uses the numeric ID. Hover over a named row to see its ID, or use its copy control. Groups show their titles when available.
 
@@ -51,6 +51,16 @@ Select a bot in the left sidebar and open **Messenger Relay**. The panel has a t
 
 A dot on a tab says something there needs a look. The status bar shows how many relays run and turns red when a channel has a problem. Bots get the tools `relay_send`, `relay_react` and `relay_history` from `orca-relay mcp`: the panel gives the bot of each relay it runs its own tool named `orca-relay` through Orca's CLI (`orca bot tools add`), pinned to that bot's relay with `--bot` when the program supports it; `orca bot tools --bot <bot>` lists it. It only adds or updates that one tool, never the bot's others. Only the bot gets it: the plugin offers no MCP server to the agents Orca starts in workspaces. A relay on another machine is linked under **Relay on another machine** on Home, with its URL and admin token.
 
+## When a bot is deleted in Orca
+
+A few minutes after you delete a bot in Orca, the plugin removes the relay it set up for that bot, and leaves a note in its log. It cleans this computer only: it ends the relay, then deletes its logon service, settings and data. It never starts the relay, logs an account out, or touches a webhook, so a copy of the bot on another computer keeps working. Relays the plugin did not set up are left alone.
+
+It does so only when it is certain: two complete lists of Orca's bots, some minutes apart, lack the bot's ID, and either the bot's folder is gone too or the plugin saw the bot in Orca since Orca started. An error, an empty or partial list, or a server out of reach never counts as deleted. In these cases the relay stays, and the panel shows it as **Relay without a bot**, on the **Service** tab and where no bot is selected, with the reason and **Remove relay of <bot>…**:
+
+- Orca does not list the bot, but its folder is still there: the bot may belong to another Orca profile.
+- It runs at logon and messages are waiting in it: stopping it sends them to its webhook. It goes by itself once none waits.
+- A step of the removal failed: the panel says which one and what is still there.
+
 ## How it links without a token
 
 A running relay writes a private file in the user's data folder (`orca-relay paths` prints it): its URL, the bot it serves (`orca_bot_id` in relay.toml) and a session token made at each start. The plugin and `orca-relay mcp` read it; the file goes away when the relay stops. Only programs of the same user account can read it.
@@ -62,13 +72,13 @@ Orca shows this access before you approve the plugin:
 | Access | Why |
 | --- | --- |
 | A worker with your user's access (`trusted-worker`) | Installs and runs `orca-relay`, manages its logon service and talks to the relays' API. Orca does not sandbox such a worker: approve it only if you trust this project. |
-| `workspace:read` | To know which bot is selected (a bot's home folder holds its `bot.json`, which the worker reads for its ID and name). |
+| `workspace:read` | To know which bot is selected, and whether a relay's bot is still in Orca (a bot's home folder holds its `bot.json`, which the worker reads for its ID and name). |
 | `storage:own` | The list of relays it set up, links to relays on other machines and panel choices. |
 | `secrets:own` | The admin tokens of relays on other machines, in Orca's encrypted secrets. The panel never gets a token back. |
 
 **On your computer** the worker also:
 
-- runs Orca's own command line: `orca webhooks list` for the bot's webhooks, `orca bot tools` to give the bot its `orca-relay` tool or take it away, and `orca automations remove` when you confirm deleting the webhook's automation. It uses no private Orca interface;
+- runs Orca's own command line: `orca bot list` to tell whether a relay's bot was deleted, `orca webhooks list` for the bot's webhooks, `orca bot tools` to give the bot its `orca-relay` tool or take it away, and `orca automations remove` when you confirm deleting the webhook's automation. It uses no private Orca interface;
 - reads the picture of the bot's mascot from Orca's installed files, to show it in the panel;
 - when you press **Install orca-relay**, adds its program folder to your user `PATH` on Windows, or makes the link `~/.local/bin/orca-relay` on macOS and Linux. The panel shows both paths first;
 - when you choose **At logon**, creates a Task Scheduler task, systemd user unit or launchd agent for that relay.

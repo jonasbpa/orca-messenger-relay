@@ -4,11 +4,12 @@
 // plugin gives real relays. Opt-in: without RELAY_PLUGIN_E2E_BIN=<path to orca-relay> the test is
 // reported as skipped, not as passed (CI's plugin job sets it).
 import { spawn } from 'node:child_process'
-import { mkdtemp, mkdir, copyFile, readdir, writeFile, rm } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, copyFile, readdir, readFile, writeFile, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { Connector } from './protocol'
+import type { Connector, RelayInfo } from './protocol'
 import { realSys, relayPaths, type Sys } from './system'
 import * as main from './worker'
 
@@ -18,7 +19,7 @@ const bin = process.env.RELAY_PLUGIN_E2E_BIN
 const FIRST_PORT = 7860
 
 /** Orca's CLI as this test sees it: a bot with no tools of its own. Records what it was asked. */
-function standInCli(sys: Sys, program: string): string[][] {
+function standInCli(sys: Sys, program: string, bots: () => unknown = () => undefined): string[][] {
   const calls: string[][] = []
   const { run, exists } = sys
   sys.env = { ...sys.env, ORCA_CLI_COMMAND: program }
@@ -30,7 +31,7 @@ function standInCli(sys: Sys, program: string): string[][] {
     if (name !== program) return run(name, args, timeoutMs, env)
     calls.push(args)
     if (args[1] === 'show') return { code: 1, stdout: '{"ok":false,"error":{"message":"webhook_not_found"}}', stderr: '' }
-    return { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [], hooks: [] } }), stderr: '' }
+    return { code: 0, stdout: JSON.stringify({ ok: true, result: { own: [], hooks: [], bots: bots(), unreachable: [] } }), stderr: '' }
   }
   return calls
 }
@@ -38,7 +39,10 @@ function standInCli(sys: Sys, program: string): string[][] {
 /** `test` is Node's own, which takes options; Orca's typings only declare the short form. */
 const optIn = test as unknown as (name: string, options: { skip: string | false }, fn: () => unknown) => Promise<void>
 
-optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false : 'RELAY_PLUGIN_E2E_BIN is not set' }, async () => {
+const skip = bin ? false as const : 'RELAY_PLUGIN_E2E_BIN is not set'
+
+/** The worker in a temporary home with one bot, Nova. */
+async function scene(bots?: () => unknown) {
   const root = await mkdtemp(join(tmpdir(), 'relay-plugin-e2e-'))
   const sys = realSys()
   const env = {
@@ -51,7 +55,7 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false :
   }
   sys.env = env
   sys.home = root
-  const cli = standInCli(sys, join(root, 'orca-cli'))
+  const cli = standInCli(sys, join(root, 'orca-cli'), bots)
   const portFree = sys.portFree
   sys.portFree = async (port) => port >= FIRST_PORT && portFree(port)
   // The relay the worker starts reads the same discovery folder.
@@ -68,17 +72,19 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false :
   main.deps.version = '0.3.0'
   main.deps.restartWait = undefined
   main.deps.localWaitMs = 30000
+  const rows = [{ id: 'folder:bot', kind: 'folder', name: 'nova', path: botHome, branch: null, hostId: 'local' }]
   const host = mockHost({
     results: {
       'workspace.readContext': { workspaceId: 'folder:bot', branch: '', displayName: 'nova', terminals: [] },
-      'workspace.list': {
-        workspaces: [{ id: 'folder:bot', kind: 'folder', name: 'nova', path: botHome, branch: null, hostId: 'local' }],
-        truncated: false
-      },
+      'workspace.list': () => ({ workspaces: rows, truncated: false }),
       'statusBar.update': { ok: true }
     }
-  })
-  const worker = await mountWorker(main, { host })
+  } as Parameters<typeof mockHost>[0])
+  return { root, sys, env, cli, botHome, rows, host, worker: await mountWorker(main, { host }) }
+}
+
+optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () => {
+  const { root, sys, env, cli, worker } = await scene()
   try {
     const v = await worker.request('relay.create', { botId: 'e2e-bot', mode: 'orca' }, { timeoutMs: 60000 } as never)
     assert.ok(v.focus === 'bot' && v.link?.kind === 'local' && v.link.mode === 'orca' && 'relay' in v, JSON.stringify(v))
@@ -137,5 +143,91 @@ optIn('sets up, edits and stops a real relay inside Orca', { skip: bin ? false :
     await new Promise((r) => setTimeout(r, 250))
   }
   assert.deepEqual((await readdir(env.ORCA_RELAY_DISCOVERY_DIR)).filter((f) => f.startsWith('relay-')), [])
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+optIn('the running relay of a deleted bot goes with its connector and files, and sends nothing', { skip }, async () => {
+  let bots = [{ id: 'e2e-bot' }, { id: 'e2e-other' }]
+  const { root, sys, env, cli, botHome, rows, host, worker } = await scene(() => bots)
+  let calls = 0
+  const webhook = createServer((_req, res) => {
+    calls++
+    res.end('{}')
+  })
+  await new Promise<void>((r) => webhook.listen(0, '127.0.0.1', r))
+  let clock = 0
+  const { now } = main.deps
+  main.deps.now = () => clock
+  main.deps.botsEveryMs = 0
+  let stray = 0
+  try {
+    const bot = { botId: 'e2e-bot' }
+    await worker.request('relay.create', { ...bot, mode: 'orca' }, { timeoutMs: 60000 } as never)
+    await worker.request('relay.saveSettings', { ...bot, quietMs: 30000, webhookUrl: `http://127.0.0.1:${(webhook.address() as { port: number }).port}/invented` })
+    // The template connector, changed to outlive the relay that started it.
+    const folder = join(root, 'connector')
+    const hangar = join(root, 'hangar')
+    await cp(join(import.meta.dirname, '..', '..', 'connectors', 'template'), folder, { recursive: true })
+    await mkdir(hangar)
+    const entry = join(folder, 'src', 'main.js')
+    const pidFile = JSON.stringify(join(root, 'connector.pid'))
+    await writeFile(entry, (await readFile(entry, 'utf8')).replace(/process\.exit\(0\);\s*$/, 'setInterval(() => {}, 1000);') +
+      `\n(await import('node:fs')).writeFileSync(${pidFile}, 'x');`)
+    await writeFile(entry, `import { writeFileSync } from 'node:fs';\nwriteFileSync(${pidFile}, String(process.pid));\n${await readFile(entry, 'utf8')}`)
+    const found = await worker.request('relay.reviewConnector', { ...bot, path: folder })
+    assert.ok('review' in found, JSON.stringify(found))
+    const { id, channel } = found.suggest
+    await worker.request('relay.saveConnector', { ...bot, id, review: found.review.digest, channel, enabled: true })
+    await worker.request('relay.saveConnector', { ...bot, id, settings: { passphrase: 'invented', folder: hangar }, addAllowed: ['amelia'] })
+    const relay = async () => (await worker.request('relay.view') as { relay?: RelayInfo }).relay
+    const until = async (what: string, ok: () => Promise<boolean>) => {
+      for (let i = 0; i < 60; i++) {
+        if (await ok()) return
+        await new Promise((r) => setTimeout(r, 250))
+      }
+      assert.fail(what)
+    }
+    await until('connected', async () => (await relay())?.connectors.find((c) => c.id === id)?.state === 'connected')
+    await writeFile(join(hangar, 'to-bot', 'amelia--1.txt'), 'hello')
+    await until('a message waits', async () => (await relay())?.pending.buffered === 1)
+    stray = Number(await readFile(join(root, 'connector.pid'), 'utf8'))
+    assert.ok(alive(stray))
+
+    // The bot is deleted, with its folder; another one stays.
+    await main.checkBots()
+    await rm(botHome, { recursive: true })
+    const other = join(root, 'bots', 'other')
+    await mkdir(other)
+    await writeFile(join(other, 'bot.json'), JSON.stringify({ id: 'e2e-other', name: 'Lyra' }))
+    rows.splice(0, 1, { ...rows[0], id: 'folder:other', path: other })
+    bots = [{ id: 'e2e-other' }]
+    cli.length = 0
+    clock = 300000
+    await main.checkBots()
+    assert.ok(alive(stray), 'one look is not enough')
+    clock = 600000
+    await main.checkBots()
+    assert.deepEqual(host.data().storage.managed, {}, worker.logs.join('\n'))
+    await until('the connector ended', async () => !alive(stray))
+    assert.equal(calls, 0, 'nothing went to the webhook')
+    assert.deepEqual((await readdir(env.ORCA_RELAY_DISCOVERY_DIR)).filter((f) => /^relay-\d+\.json$/.test(f)), [])
+    const { configDir, dataDir } = relayPaths(sys)
+    for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
+    assert.ok(cli.every((args) => args[0] === 'bot' && args[1] === 'list'), JSON.stringify(cli))
+  } finally {
+    main.deps.now = now
+    await worker.deactivate()
+    webhook.close()
+    if (stray && alive(stray)) process.kill(stray, 'SIGKILL')
+  }
   await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })

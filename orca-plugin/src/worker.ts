@@ -34,7 +34,7 @@ import {
   type Instance,
   type Managed
 } from './local'
-import type { Bot, BotAvatar, ConnectorEdit, LinkInfo, LocalRelayBuild, SettingsEdit, Setup, View } from './protocol'
+import type { Bot, BotAvatar, ConnectorEdit, LeftRelay, LinkInfo, LocalRelayBuild, SettingsEdit, Setup, View } from './protocol'
 import {
   checkTelegramToken,
   checkToken,
@@ -59,6 +59,7 @@ import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
 import { listWebhooks } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
+import { BotWatch } from './deleted-bots'
 import { deleteAutomation, removalProgram, removeManagedRelay, webhookToDelete, type OtherConfig } from './removal'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
@@ -87,7 +88,10 @@ export const deps: {
   localWaitMs: number
   /** How often the status bar is refreshed; 0: only after events (tests). */
   statusEveryMs: number
-} = { sys: realSys(), version: null, localWaitMs: 20000, statusEveryMs: 15000 }
+  /** How often the bots of the relays are looked for in Orca. */
+  botsEveryMs: number
+  now(): number
+} = { sys: realSys(), version: null, localWaitMs: 20000, statusEveryMs: 15000, botsEveryMs: 300000, now: () => Date.now() }
 
 async function record<T>(orca: OrcaWorkerApi, key: string): Promise<Record<string, T>> {
   const value = await orca.storage.get(key)
@@ -201,6 +205,8 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+type OneRelayEdit = <T>(botId: string, edit: () => Promise<T>) => Promise<T>
+
 class Relays {
   private modelJobs = new Map<string, { progress: ModelDownload; abort: AbortController }>()
   private supervisor: Supervisor
@@ -208,6 +214,7 @@ class Relays {
   private changed: ReturnType<typeof setTimeout> | null = null
 
   constructor(private orca: OrcaWorkerApi) {
+    this.bots = new BotWatch(deps.sys, orca)
     this.supervisor = new Supervisor(deps.sys, () => this.notify(), (l) => orca.log(l))
   }
 
@@ -254,6 +261,15 @@ class Relays {
   }
 
   async viewFor(bot: Bot): Promise<View> {
+    return this.withLeft(await this.botView(bot))
+  }
+
+  private async withLeft(view: View): Promise<View> {
+    const left = await this.left()
+    return left.length ? { ...view, left } : view
+  }
+
+  private async botView(bot: Bot): Promise<View> {
     const live = await instances(deps.sys)
     const reach = await this.reach(bot, live)
     const mine = (await this.managed())[bot.id]
@@ -291,8 +307,8 @@ class Relays {
 
   async view(): Promise<View> {
     const focus = await focusedBot(this.orca)
-    if (focus.kind === 'none') return { focus: 'none' }
-    if (focus.kind === 'unknown') return { focus: 'unknown', reason: focus.reason }
+    if (focus.kind === 'none') return this.withLeft({ focus: 'none' })
+    if (focus.kind === 'unknown') return this.withLeft({ focus: 'unknown', reason: focus.reason })
     return this.viewFor(focus.bot)
   }
 
@@ -449,7 +465,7 @@ class Relays {
   /** Bots whose relay is being removed: they get no relay tool meanwhile. */
   private removing = new Set<string>()
 
-  async remove(botId: string, m: Managed, keepWebhook: boolean, expectedHookId?: string | null): Promise<string | null> {
+  async remove(botId: string, m: Managed, keepWebhook: boolean, expectedHookId?: string | null, botGone = false): Promise<string | null> {
     const { configDir, dataDir } = this.removalPaths(m)
     const shared = Object.entries(await this.managed()).some(([id, other]) => id !== botId && samePath(other.configFile, m.configFile))
     if (shared) throw new RelayError('Another bot uses this relay’s folder: nothing was removed.', 'conflict')
@@ -459,12 +475,13 @@ class Relays {
       this.cancelModel(botId)
       this.toolsChecked.delete(botId)
       const notice = await removeManagedRelay({
-        sys: deps.sys, botId, managed: m, configDir, dataDir, keepWebhook, expectedHookId,
+        sys: deps.sys, botId, managed: m, configDir, dataDir, keepWebhook, expectedHookId, botGone,
         program: () => removalProgram(deps.sys, () => this.binary(m), async (bin) => !!(await binaryVersion(deps.sys, bin))),
         webhookOf: (relay) => this.webhookOf(relay),
         otherConfigs: await this.otherConfigs(botId),
         installHint: await this.installHint(),
-        stopChild: () => this.supervisor.stop(botId, 5000),
+        // A normal stop sends the open batch to the webhook, which another copy of the bot may serve.
+        stopChild: () => botGone ? this.supervisor.end(botId) : this.supervisor.stop(botId, 5000),
         save: (next) => setRecord(this.orca, MANAGED, botId, next)
       })
       await setRecord(this.orca, MANAGED, botId, null)
@@ -475,7 +492,119 @@ class Relays {
     }
   }
 
+  /** Which of the bots Orca still has. What that means for a relay is decided below. */
+  private bots: BotWatch
+  /** Relays of deleted bots that hold messages stopping them would send. */
+  private waiting = new Set<string>()
+  private checkingBots: Promise<void> | null = null
+  private closing = false
+
+  /** Looks for the bots of the plugin's relays, and removes the relay of one that was deleted. */
+  checkBots(edit: OneRelayEdit): Promise<void> {
+    this.checkingBots ??= this.lookForBots(edit)
+      .catch((err) => this.orca.log(`could not look for the bots of the relays: ${message(err)}`))
+      .finally(() => { this.checkingBots = null })
+    return this.checkingBots
+  }
+
+  private async lookForBots(edit: OneRelayEdit): Promise<void> {
+    const ids = Object.keys(await this.managed())
+    const before = JSON.stringify(ids.map((id) => this.bots.standing(id)))
+    for (const [botId, standing] of await this.bots.look(ids, deps.now())) {
+      if (standing !== 'gone') this.waiting.delete(botId)
+      if (standing === 'here') await this.found(botId)
+      if (standing === 'gone') {
+        await edit(botId, () => this.cleanUp(botId)).catch((err) =>
+          this.orca.log(`did not remove the relay of the deleted bot ${botId}: ${message(err)}`))
+      }
+    }
+    if (JSON.stringify(ids.map((id) => this.bots.standing(id))) !== before) this.notify()
+  }
+
+  /** Orca has this bot (again). */
+  private async found(botId: string): Promise<void> {
+    const m = (await this.managed())[botId]
+    if (!m?.cleanupError) return
+    const { cleanupError: _over, ...rest } = m
+    await setRecord(this.orca, MANAGED, botId, rest)
+    this.notify()
+  }
+
+  /** Removes the relay of a deleted bot, once: after a failure the owner decides. */
+  private async cleanUp(botId: string): Promise<void> {
+    const m = (await this.managed())[botId]
+    if (!m || m.cleanupError || this.closing) return
+    const sends = await this.sendsWhenStopped(botId, m)
+    if (sends === undefined || sends === 0) await this.removeWithoutBot(botId, m)
+    else if (!this.waiting.has(botId)) {
+      this.waiting.add(botId)
+      this.notify()
+    }
+  }
+
+  /** Removes a relay whose bot Orca does not have, on this computer only. */
+  async removeWithoutBot(botId: string, m: Managed): Promise<string | null> {
+    const { cleanupError: _before, ...rest } = m
+    try {
+      const notice = await this.remove(botId, rest, true, undefined, true)
+      this.waiting.delete(botId)
+      this.bots.forget(botId)
+      this.orca.log(`removed the relay of bot ${botId} (${m.instance}), which Orca does not have any more${notice ? `. ${notice}` : ''}`)
+      return notice
+    } catch (err) {
+      const now = (await this.managed())[botId]
+      if (now) await setRecord(this.orca, MANAGED, botId, { ...now, cleanupError: message(err) })
+      throw err
+    } finally {
+      this.notify()
+    }
+  }
+
+  /** How many waiting messages stopping this relay sends to its webhook (null: not known), or
+   *  undefined when stopping sends none: it does not run, or it is the worker's own to end. */
+  private async sendsWhenStopped(botId: string, m: Managed): Promise<number | null | undefined> {
+    const live = await this.runningAs(m)
+    if (!live || this.supervised(botId, live)) return undefined
+    return connectors(deps.sys.fetch, live.url, live.token).then((info) => info.pending.buffered, () => null)
+  }
+
+  /** The relays whose bot Orca does not have, for the owner to remove. */
+  private async left(): Promise<LeftRelay[]> {
+    const left: LeftRelay[] = []
+    for (const [botId, m] of Object.entries(await this.managed())) {
+      const why = this.leftWhy(botId, m)
+      if (!why) continue
+      const sends = await this.sendsWhenStopped(botId, m)
+      left.push({ botId, bot: m.botName ?? botId, why, mode: m.mode, ...(m.cleanupError ? { error: m.cleanupError } : {}), ...(sends === undefined ? {} : { sends }) })
+    }
+    return left
+  }
+
+  private leftWhy(botId: string, m: Managed): LeftRelay['why'] | null {
+    if (m.cleanupError) return 'failed'
+    if (this.bots.standing(botId) === 'unlisted') return 'unlisted'
+    // Any other of a deleted bot is about to be removed by itself.
+    return this.waiting.has(botId) ? 'waiting' : null
+  }
+
+  /** Removes one of `left` by hand, unless Orca has its bot after all. */
+  async removeLeft(botId: string): Promise<string | null> {
+    const m = (await this.managed())[botId]
+    if (!m) throw new RelayError('This relay is already removed.', 'conflict')
+    if (!this.leftWhy(botId, m)) throw new RelayError('Orca has the bot of this relay: select it and remove the relay in Settings.', 'conflict')
+    const where = await this.bots.now(botId)
+    if (where === 'here') {
+      this.waiting.delete(botId)
+      await this.found(botId)
+      this.notify()
+      throw new RelayError('Orca lists the bot of this relay again. Nothing was removed.', 'conflict')
+    }
+    if (where === 'unknown') throw new RelayError('Orca did not list its bots, so nothing was removed. Try again in a moment.')
+    return this.removeWithoutBot(botId, m)
+  }
+
   async stopAll(): Promise<void> {
+    this.closing = true
     for (const job of this.modelJobs.values()) job.abort.abort()
     for (const botId of this.following.keys()) this.stopFollowing(botId)
     await this.supervisor.stopAll()
@@ -495,7 +624,7 @@ class Relays {
     }
     for (const [botId, m] of Object.entries(await this.managed())) {
       if (live.some((i) => samePath(i.configFile, m.configFile))) continue
-      relays.push({ bot: m.botName ?? botId, state: m.stopped ? 'stopped' : 'not starting' })
+      relays.push({ bot: m.botName ?? botId, state: this.leftWhy(botId, m) ? 'no bot' : m.stopped ? 'stopped' : 'not starting' })
     }
     try {
       await this.orca.host.call('statusBar.update', { id: STATUS_ITEM, ...statusItem(relays) })
@@ -1250,6 +1379,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }))
 
+  orca.panels.handle('relay.removeLeft', ({ botId }) => oneRelayEdit(botId, async () => {
+    const notice = await relays.removeLeft(botId)
+    return { ...(await relays.view()), ...(notice ? { notice } : {}) }
+  }))
+
   orca.panels.handle('relay.test', async ({ botId }) => {
     const bot = await relays.selected(botId)
     const reach = await relays.reach(bot)
@@ -1286,7 +1420,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('relay.checkTelegram', ({ token }) => checkTelegramToken(deps.sys.fetch, String(token ?? '')))
 
-  void relays.startAll()
+  checkBots = () => relays.checkBots(oneRelayEdit)
+  void relays.startAll().then(() => { if (deps.botsEveryMs > 0) void checkBots() })
+  if (deps.botsEveryMs > 0) botsTimer = setInterval(() => void checkBots(), deps.botsEveryMs)
   if (deps.statusEveryMs > 0) {
     // A relay that stops or fails without an event still shows in the status bar.
     statusTimer = setInterval(() => void relays.refreshStatus(), deps.statusEveryMs)
@@ -1294,11 +1430,18 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 let statusTimer: ReturnType<typeof setInterval> | null = null
+let botsTimer: ReturnType<typeof setInterval> | null = null
+
+/** Looks once for the bots of the relays (the tests' own clock tick). */
+export let checkBots: () => Promise<void> = async () => undefined
 
 /** Orca gives a stopping worker 2 s: relays run inside Orca stop with it. */
 export async function deactivate(): Promise<void> {
   if (statusTimer) clearInterval(statusTimer)
   statusTimer = null
+  if (botsTimer) clearInterval(botsTimer)
+  botsTimer = null
+  checkBots = async () => undefined
   await active?.stopAll()
   active = null
 }

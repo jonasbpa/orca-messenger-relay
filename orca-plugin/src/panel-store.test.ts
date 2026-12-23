@@ -557,6 +557,32 @@ test('a removal that stops halfway keeps the confirmation open with the reason, 
   assert.ok(toast?.stays && /left/.test(toast.text))
 })
 
+test('a relay without a bot is removed with no bot selected; a failure keeps the confirmation', async () => {
+  let view: View = { focus: 'none', left: [{ botId: 'bot-9', bot: 'Lyra', why: 'unlisted', mode: 'orca' }] }
+  let fail = true
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.removeLeft': () => {
+      if (fail) {
+        view = { focus: 'none', left: [{ botId: 'bot-9', bot: 'Lyra', why: 'failed', error: 'Still there: data.', mode: 'orca' }] }
+        throw new Error('Still there: data.')
+      }
+      return (view = { focus: 'none' })
+    }
+  })
+  await s.refresh()
+  s.askRemoveLeft('bot-9')
+  assert.equal(s.leftToRemove?.bot, 'Lyra')
+  assert.ok(!(await s.removeLeft()))
+  assert.equal(s.leftToRemove?.why, 'failed')
+  assert.equal(s.state.removeError, 'Still there: data.')
+  fail = false
+  assert.ok(await s.removeLeft())
+  assert.deepEqual(asked.filter(([n]) => n === 'relay.removeLeft').at(-1), ['relay.removeLeft', { botId: 'bot-9' }])
+  assert.equal(s.leftToRemove, undefined)
+  assert.equal(s.state.toast?.text, 'The relay of Lyra was removed.')
+})
+
 test('clearing a webhook says what happened to its automation, and a reason to keep it stays on screen', async () => {
   const why = 'Its webhook belongs to another bot, so it was left in Orca.'
   for (const [answer, text, stays] of [

@@ -89,6 +89,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
           child.killed = true
           child.exit(null)
         },
+        killTree: async () => child.kill(),
         onExit: (h) => exits.push(h),
         exit: (code) => {
           for (const h of exits.splice(0)) h(code)

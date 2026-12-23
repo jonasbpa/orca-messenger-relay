@@ -38,6 +38,8 @@ export type Managed = {
   removal?: { serviceRemoved?: boolean; webhook?: { deleted: true } | { notice: string } }
   /** Run inside Orca, with a logon service that a failed switch may have left registered. */
   serviceLeft?: boolean
+  /** Its bot was deleted in Orca, and removing the relay for that did not finish: why. */
+  cleanupError?: string
   /** The logon service is not registered, or with a program that is gone: Start registers it. */
   needsServiceInstall?: boolean
 }
@@ -106,6 +108,24 @@ export async function unansweringRelay(sys: Sys, configFile: string): Promise<nu
     }
   }
   return null
+}
+
+/** Deletes what a relay that was ended without its normal stop leaves for others to find it by. */
+export async function clearDiscovery(sys: Sys, configFile: string): Promise<void> {
+  const dir = relayPaths(sys).discoveryDir
+  for (const name of await sys.list(dir)) {
+    if (!/^relay-\d+\.json$/.test(name)) continue
+    const file = pathsOf(sys).join(dir, name)
+    let v: Record<string, unknown>
+    try {
+      v = JSON.parse(await sys.readDiscovery(file)) as Record<string, unknown>
+      if (typeof v.configFile !== 'string' || comparablePath(sys, v.configFile) !== comparablePath(sys, configFile)) continue
+      if (typeof v.pid === 'number' && v.pid > 0 && (await sys.ownsListener(new URL(String(v.url)), v.pid))) continue
+    } catch {
+      continue
+    }
+    await sys.remove(file)
+  }
 }
 
 /**
@@ -714,6 +734,19 @@ export class Supervisor {
     entry.child.closeInput()
     const done = await Promise.race([exited, this.sys.sleep(graceMs).then(() => false)])
     if (!done) entry.child.kill()
+    if (this.children.get(botId) === entry) this.children.delete(botId)
+    this.onChange()
+  }
+
+  /** Ends one relay at once: nothing it still holds is sent anywhere. */
+  async end(botId: string): Promise<void> {
+    this.retrying.delete(botId)
+    const entry = this.children.get(botId)
+    if (!entry) return
+    entry.stopping = true
+    const exited = new Promise<void>((resolve) => entry.child.onExit(() => resolve()))
+    await entry.child.killTree()
+    await Promise.race([exited, this.sys.sleep(5000)])
     if (this.children.get(botId) === entry) this.children.delete(botId)
     this.onChange()
   }
