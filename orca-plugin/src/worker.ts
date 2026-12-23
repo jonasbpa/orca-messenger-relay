@@ -144,15 +144,19 @@ export async function focusedBot(orca: OrcaWorkerApi): Promise<Focus> {
     return { kind: 'unknown', reason: 'Orca did not say which workspace is focused.' }
   }
   if (!workspaceId) return { kind: 'unknown', reason: 'This Orca does not name the focused workspace.' }
-  let rows: { id: string; kind: string; path: string }[]
+  let rows: { id: string; kind: string; path: string; hostId?: string | null }[]
   try {
     rows = (await orca.host.call('workspace.list')).workspaces
   } catch {
     return { kind: 'unknown', reason: 'Orca did not list its workspaces.' }
   }
-  const row = rows.find((r) => r.id === workspaceId)
+  // On a paired computer the path is one of that computer. The same path here can hold a folder left
+  // from before the bot moved: its relay would then run beside the one the bot has there.
+  const paired = (r: { hostId?: string | null }) => !!r.hostId?.startsWith('runtime:')
+  const focused = rows.filter((r) => r.id === workspaceId)
+  const row = focused.find((r) => !paired(r)) ?? focused[0]
   if (!row) return { kind: 'unknown', reason: "The focused workspace is not in Orca's list." }
-  if (row.kind !== 'folder') return { kind: 'none' }
+  if (row.kind !== 'folder' || paired(row)) return { kind: 'none' }
   let parsed: unknown
   try {
     parsed = JSON.parse(await deps.sys.readText(pathsOf(deps.sys).join(row.path, 'bot.json')))

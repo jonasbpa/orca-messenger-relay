@@ -704,7 +704,11 @@ test('the bot\'s picture: an Orca mascot from Orca\'s own files, an emoji, or no
 
 test('links a relay on another machine; a wrong token or plain http off this machine is refused', async () => {
   const { relay } = setUp()
-  const h = host('bot')
+  // The same bot may also be on that machine, paired with this Orca.
+  const row = { id: 'folder:bot', kind: 'folder' as const, name: 'nova', path: BOT_HOME, branch: null }
+  const h = host('bot', {
+    results: { 'workspace.list': { workspaces: [{ ...row, id: 'folder:there', hostId: 'runtime:other' }, { ...row, hostId: 'local' }], truncated: false } }
+  })
   const worker = await mount(h)
   await assert.rejects(
     worker.request('relay.linkRemote', { botId: BOT.id, url: 'http://127.0.0.1:7780', token: 'b'.repeat(40) }),

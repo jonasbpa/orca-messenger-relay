@@ -269,6 +269,55 @@ test('a bot that moved to a paired computer loses its relay here by itself only 
   cleared(seen)
 })
 
+test('a selected bot of a paired computer is not read from the folder kept here at the same path', async () => {
+  // Both computers have the same user folder; Orca may also still have a workspace of this one.
+  const there: Row = { ...home(GONE), hostId: 'runtime:new-computer' }
+  const s = await scene({ folderKept: true })
+  s.orca.list = { bots: [KEPT, paired(GONE)], unreachable: [] }
+  s.orca.rows.push(there)
+  s.orca.focused = there.id
+  assert.deepEqual(await s.worker.request('relay.view'), { focus: 'none' })
+  for (const [request, input] of [
+    ['relay.start', {}], ['relay.create', { mode: 'orca' }], ['relay.setMode', { mode: 'service' }], ['relay.removeRelay', { keepWebhook: true }]
+  ] as const) {
+    await assert.rejects(s.worker.request(request as never, { botId: GONE.id, ...input } as never), /Another bot is selected now/)
+  }
+  untouched(s)
+  assert.equal(s.sys.children.length, 0, 'no second copy with the same accounts')
+  assert.deepEqual(s.calls, [], 'no tool or webhook of the bot is touched')
+  // The old relay is still reached without selecting its bot.
+  await s.check()
+  await s.check()
+  assert.deepEqual(await s.worker.request('relay.view'),
+    { focus: 'none', left: [{ botId: GONE.id, bot: 'Nova', why: 'unlisted', mode: 'orca' }] })
+  assert.deepEqual(await s.worker.request('relay.removeLeft', { botId: GONE.id }), { focus: 'none' })
+  cleared(s)
+})
+
+test('a selected bot of this computer is found as before, whatever else has its workspace ID', async () => {
+  const there: Row = { ...home(GONE), hostId: 'runtime:new-computer' }
+  for (const hostId of ['local', null, 'ssh:build-box']) {
+    const here: Row = { ...home(GONE), hostId }
+    for (const rows of [[here], [there, here], [here, there]]) {
+      const s = await scene({ folderKept: true })
+      s.orca.rows = rows
+      s.orca.focused = here.id
+      const view = await s.worker.request('relay.view')
+      assert.ok(view.focus === 'bot' && view.bot.id === GONE.id && view.link?.kind === 'local', String(hostId))
+      await stop?.()
+    }
+  }
+  // A folder in WSL is one of this computer, by its network path.
+  const s = await scene()
+  const path = '\\\\wsl.localhost\\Ubuntu\\home\\u\\.orca\\bots\\nova'
+  s.sys.platform = 'win32'
+  s.sys.files.set(`${path.replaceAll('\\', '/')}/bot.json`, JSON.stringify(GONE))
+  s.orca.rows = [{ ...home(GONE), path }]
+  s.orca.focused = home(GONE).id
+  const view = await s.worker.request('relay.view')
+  assert.ok(view.focus === 'bot' && view.bot.id === GONE.id)
+})
+
 test('having seen a bot on a paired computer is not having seen it here', async () => {
   const s = await scene({ folderKept: true })
   const unpaired = s.orca.list
