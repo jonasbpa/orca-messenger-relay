@@ -18,7 +18,7 @@ const SHARED = '/home/u/.local/share/orca-relay/bin/orca-relay'
 const CLI = '/opt/orca/bin/orca'
 
 type Hook = { hookId: string; botId: string; automationId: string; deletesAutomation: boolean }
-type Options = { mode?: 'orca' | 'service'; running?: boolean; hookUrl?: string | null; record?: Record<string, unknown>; botId?: string }
+type Options = { mode?: 'orca' | 'service'; running?: boolean; hookUrl?: string | null; record?: Record<string, unknown>; botId?: string; others?: Record<string, Record<string, string | number | boolean>> }
 
 const toml = (botId: string, url: string | null) => [
   `orca_bot_id = "${botId}"`, `state_dir = "${DATA}"`, '[api]', 'listen = "127.0.0.1:7790"', '[webhook]',
@@ -33,7 +33,7 @@ afterEach(async () => {
   stop = undefined
 })
 
-async function scene({ mode = 'service', running = true, hookUrl = `https://connector.orca.dev/hooks/${HOOK}/key`, record, botId = BOT.id }: Options = {}) {
+async function scene({ mode = 'service', running = true, hookUrl = `https://connector.orca.dev/hooks/${HOOK}/key`, record, botId = BOT.id, others }: Options = {}) {
   const relay = fakeRelay(relayInfo([telegram()]))
   relay.info.webhook = { ...relay.info.webhook, configured: !!hookUrl, orcaHookId: hookUrl?.includes(HOOK) ? HOOK : null }
   const sys = fakeSys(relay.fetch)
@@ -67,7 +67,7 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
   sys.run = async (program, args, timeout, env) => {
     if (program === CLI) {
       if (args[1] === 'show') {
-        return orca.hooks.some((h) => h.hookId === args[3]) ? answer({ hook: { hookId: args[3] } })
+        return orca.hooks.some((h) => h.hookId === args[3]) ? answer({ hook: { hookId: args[3], botId: orca.hooks.find((h) => h.hookId === args[3])?.botId } })
           : { code: 1, stdout: '{"ok":false,"error":{"code":"runtime_error","message":"webhook_not_found"}}', stderr: '' }
       }
       if (args[0] === 'webhooks') return orca.listFails ? refuse : answer({ hooks: orca.hooks.filter((h) => h.botId === args[3]) })
@@ -120,7 +120,7 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
   main.deps.localWaitMs = 1000
   main.deps.restartWait = { firstDelayMs: 0, stepMs: 1, totalMs: 200 }
   main.deps.statusEveryMs = 0
-  const managed = { [BOT.id]: { instance: INSTANCE, configFile: CONFIG, port: 7790, mode, stopped: !running || mode === 'orca', ...record } }
+  const managed = { [BOT.id]: { instance: INSTANCE, configFile: CONFIG, port: 7790, mode, stopped: !running || mode === 'orca', ...record }, ...others }
   const host = mockHost({
     storage: { managed },
     results: {
@@ -386,7 +386,7 @@ test('a webhook another relay uses stays, also when the relay being removed is s
       s.relay.info.webhook.orcaHookId = HOOK
       use(s)
       const view = await s.run(running ? { expectedHookId: HOOK } : {})
-      assert.match(view.notice ?? '', /another relay on this computer/i, name)
+      assert.match(view.notice ?? '', /^The relay (of|in the folder|at) \S+ on this computer (uses|may use) the same webhook/, name)
       assert.ok(s.bound(), name)
       s.gone()
       await stop?.()
@@ -545,12 +545,13 @@ test('the saved webhook can be cleared when Orca has it no more', async () => {
 test('a webhook that is not only this relay’s is cleared here and left in Orca, and the panel says why', async () => {
   const other = '/home/u/.config/orca-relay/bots/other/relay.toml'
   const cases: [(s: Scene) => void, RegExp][] = [
-    [(s) => void s.sys.files.set(other, toml('other-bot', `https://connector.orca.dev/hooks/${HOOK}/key`)), /Another relay on this computer/],
-    [(s) => void (s.orca.hooks[0].botId = 'other-bot'), /another bot|could not be identified/],
+    [(s) => void s.sys.files.set(other, `bot_name = "Ada"\n${toml('other-bot', `https://connector.orca.dev/hooks/${HOOK}/key`)}`), /^The relay of Ada on this computer uses the same webhook/],
+    [(s) => void s.sys.files.set(other, `bot_name = "Ada"\n[webhook\nurl = "https://connector.orca.dev/hooks/${HOOK}/key"`), /^The relay in the folder other on this computer may use the same webhook/],
+    [(s) => void (s.orca.hooks[0].botId = 'other-bot'), /^The webhook belongs to the bot Ada,/],
     [(s) => void (s.orca.hooks[0].deletesAutomation = false), /not only for this webhook/]
   ]
   for (const [change, why] of cases) {
-    const s = await scene()
+    const s = await scene({ others: { 'other-bot': { instance: 'ada', configFile: '/home/u/.config/orca-relay/bots/ada/relay.toml', port: 7795, mode: 'orca', stopped: true, botName: 'Ada' } } })
     change(s)
     const v = await clearHook(s)
     assert.ok(!v.deleted)

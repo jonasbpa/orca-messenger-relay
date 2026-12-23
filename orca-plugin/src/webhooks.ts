@@ -118,6 +118,16 @@ function orcaHookId(address: string): string | null {
   }
 }
 
+/** The bot name a relay.toml gives, if it can be read. */
+export function botNameOfConfig(toml: string): string | null {
+  try {
+    const name = parseToml(toml).bot_name
+    return typeof name === 'string' && name.trim() ? name.trim() : null
+  } catch {
+    return null
+  }
+}
+
 export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
 
 /** The webhook a relay.toml names, for a relay that is not running to say; null: it cannot be read. */
@@ -140,7 +150,7 @@ export function webhookOfConfig(toml: string): BoundWebhook | null {
  * whether it still has it.
  */
 export async function boundAutomation(sys: Sys, botId: string, hookId: string): Promise<
-  { state: 'found'; automationId: string } | { state: 'gone' | 'foreign' | 'shared' | 'unsupported' | 'unconfirmed' }
+  { state: 'found'; automationId: string } | { state: 'foreign'; botId?: string } | { state: 'gone' | 'shared' | 'unsupported' | 'unconfirmed' }
 > {
   const r = await orcaCli(sys, ['webhooks', 'list', '--bot', botId], 20000)
   if (!r.ok) {
@@ -153,7 +163,10 @@ export async function boundAutomation(sys: Sys, botId: string, hookId: string): 
   if (!hook) {
     // The list is this bot's only: Orca is asked for the webhook itself too.
     const shown = await orcaCli(sys, ['webhooks', 'show', '--hook', hookId], 20000)
-    return { state: shown.ok ? JSON.stringify(shown.result ?? null).includes(hookId) ? 'foreign' : 'unconfirmed' : shown.error === 'webhook_not_found' ? 'gone' : 'unconfirmed' }
+    if (!shown.ok) return { state: shown.error === 'webhook_not_found' ? 'gone' : 'unconfirmed' }
+    if (!JSON.stringify(shown.result ?? null).includes(hookId)) return { state: 'unconfirmed' }
+    const answer = shown.result as { botId?: unknown; hook?: { botId?: unknown } }
+    return { state: 'foreign', botId: str(answer.hook?.botId) ?? str(answer.botId) }
   }
   const automationId = deletableAutomation(hook, botId)
   return automationId ? { state: 'found', automationId } : { state: 'shared' }

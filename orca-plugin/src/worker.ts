@@ -59,7 +59,7 @@ import { pathsOf, realSys, relayPaths, type Sys } from './system'
 import { relayHealth, statusItem, type BotRelay } from './status'
 import { listWebhooks } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
-import { deleteAutomation, removalProgram, removeManagedRelay, webhookToDelete } from './removal'
+import { deleteAutomation, removalProgram, removeManagedRelay, webhookToDelete, type OtherConfig } from './removal'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
 
@@ -393,8 +393,9 @@ class Relays {
   }
 
   /** The other relays the panel set up. */
-  private async otherConfigs(botId: string): Promise<string[]> {
-    return Object.entries(await this.managed()).filter(([id]) => id !== botId).map(([, other]) => other.configFile)
+  private async otherConfigs(botId: string): Promise<OtherConfig[]> {
+    return Object.entries(await this.managed()).filter(([id]) => id !== botId)
+      .map(([id, other]) => ({ file: other.configFile, botId: id, bot: other.botName }))
   }
 
   /** The webhook a running relay delivers to, or null: one too old to name it, whose settings do. */

@@ -5,7 +5,7 @@ import { removeRelayTool } from './bot-tools'
 import { comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
 import { RelayError } from './relay'
 import { pathsOf, relayPaths, type Sys } from './system'
-import { boundAutomation, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
+import { botNameOfConfig, boundAutomation, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
 
 export type Removal = {
   sys: Sys
@@ -22,7 +22,7 @@ export type Removal = {
   /** The webhook a running relay says it delivers to, or null when it does not say. */
   webhookOf(relay: Instance): Promise<BoundWebhook | null>
   /** The settings files of the other relays the panel set up. */
-  otherConfigs: string[]
+  otherConfigs: OtherConfig[]
   /** What to do about a missing orca-relay program. */
   installHint: string
   /** Stops the relay when it runs inside Orca. */
@@ -52,7 +52,10 @@ export async function removeFolder(sys: Sys, folder: string, close = 'Close what
   }
 }
 
-const UNIDENTIFIED = 'Its webhook could not be identified, so if it had one, that is still in Orca. Check this bot’s webhooks there.'
+const UNIDENTIFIED = 'The webhook could not be identified, so if it had one, that is still in Orca. Check this bot’s webhooks there.'
+
+/** The settings file of another relay the panel set up, and its bot. */
+export type OtherConfig = { file: string; botId: string; bot?: string }
 
 /** What tells which relays use a webhook: the one asked about, and the others on this computer. */
 export type WebhookUse = {
@@ -63,38 +66,50 @@ export type WebhookUse = {
   /** The other relays running now. */
   others: Instance[]
   /** The settings files of the other relays the panel set up. */
-  otherConfigs: string[]
+  otherConfigs: OtherConfig[]
   /** The webhook a running relay says it delivers to, or null when it does not say. */
   webhookOf(relay: Instance): Promise<BoundWebhook | null>
 }
 
-/** Whether another relay on this computer delivers to the webhook, or may: one that cannot say. */
-async function usedElsewhere(use: WebhookUse, hookId: string): Promise<boolean> {
+/** Another relay on this computer that delivers to the webhook, or (not `sure`) may: it cannot say. */
+async function usedElsewhere(use: WebhookUse, hookId: string): Promise<{ relay: string; sure: boolean } | null> {
   const { sys } = use
-  const { join } = pathsOf(sys)
-  const named = async (file: string): Promise<boolean> => {
+  const { join, basename, dirname } = pathsOf(sys)
+  // "The bot" is what a relay calls a bot nobody named.
+  const relayOf = (bot?: string | null) => bot && bot !== 'The bot' ? `The relay of ${bot.slice(0, 60)}` : null
+  const named = async (file: string, bot?: string): Promise<{ relay: string; sure: boolean } | null> => {
+    const relay = (toml?: string) => relayOf(bot) ?? relayOf(toml && botNameOfConfig(toml)) ?? `The relay in the folder ${basename(dirname(file))}`
     let text: string
     try {
       text = await sys.readText(file)
     } catch (err) {
       // ENOTDIR: a stray file where a relay's folder would be, such as Finder's .DS_Store.
-      return !['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')
+      return ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '') ? null : { relay: relay(), sure: false }
     }
     const hook = webhookOfConfig(text)
-    return hook ? hook.orcaHookId === hookId : text.includes(hookId)
+    return (hook ? hook.orcaHookId === hookId : text.includes(hookId)) ? { relay: relay(text), sure: !!hook } : null
   }
+  let maybe: { relay: string; sure: boolean } | null = null
   for (const other of use.others) {
     const hook = await use.webhookOf(other)
-    if (hook ? hook.orcaHookId === hookId : !other.configFile || (await named(other.configFile))) return true
+    const relay = relayOf(other.botName) ?? `The relay at ${other.url}`
+    const found = hook ? (hook.orcaHookId === hookId ? { relay, sure: true } : null)
+      : other.configFile ? await named(other.configFile, other.botName) : { relay, sure: false }
+    if (found?.sure) return found
+    maybe ??= found
   }
   // Those not running now: the panel's, and any other in the places a relay's settings are kept.
   const { configDir } = relayPaths(sys)
   const bots = join(configDir, 'bots')
-  const files = [...use.otherConfigs, join(configDir, 'relay.toml'), ...(await sys.list(bots)).map((name) => join(bots, name, 'relay.toml'))]
-  for (const file of files) {
-    if ((!use.ownConfig || comparablePath(sys, file) !== comparablePath(sys, use.ownConfig)) && (await named(file))) return true
+  const files: { file: string; bot?: string }[] = [...use.otherConfigs,
+    ...[join(configDir, 'relay.toml'), ...(await sys.list(bots)).map((name) => join(bots, name, 'relay.toml'))].map((file) => ({ file }))]
+  for (const { file, bot } of files) {
+    if (use.ownConfig && comparablePath(sys, file) === comparablePath(sys, use.ownConfig)) continue
+    const found = await named(file, bot)
+    if (found?.sure) return found
+    maybe ??= found
   }
-  return false
+  return maybe
 }
 
 /** The automation that may be deleted with a relay's webhook, or null, with the reason it stays in
@@ -103,18 +118,22 @@ export async function webhookToDelete(use: WebhookUse, hookId: string): Promise<
   const found = await boundAutomation(use.sys, use.botId, hookId)
   const kept = (notice: string | null) => ({ automation: null, notice })
   switch (found.state) {
-    case 'found':
-      return (await usedElsewhere(use, hookId))
-        ? kept('Another relay on this computer uses its webhook, or may use it, so the webhook automation was left in Orca.')
+    case 'found': {
+      const other = await usedElsewhere(use, hookId)
+      return other
+        ? kept(`${other.relay} on this computer ${other.sure ? 'uses' : 'may use'} the same webhook, so the webhook automation was left in Orca.`)
         : { automation: found.automationId, notice: null }
-    case 'foreign':
-      return kept('Its webhook belongs to another bot, so it was left in Orca.')
+    }
+    case 'foreign': {
+      const bot = found.botId && (use.otherConfigs.find((o) => o.botId === found.botId)?.bot ?? use.others.find((o) => o.orcaBotId === found.botId)?.botName)
+      return kept(`The webhook belongs to ${bot ? `the bot ${bot.slice(0, 60)}` : 'another bot'}, so it was left in Orca.`)
+    }
     case 'unconfirmed':
       return kept(UNIDENTIFIED)
     case 'shared':
-      return kept('Its webhook’s automation is not only for this webhook, so it was left in Orca. Manage it there.')
+      return kept('The webhook’s automation is not only for this webhook, so it was left in Orca. Manage it there.')
     case 'unsupported':
-      return kept('This Orca’s command line cannot delete webhooks, so its webhook automation was left in Orca. Delete it there.')
+      return kept('This Orca’s command line cannot delete webhooks, so the webhook automation was left in Orca. Delete it there.')
     default:
       return kept(null)
   }
@@ -190,7 +209,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
       const settled = m.removal?.webhook
       notice = !settled ? UNIDENTIFIED : 'notice' in settled ? settled.notice : null
     } else if (hook.configured && !hookId) {
-      notice = 'Its webhook is not one of this Orca’s, so it was left alone.'
+      notice = 'The webhook is not one of this Orca’s, so it was left alone.'
     } else if (hookId) {
       const use = { sys, botId, ownConfig: m.configFile, others: running.filter((i) => i !== live), otherConfigs: r.otherConfigs, webhookOf: r.webhookOf }
       ;({ automation, notice } = await webhookToDelete(use, hookId).catch((err) => { throw failed('check the webhook automation in Orca', err) }))
