@@ -624,7 +624,10 @@ fn edit_route(connection: &mut Table, platform: &str, edit: &RouteEdit) -> Resul
         .or_insert_with(|| Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
         .as_array_of_tables_mut()
         .ok_or_else(unreadable)?;
-    let is_it = |t: &Table| t.get("id").and_then(Item::as_str).map(str::trim) == Some(id);
+    let is_it = |t: &Table| match t.get("id") {
+        Some(Item::Value(toml_edit::Value::Integer(n))) => n.value().to_string() == *id,
+        other => other.and_then(Item::as_str).map(str::trim) == Some(id),
+    };
     if edit.remove {
         groups.retain(|t| !is_it(t));
         if groups.is_empty() {
@@ -642,6 +645,15 @@ fn edit_route(connection: &mut Table, platform: &str, edit: &RouteEdit) -> Resul
             t.insert("bot", value(bot));
         }
         groups.push(t);
+    }
+    // An edit that says everything leaves nothing of an entry with a mistake: not a second entry of
+    // the group, nor a key that is not known. Otherwise a closed group could not be opened again.
+    if edit.bot.is_some() && edit.read.is_some() && edit.senders.is_some() {
+        let mut kept = false;
+        groups.retain(|t| !is_it(t) || !std::mem::replace(&mut kept, true));
+        let group = groups.iter_mut().find(|t| is_it(t)).expect("present");
+        group.retain(|key, _| matches!(key, "id" | "bot" | "read" | "senders"));
+        put(group, "id", id.as_str().into());
     }
     let group = groups.iter_mut().find(|t| is_it(t)).expect("present");
     if let Some(bot) = &edit.bot {

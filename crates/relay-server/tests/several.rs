@@ -1052,6 +1052,47 @@ async fn a_bot_whose_section_has_a_mistake_keeps_its_files() {
     relay.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_says_everything_opens_a_closed_group() {
+    let group = |more: &str| format!("\n[[connection.group]]\nid = \"-1009\"\n{more}\n");
+    // Listed twice, a key that is not known, a value that is not, a bot that is not there.
+    for mistake in [
+        group("bot = \"nova\"") + &group("bot = \"atlas\""),
+        group("bott = \"nova\""),
+        group("bot = \"nova\"\nread = \"some\""),
+        group("bot = \"comet\""),
+    ] {
+        let at_tg = |t: String| {
+            let at = t.find("[[connection]]").unwrap() + 1;
+            let end = t[at..].find("[[connection]]").map_or(t.len(), |n| n + at);
+            format!("{}{mistake}\n{}", &t[..end], &t[end..])
+        };
+        let relay = relay_with("reopen", at_tg, |_| {}).await;
+        let owner = relay.key("");
+        let of = |view: &Value| {
+            let connectors = view["connectors"].as_array().unwrap().iter();
+            let mut routes = connectors
+                .flat_map(|c| c["routes"].as_array().unwrap().iter().map(|r| (c["id"].clone(), r.clone())));
+            routes.find(|(_, r)| r["id"] == "-1009").unwrap()
+        };
+        let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+        let (connection, before) = of(&view);
+        assert_eq!(before["closed"], true, "{mistake}");
+        let edit = json!({"routes": [{"id": "-1009", "bot": "atlas", "read": "all", "senders": "allowed"}]});
+        let path = format!("PUT /v1/connectors/{}", connection.as_str().unwrap());
+        let (status, body) = relay.call(&owner, None, &path, Some(edit)).await;
+        assert_eq!(status, 200, "{mistake}: {body}");
+        let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+        assert_eq!(
+            of(&view).1,
+            json!({"id": "-1009", "bot": "atlas", "read": "all", "senders": "allowed"}),
+            "{mistake}"
+        );
+        assert_eq!(view["problems"], json!([]), "{mistake}");
+        relay.stop().await;
+    }
+}
+
 /// The starts of a relay that ended unexpectedly three times just now.
 fn crashed(dir: &Path) {
     let now = relay_core::time::now_ms();
