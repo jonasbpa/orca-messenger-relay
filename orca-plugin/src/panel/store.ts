@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { Bot, Connector, ConnectorEdit, ConnectorSetting, Job, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RequestItem, Review, ReviewAnswer, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
+import type { Bot, Connector, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RequestItem, Review, ReviewAnswer, SettingsEdit, TokenCheck, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkChannel,
@@ -22,6 +22,7 @@ import {
   type TabId
 } from './logic'
 import { webhookPrompt } from '../inbox'
+import { plain } from '../plain'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -34,7 +35,8 @@ export type Bridge = {
   prefs?: { get(key: string): Promise<unknown>; set(key: string, value: string): Promise<void> }
 }
 
-export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number }
+/** `stays`: until dismissed, as errors do. */
+export type Toast = { tone: 'success' | 'danger' | 'info'; text: string; at: number; stays?: boolean }
 
 /** How a change that saves by itself is doing. */
 export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
@@ -97,6 +99,10 @@ export type State = {
   invites: Record<string, NewInvite>
   /** The remove-relay confirmation is open. */
   confirmRemove: boolean
+  /** The relay without a bot whose removal is being confirmed, by bot ID. */
+  confirmLeft: string | null
+  /** The step the last attempt failed at and what is left, shown in the confirmation. */
+  removeError: string | null
   /** The confirmation to delete the downloaded programs is open. */
   confirmProgram: boolean
   keepWebhook: boolean
@@ -146,6 +152,8 @@ export function initial(): State {
     asked: false,
     invites: {},
     confirmRemove: false,
+    confirmLeft: null,
+    removeError: null,
     confirmProgram: false,
     keepWebhook: false,
     confirmWebhookId: null,
@@ -160,6 +168,18 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+/** An error of Orca itself, from passing a request or its answer on, in words that say what it means. */
+function refusal(name: string, err: unknown): unknown {
+  const text = message(err)
+  if (/^(input|name|timeoutMs)\b[^:]*: /.test(text)) {
+    return new Error(`Orca refused this request of the panel before it ran, so nothing was changed. This is a fault in the plugin: please report it (${name}, ${text}).`)
+  }
+  if (/answered with a non-JSON value|malformed plugin\.request/.test(text)) {
+    return new Error(`Orca could not pass on the answer, so this may have worked: check what the panel shows now before you try again. This is a fault in the plugin: please report it (${name}).`)
+  }
+  return err
+}
+
 const botKey = (v: View | null) => (v?.focus === 'bot' ? v.bot.id : (v?.focus ?? ''))
 
 export class Store {
@@ -169,7 +189,11 @@ export class Store {
   /** The changes on their way, by `<bot id>:<connector id>`. */
   private saving = new Map<string, Draft>()
 
-  constructor(private bridge: Bridge, private wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))) {}
+  private bridge: Bridge
+
+  constructor(bridge: Bridge, private wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))) {
+    this.bridge = { ...bridge, request: (name, input, options) => bridge.request(name, plain(input), options).catch((err) => { throw refusal(name, err) }) }
+  }
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn)
@@ -415,6 +439,20 @@ export class Store {
       () => this.bridge.request('relay.setMode', { botId: bot.id, mode }, SLOW),
       mode === 'service' ? 'The relay now runs at logon.' : 'The relay now runs inside Orca.'
     )
+  }
+
+  /** Removes the logon service a failed switch left behind. */
+  removeLeftService(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('leftService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'orca' }, SLOW), 'The logon service was removed.')
+  }
+
+  /** Registers the logon service of a relay that runs without one. */
+  registerService(): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) return Promise.resolve(false)
+    return this.act('registerService', () => this.bridge.request('relay.setMode', { botId: bot.id, mode: 'service' }, SLOW), 'The relay starts at logon now.')
   }
 
   // --- Channels -----------------------------------------------------------------------------
@@ -930,30 +968,96 @@ export class Store {
 
   /** Removes the relay the panel set up for this bot (after the owner confirmed). */
   askRemove(): void {
+    this.set({ confirmRemove: true, removeError: null, keepWebhook: false, removeHookId: this.boundHook() })
+  }
+
+  /** The relay's webhook as the confirmation names it; undefined when the relay cannot say (it is
+   *  stopped, or its webhook is not Orca's): the worker then looks it up. */
+  private boundHook(): string | null | undefined {
     const v = this.state.view
     const webhook = v?.focus === 'bot' && v.link ? v.relay?.webhook : undefined
-    const removeHookId = webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
-    this.set({ confirmRemove: true, keepWebhook: false, removeHookId })
+    return webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
   }
 
   async removeRelay(): Promise<boolean> {
     const bot = this.bot
     if (!bot) return false
     const { keepWebhook, removeHookId } = this.state
-    const ok = await this.act(
+    this.set({ removeError: null })
+    let removed = false
+    let notice: string | undefined
+    await this.act(
       'removeRelay',
-      () => this.bridge.request('relay.removeRelay', { botId: bot.id, keepWebhook, expectedHookId: removeHookId }, SLOW),
+      async () => {
+        const next = await this.bridge.request('relay.removeRelay', { botId: bot.id, keepWebhook, expectedHookId: removeHookId }, SLOW) as View & { notice?: string }
+        removed = true
+        notice = next.notice
+        return next
+      },
       `The relay was removed from ${bot.name}.`
     )
-    if (ok && this.bot?.id === bot.id) this.set({ confirmRemove: false, tab: 'home' })
-    return ok
+    if (this.bot?.id !== bot.id) return removed
+    if (removed) {
+      this.set({ confirmRemove: false, tab: 'home' })
+      if (notice) this.set({ toast: { tone: 'info', text: `The relay was removed from ${bot.name}. ${notice}`, at: Date.now(), stays: true } })
+      return true
+    }
+    // The confirmation stays open with the reason, over what the relay looks like now: some steps
+    // may be done, and the next press goes on from there.
+    this.set({ removeError: this.state.toast?.text ?? null, toast: null })
+    await this.refresh()
+    const v = this.state.view
+    if (v?.focus !== 'bot' || v.bot.id !== bot.id) return false
+    // Gone after all, such as when only the answer took too long.
+    this.set(v.link?.mode ? { removeHookId: this.boundHook() } : { confirmRemove: false })
+    return false
+  }
+
+  /** A relay whose bot Orca does not have: no bot has to be selected. */
+  get leftToRemove(): LeftRelay | undefined {
+    return this.state.view?.left?.find((l) => l.botId === this.state.confirmLeft)
+  }
+
+  askRemoveLeft(botId: string): void {
+    this.set({ confirmLeft: botId, removeError: null })
+  }
+
+  async removeLeft(): Promise<boolean> {
+    const relay = this.leftToRemove
+    if (!relay) return false
+    this.set({ removeError: null })
+    let notice: string | undefined
+    let removed = false
+    await this.act('removeLeft', async () => {
+      const next = await this.bridge.request('relay.removeLeft', { botId: relay.botId }, SLOW) as View & { notice?: string }
+      removed = true
+      notice = next.notice
+      return next
+    }, `The relay of ${relay.bot} was removed.`)
+    if (removed) {
+      this.set({ confirmLeft: null, ...(notice ? { toast: { tone: 'info', text: `The relay of ${relay.bot} was removed. ${notice}`, at: Date.now(), stays: true } } : {}) })
+      return true
+    }
+    this.set({ removeError: this.state.toast?.text ?? null, toast: null })
+    await this.refresh()
+    if (!this.leftToRemove) this.set({ confirmLeft: null, toast: this.state.removeError ? { tone: 'danger', text: this.state.removeError, at: Date.now() } : null })
+    return false
   }
 
   async deleteWebhook(): Promise<boolean> {
     const bot = this.bot
     const hookId = this.state.confirmWebhookId
     if (!bot || !hookId) return false
-    const ok = await this.act('deleteWebhook', () => this.bridge.request('relay.deleteWebhook', { botId: bot.id, hookId }, SLOW), 'Webhook automation deleted.')
+    let answer = { deleted: true } as { deleted: boolean; notice?: string }
+    const ok = await this.act('deleteWebhook', async () => {
+      const next = await this.bridge.request('relay.deleteWebhook', { botId: bot.id, hookId }, SLOW) as View & typeof answer
+      answer = next
+      return next
+    }, 'Webhook automation deleted.')
+    if (ok && !answer.deleted) {
+      const text = answer.notice ? `The saved webhook URL was cleared. ${answer.notice}` : 'The webhook was already gone in Orca. The saved URL was cleared.'
+      this.set({ toast: { tone: 'info', text, at: Date.now(), ...(answer.notice ? { stays: true } : {}) } })
+    }
     if (this.bot?.id === bot.id) {
       this.set({ confirmWebhookId: null })
       await this.loadWebhooks()

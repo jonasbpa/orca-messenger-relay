@@ -60,12 +60,13 @@ function draw(): void {
 store.subscribe(draw)
 draw()
 
-// Feedback that is good news goes away by itself; an error stays until dismissed.
+// Feedback that is good news goes away by itself; an error, or one that asks for something, stays
+// until dismissed.
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let timedToast = 0
 store.subscribe(() => {
   const t = store.state.toast
-  if (!t || t.tone === 'danger' || t.at === timedToast) return
+  if (!t || t.tone === 'danger' || t.stays || t.at === timedToast) return
   if (toastTimer) clearTimeout(toastTimer)
   timedToast = t.at
   toastTimer = setTimeout(() => {

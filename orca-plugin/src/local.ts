@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Bot, RelayMode } from './protocol'
 import { olderVersion, RelayError } from './relay'
+import { removeFolder } from './removal'
 import { numericLoopback, pathsOf, relayPaths, type Child, type Sys } from './system'
 
 const REPO = 'jonasbpa/orca-messenger-relay'
@@ -33,7 +34,13 @@ export type Managed = {
   botName?: string
   /** Stopped by the owner (not running is then expected, not a failure). */
   stopped?: boolean
-  /** Service setup was interrupted and must complete before Start can use it. */
+  /** What a removal that stopped halfway already settled (`deleted`: also when there was no webhook). */
+  removal?: { serviceRemoved?: boolean; webhook?: { deleted: true } | { notice: string } }
+  /** Run inside Orca, with a logon service that a failed switch may have left registered. */
+  serviceLeft?: boolean
+  /** Its bot was deleted in Orca, and removing the relay for that did not finish: why. */
+  cleanupError?: string
+  /** The logon service is not registered, or with a program that is gone: Start registers it. */
   needsServiceInstall?: boolean
 }
 
@@ -86,6 +93,41 @@ export async function instances(sys: Sys): Promise<Instance[]> {
   return found
 }
 
+/** The process of a relay with this relay.toml that holds its port without answering, or null. */
+export async function unansweringRelay(sys: Sys, configFile: string): Promise<number | null> {
+  const dir = relayPaths(sys).discoveryDir
+  for (const name of await sys.list(dir)) {
+    if (!/^relay-\d+\.json$/.test(name)) continue
+    try {
+      const v = JSON.parse(await sys.readDiscovery(pathsOf(sys).join(dir, name))) as Record<string, unknown>
+      if (typeof v.configFile !== 'string' || comparablePath(sys, v.configFile) !== comparablePath(sys, configFile)) continue
+      // A file left by a crash names a process that no longer listens.
+      if (typeof v.pid === 'number' && v.pid > 0 && (await sys.ownsListener(new URL(String(v.url)), v.pid))) return v.pid
+    } catch {
+      // Not a discovery file.
+    }
+  }
+  return null
+}
+
+/** Deletes what a relay that was ended without its normal stop leaves for others to find it by. */
+export async function clearDiscovery(sys: Sys, configFile: string): Promise<void> {
+  const dir = relayPaths(sys).discoveryDir
+  for (const name of await sys.list(dir)) {
+    if (!/^relay-\d+\.json$/.test(name)) continue
+    const file = pathsOf(sys).join(dir, name)
+    let v: Record<string, unknown>
+    try {
+      v = JSON.parse(await sys.readDiscovery(file)) as Record<string, unknown>
+      if (typeof v.configFile !== 'string' || comparablePath(sys, v.configFile) !== comparablePath(sys, configFile)) continue
+      if (typeof v.pid === 'number' && v.pid > 0 && (await sys.ownsListener(new URL(String(v.url)), v.pid))) continue
+    } catch {
+      continue
+    }
+    await sys.remove(file)
+  }
+}
+
 /**
  * The orca-relay version a program reports (`orca-relay paths`), or null for one too old to
  * have it: the plugin needs the discovery file, named services and `init --orca-bot-id`.
@@ -119,7 +161,7 @@ export async function findBinary(sys: Sys): Promise<string | null> {
   for (const version of (await sys.list(releases)).filter((name) => /^\d+\.\d+\.\d+$/.test(name))
     .sort((a, b) => olderVersion(a, b) ? 1 : olderVersion(b, a) ? -1 : 0)) {
     const folder = join(releases, version)
-    if (await sys.exists(join(folder, exe(sys, 'whatsmeow-connector')))) {
+    if (await findRelease(sys, folder)) {
       candidates.push(join(folder, exe(sys, 'orca-relay')))
     }
   }
@@ -135,6 +177,12 @@ export async function findBinary(sys: Sys): Promise<string | null> {
     if (await binaryVersion(sys, c)) return c
   }
   return candidates[0] ?? null
+}
+
+/** Whether the program a relay is pinned to is still on disk (its folder is listed: nothing is read). */
+export async function programThere(sys: Sys, program: string): Promise<boolean> {
+  const { basename, dirname } = pathsOf(sys)
+  return (await sys.list(dirname(program))).includes(basename(program))
 }
 
 /** The release archive's target for this machine, or null when there is none. */
@@ -228,11 +276,19 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   const parent = join(relayPaths(sys).binDir, 'releases')
   const bin = join(parent, version)
   const program = join(bin, exe(sys, 'orca-relay'))
-  if (!(await sys.exists(program))) {
+  if (!(await findRelease(sys, bin))) {
     const staged = await stageRelease(sys, archive, parent)
     const folder = pathsOf(sys).dirname(staged)
     try {
-      await sys.rename(folder, bin)
+      const there = await sys.list(bin)
+      if (there.length === 0) {
+        await sys.rename(folder, bin)
+      } else {
+        // Some of it is still there, perhaps running: only what is missing is put next to it.
+        for (const name of ['whatsmeow-connector', 'orca-relay'].map((n) => exe(sys, n))) {
+          if (!there.includes(name)) await sys.rename(join(folder, name), join(bin, name))
+        }
+      }
     } finally {
       await sys.remove(folder)
     }
@@ -240,6 +296,12 @@ export async function installBinary(sys: Sys, version: string): Promise<string> 
   if (sys.platform === 'win32') await editUserPath(sys, bin)
   else await linkIntoLocalBin(sys, program)
   return program
+}
+
+/** Whether a release folder holds both programs. */
+async function findRelease(sys: Sys, folder: string): Promise<boolean> {
+  const files = await sys.list(folder)
+  return ['whatsmeow-connector', 'orca-relay'].every((name) => files.includes(exe(sys, name)))
 }
 
 async function unpackBinary(sys: Sys, archive: Archive, bin: string): Promise<string> {
@@ -354,18 +416,34 @@ export async function ownPrograms(sys: Sys): Promise<{ folder: string; path: str
   }
 }
 
-/** Undoes Install: the PATH entry or link, when it is ours, then the program folder. */
+/**
+ * Undoes Install: the program folder first, then the PATH entry or link, when it is ours. Until the
+ * programs are gone nothing else changes, and doing it again goes on from there.
+ */
 export async function removePrograms(sys: Sys): Promise<void> {
   const { folder } = await ownPrograms(sys)
-  if (sys.platform === 'win32') await editUserPath(sys, null)
-  else if (await linkIsOurs(sys)) await sys.remove(localLink(sys))
-  await sys.remove(folder)
+  const linked = sys.platform !== 'win32' && (await linkIsOurs(sys))
+  try {
+    await removeFolder(sys, folder,
+      'Close the open chats of your bots, which run orca-relay as their tool, and any relay you started yourself.')
+  } catch (err) {
+    throw new RelayError(`Could not remove orca-relay: ${err instanceof Error ? err.message : String(err)} ` +
+      `Then press Remove orca-relay again to finish. ${sys.platform === 'win32' ? 'Your PATH' : 'The link to it'} was not changed yet.`, 'conflict')
+  }
+  try {
+    if (sys.platform === 'win32') await editUserPath(sys, null)
+    else if (linked) await sys.remove(localLink(sys))
+  } catch {
+    throw new RelayError(`The programs are gone, but ${sys.platform === 'win32' ? 'their entry in your user PATH' : `the link ${localLink(sys)}`} ` +
+      'could not be removed. Press Remove orca-relay again to finish.', 'conflict')
+  }
 }
 
 const localLink = (sys: Sys) => pathsOf(sys).join(sys.home, '.local', 'bin', 'orca-relay')
 
 async function linkIsOurs(sys: Sys): Promise<boolean> {
-  const target = await sys.realPath(localLink(sys)).catch(() => '')
+  // A link to a program that is gone has no real path, but still says where it led.
+  const target = await sys.realPath(localLink(sys)).catch(async () => (await sys.run('readlink', [localLink(sys)], 5000)).stdout.trim())
   const bin = await sys.realPath(relayPaths(sys).binDir).catch(() => relayPaths(sys).binDir)
   return target.startsWith(pathsOf(sys).join(bin, '/'))
 }
@@ -394,7 +472,8 @@ async function editUserPath(sys: Sys, dir: string | null): Promise<void> {
   const script = dir === null
     ? `${read}if ($p) { ${keep}${write('$keep')} }`
     : `${read}$d = ${literal(dir)}; if (-not (($p -split ';') -contains $d)) { ${keep}${write('($keep + $d)')} }`
-  await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
+  const r = await sys.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 30000)
+  if (r.code !== 0 && dir === null) throw new RelayError('Could not change the user PATH.')
 }
 
 /** A service instance name for a bot: lowercase letters, digits and -. */
@@ -439,19 +518,19 @@ async function configOwner(sys: Sys, bin: string, configFile: string) {
   const r = await sys.run(bin, ['--config', configFile, '--no-env-file', 'config', 'check'], 10000, managedEnv(sys))
   if (r.code !== 0) return null
   try {
-    return JSON.parse(r.stdout) as { orcaBotId?: string; stateDir?: string; api?: { listen?: string } }
+    return JSON.parse(r.stdout) as { orcaBotId?: string; stateDir?: string; api?: { listen?: string }; webhook?: { url?: string | null } }
   } catch {
     return null
   }
 }
 
-const comparablePath = (sys: Sys, path: string) => {
+export const comparablePath = (sys: Sys, path: string) => {
   const plain = pathsOf(sys).normalize(path).replace(/^\\\\\?\\/, '')
   return sys.platform === 'win32' ? plain.toLowerCase() : plain
 }
 
-/** Legacy records keep their original config, state, port, and service registration. */
-export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m: Managed): Promise<void> {
+/** The two folders of a relay the panel made, where they belong and not redirected elsewhere. */
+async function managedFolders(sys: Sys, m: Managed, hasConfig = true): Promise<{ state: string }> {
   const { join } = pathsOf(sys)
   const { configDir, dataDir } = relayPaths(sys)
   const expectedConfig = join(configDir, 'bots', m.instance, 'relay.toml')
@@ -463,10 +542,38 @@ export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m
   const resolvedState = await sys.realPath(expectedState).catch(() => null)
   const configRoot = await sys.realPath(configDir).catch(() => configDir)
   const stateRoot = await sys.realPath(dataDir).catch(() => dataDir)
-  if (comparablePath(sys, resolvedConfig) !== comparablePath(sys, join(configRoot, 'bots', m.instance, 'relay.toml')) ||
+  // Without its relay.toml (a removal that stopped halfway) the folder itself is checked.
+  const found = hasConfig ? resolvedConfig
+    : join(await sys.realPath(join(configDir, 'bots', m.instance)).catch(() => join(configRoot, 'bots', m.instance)), 'relay.toml')
+  if (comparablePath(sys, found) !== comparablePath(sys, join(configRoot, 'bots', m.instance, 'relay.toml')) ||
       (resolvedState && comparablePath(sys, resolvedState) !== comparablePath(sys, join(stateRoot, 'bots', m.instance)))) {
     throw new RelayError('The managed relay folders have been redirected.', 'conflict')
   }
+  return { state: expectedState }
+}
+
+/**
+ * That a relay about to be removed is this bot's. Its relay.toml says so (`text`; null: it is
+ * gone, and then no relay can be using the folder), also when the program is gone or cannot load
+ * the file. Answers what the program says of the file, or null when it cannot say.
+ */
+export async function managedRelayOwner(sys: Sys, bin: string | null, botId: string, m: Managed, text: string | null): ReturnType<typeof configOwner> {
+  const { state } = await managedFolders(sys, m, text !== null)
+  if (text === null) return null
+  const loaded = bin ? await configOwner(sys, bin, m.configFile) : null
+  const config = loaded ?? {
+    orcaBotId: /^\s*orca_bot_id\s*=\s*["']([^"'\\]+)["']/m.exec(text.split(/^\s*\[/m)[0])?.[1], stateDir: state
+  }
+  if (config.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
+      comparablePath(sys, config.stateDir) !== comparablePath(sys, state)) {
+    throw new RelayError('Could not verify that this managed relay belongs to the selected bot.', 'conflict')
+  }
+  return loaded
+}
+
+/** Legacy records keep their original config, state, port, and service registration. */
+export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m: Managed): Promise<void> {
+  const { state: expectedState } = await managedFolders(sys, m)
   const config = await configOwner(sys, bin, m.configFile)
   if (config?.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
       comparablePath(sys, config.stateDir) !== comparablePath(sys, expectedState) ||
@@ -518,6 +625,8 @@ export async function createRelay(sys: Sys, bin: string, bot: Bot, botHome: stri
 }
 
 export async function installService(sys: Sys, bin: string, m: Managed): Promise<void> {
+  // One registered before goes first: launchd refuses to load a service that it still has.
+  await uninstallService(sys, bin, m).catch(() => undefined)
   await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'install'], 'Installing the service')
   await relay(sys, bin, [...withConfig(m), 'service', '--instance', m.instance, 'start'], 'Starting the service')
 }
@@ -625,6 +734,19 @@ export class Supervisor {
     entry.child.closeInput()
     const done = await Promise.race([exited, this.sys.sleep(graceMs).then(() => false)])
     if (!done) entry.child.kill()
+    if (this.children.get(botId) === entry) this.children.delete(botId)
+    this.onChange()
+  }
+
+  /** Ends one relay at once: nothing it still holds is sent anywhere. */
+  async end(botId: string): Promise<void> {
+    this.retrying.delete(botId)
+    const entry = this.children.get(botId)
+    if (!entry) return
+    entry.stopping = true
+    const exited = new Promise<void>((resolve) => entry.child.onExit(() => resolve()))
+    await entry.child.killTree()
+    await Promise.race([exited, this.sys.sleep(5000)])
     if (this.children.get(botId) === entry) this.children.delete(botId)
     this.onChange()
   }

@@ -19,6 +19,8 @@ test('the status bar counts relays and names each bot', () => {
     ['Orion: relay not starting', 'Charles: `whatsapp`, `telegram` have issues', 'Siano: `whatsapp` has issues', 'Lume: stopped', 'Nemo: healthy'].join(' · ')
   )
   assert.deepEqual(statusItem([{ bot: 'Lume', state: 'stopped' }]), { text: 'No relay running · 1 stopped', tone: 'warning', tooltip: 'Lume: stopped' })
+  assert.deepEqual(statusItem([{ bot: 'Lume', state: 'no bot' }, { bot: 'Mira', state: 'healthy' }]),
+    { text: '1 relay running · 1 without a bot', tone: 'warning', tooltip: 'Lume: not in Orca any more, its relay is left · Mira: healthy' })
   assert.equal(statusItem([{ bot: 'A', state: 'not answering' }]).tooltip, 'A: relay not answering')
 })
 

@@ -3,6 +3,7 @@
 // webhook itself, from the prompt the owner pastes into its chat (see inbox.ts).
 import type { WebhookHook, WebhookInfo } from './protocol'
 import { pathsOf, type Sys } from './system'
+import { isTable, parseToml } from './toml'
 
 /**
  * The worker's own runtime variables: a CLI started with them runs as that runtime (Node or Bun)
@@ -48,7 +49,7 @@ function failure(r: { code: number | null; stdout: string; stderr: string }): st
   return lines.slice(-2).join(' ').slice(0, 300) || `Orca's CLI ended with code ${r.code}.`
 }
 
-export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> {
+export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutation = false): Promise<{ ok: true; result: unknown } | { ok: false; error: string; unsupported?: boolean }> {
   const env = cliEnv(sys)
   let last: string | null = null
   for (const program of await cliPrograms(sys)) {
@@ -60,14 +61,16 @@ export async function orcaCli(sys: Sys, args: string[], timeoutMs: number, mutat
     try {
       const out = JSON.parse(r.stdout) as { ok?: boolean; result?: unknown; error?: { message?: string } }
       if (out.ok) return { ok: true, result: out.result }
-      return { ok: false, error: out.error?.message ?? 'Orca refused.' }
+      const said = out.error?.message ?? 'Orca refused.'
+      const error = said === 'webhooks_unavailable' ? 'Orca cannot reach its webhook service right now.' : said
+      return { ok: false, error, ...(error.startsWith('Unknown command') ? { unsupported: true } : {}) }
     } catch {
       // Not Orca's answer: try the next program, and say what this one printed if none works.
       last = failure(r)
       if (mutation) return { ok: false, error: 'Orca did not confirm the change.' }
     }
   }
-  return { ok: false, error: last ?? "Orca's command line (orca) was not found." }
+  return last ? { ok: false, error: last } : { ok: false, error: "Orca's command line (orca) was not found.", unsupported: true }
 }
 
 function str(v: unknown): string | undefined {
@@ -97,6 +100,23 @@ export async function listWebhooks(sys: Sys, botId: string): Promise<WebhookInfo
   return { available: true, hooks: shown, error: null }
 }
 
+/**
+ * The names of this bot's webhook automations. Without Orca's webhook service (such as signed out of
+ * Orca Cloud) its list of automations still has them; `error` is set when neither could say.
+ */
+export async function namedWebhooks(sys: Sys, botId: string): Promise<{ names: string[]; error: string | null }> {
+  const listed = await listWebhooks(sys, botId)
+  if (listed.available) return { names: listed.hooks.map((h) => h.automation ?? h.id).filter(Boolean), error: null }
+  const r = await orcaCli(sys, ['automations', 'list'], 20000)
+  const all = r.ok ? (r.result as { automations?: unknown } | null)?.automations : null
+  const names = (Array.isArray(all) ? all as Record<string, unknown>[] : []).flatMap((a) => {
+    const mine = (a?.bot as { botId?: unknown } | null | undefined)?.botId === botId
+    const hook = Array.isArray(a?.on) && (a.on as { source?: unknown }[]).some((on) => on?.source === 'webhook')
+    return mine && hook ? [str(a.name) ?? 'without a name'] : []
+  })
+  return { names, error: names.length ? null : listed.error }
+}
+
 function deletableAutomation(hook: Record<string, unknown>, botId: string): string | undefined {
   const id = str(hook.automationId)
   return hook.botId === botId && hook.deletesAutomation === true && id && /^[A-Za-z0-9][\w-]*$/.test(id)
@@ -104,17 +124,91 @@ function deletableAutomation(hook: Record<string, unknown>, botId: string): stri
     : undefined
 }
 
-/** Rechecks the exact bot, hook and dedicated automation before using Orca's public CLI. */
-export async function deleteWebhook(sys: Sys, botId: string, hookId: string, checkBinding: () => Promise<void>): Promise<void> {
-  const { r, hooks } = await hooksForBot(sys, botId)
-  if (!r.ok) throw new Error('Could not verify this bot’s Orca webhook. Refresh and try again.')
-  const matches = hooks.filter((h) => h.hookId === hookId)
-  if (matches.length !== 1) throw new Error('The webhook changed in Orca. Refresh and try again.')
-  const automationId = deletableAutomation(matches[0], botId)
-  if (!automationId) {
-    throw new Error('This webhook’s automation cannot be safely deleted here. Manage it in Orca.')
+/** The public ID in a webhook URL Orca copied (/hooks/<public hook ID>/<private key>), as the relay reads it. */
+function orcaHookId(address: string): string | null {
+  try {
+    const url = new URL(address)
+    const [root, hooks, id, key, ...more] = url.pathname.split('/')
+    return url.protocol === 'https:' && url.hostname === 'connector.orca.dev' && !url.port && !url.username && !url.password &&
+      root === '' && hooks === 'hooks' && /^wh_[A-Za-z0-9]{16}$/.test(id) && key && !more.length ? id : null
+  } catch {
+    return null
   }
-  await checkBinding()
+}
+
+/** The bot name a relay.toml gives, if it can be read. */
+export function botNameOfConfig(toml: string): string | null {
+  try {
+    const name = parseToml(toml).bot_name
+    return typeof name === 'string' && name.trim() ? name.trim() : null
+  } catch {
+    return null
+  }
+}
+
+export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
+
+/** Whether this is a settings file of another format than `relay.toml` has today, such as one for
+ *  several bots: where that keeps a webhook is not known here. */
+function unknownFormat(toml: string): boolean {
+  try {
+    const settings = parseToml(toml)
+    return ['version', 'bot', 'connection'].some((key) => key in settings)
+  } catch {
+    // Not readable as TOML at all: maybe only by this small parser.
+    return /^\s*(version\s*=|\[\[?\s*(bot|connection)\b)/m.test(toml)
+  }
+}
+
+/** Whether a settings file that does not name this webhook may still use it. */
+export function mayUseWebhook(toml: string, hookId: string): boolean {
+  return toml.includes(hookId) || unknownFormat(toml)
+}
+
+/** The webhook a relay.toml names, for a relay that is not running to say; null: it cannot be read. */
+export function webhookOfConfig(toml: string): BoundWebhook | null {
+  if (unknownFormat(toml)) return null
+  try {
+    const { webhook } = parseToml(toml)
+    if (webhook !== undefined && !isTable(webhook)) return null
+    const url = webhook?.url
+    if (url === undefined) return { configured: false, orcaHookId: null }
+    return typeof url === 'string' ? { configured: true, orcaHookId: orcaHookId(url) } : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The automation Orca deletes along with this bot's webhook. `gone`: Orca has no such webhook;
+ * `foreign`: it is another bot's; `shared`: the automation is not only for this webhook;
+ * `unsupported`: this Orca has no CLI for it; `unconfirmed`: not this bot's, and Orca did not say
+ * whether it still has it.
+ */
+export async function boundAutomation(sys: Sys, botId: string, hookId: string): Promise<
+  { state: 'found'; automationId: string } | { state: 'foreign'; botId?: string } | { state: 'gone' | 'shared' | 'unsupported' | 'unconfirmed' }
+> {
+  const r = await orcaCli(sys, ['webhooks', 'list', '--bot', botId], 20000)
+  if (!r.ok) {
+    if (r.unsupported) return { state: 'unsupported' }
+    throw new Error(r.error)
+  }
+  const hooks = (r.result as { hooks?: unknown } | null)?.hooks
+  if (!Array.isArray(hooks)) throw new Error('Orca did not list this bot’s webhooks.')
+  const hook = (hooks as Record<string, unknown>[]).find((h) => h.hookId === hookId)
+  if (!hook) {
+    // The list is this bot's only: Orca is asked for the webhook itself too.
+    const shown = await orcaCli(sys, ['webhooks', 'show', '--hook', hookId], 20000)
+    if (!shown.ok) return { state: shown.error === 'webhook_not_found' ? 'gone' : 'unconfirmed' }
+    if (!JSON.stringify(shown.result ?? null).includes(hookId)) return { state: 'unconfirmed' }
+    const answer = shown.result as { botId?: unknown; hook?: { botId?: unknown } }
+    return { state: 'foreign', botId: str(answer.hook?.botId) ?? str(answer.botId) }
+  }
+  const automationId = deletableAutomation(hook, botId)
+  return automationId ? { state: 'found', automationId } : { state: 'shared' }
+}
+
+export async function removeAutomation(sys: Sys, automationId: string): Promise<void> {
   const removed = await orcaCli(sys, ['automations', 'remove', '--id', automationId], 20000, true)
-  if (!removed.ok) throw new Error('Orca did not confirm deletion. Refresh the webhook status before retrying.')
+  if (!removed.ok) throw new Error(removed.error)
 }

@@ -43,7 +43,10 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
     },
     readText: async (p) => {
       const v = sys.files.get(norm(p))
-      if (v === undefined) throw Object.assign(new Error(`ENOENT ${p}`), { code: 'ENOENT' })
+      if (v === undefined) {
+        const code = [...sys.files.keys()].some((file) => norm(p).startsWith(`${file}/`)) ? 'ENOTDIR' : 'ENOENT'
+        throw Object.assign(new Error(`${code} ${p}`), { code })
+      }
       return v
     },
     readDiscovery: (p) => sys.readText(p),
@@ -86,6 +89,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
           child.killed = true
           child.exit(null)
         },
+        killTree: async () => child.kill(),
         onExit: (h) => exits.push(h),
         exit: (code) => {
           for (const h of exits.splice(0)) h(code)
@@ -103,6 +107,11 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       sys.files.set(norm(to), `copy of ${from}`)
     },
     rename: async (from, to) => {
+      const file = sys.files.get(norm(from))
+      if (file !== undefined) {
+        sys.files.set(norm(to), file)
+        sys.files.delete(norm(from))
+      }
       const prefix = `${norm(from)}/`
       for (const [path, contents] of [...sys.files]) {
         if (path.startsWith(prefix)) {
