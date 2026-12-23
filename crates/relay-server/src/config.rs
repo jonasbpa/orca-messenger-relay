@@ -1133,6 +1133,10 @@ impl Config {
             for key in ["botName", "orcaBotId", "webhook", "debounce", "allLabel"] {
                 out.as_object_mut().map(|o| o.remove(key));
             }
+            if let Some(api) = out["api"].as_object_mut() {
+                api.remove("token");
+                api.remove("restrictFiles");
+            }
             let bots = central.bots.iter().map(|b| {
                 json!({
                     "id": b.id,

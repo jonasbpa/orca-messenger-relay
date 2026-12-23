@@ -24,6 +24,9 @@ fn report(bot: &BotConfig, several: bool) {
     let who = if several { format!("bot {}: ", bot.id) } else { String::new() };
     match (&bot.webhook.url, &bot.orca_bot_id) {
         (Some(_), _) => {}
+        (None, _) if several => {
+            warn!("{who}no url under [bot.webhook]: its messages wait until there is one.")
+        }
         (None, Some(_)) => {
             warn!(
                 "{who}RELAY_WEBHOOK_URL is not set: messages wait in the outbox for the Orca plugin to hand them over."

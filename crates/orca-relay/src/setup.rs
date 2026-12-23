@@ -100,6 +100,7 @@ pub fn check(global: &Global) -> anyhow::Result<bool> {
     match load(global) {
         Ok(loaded) => {
             match &loaded.file {
+                Some(f) if loaded.config.central.is_some() => eprintln!("configuration: {}", f.display()),
                 Some(f) => eprintln!("configuration: {} (plus RELAY_* variables)", f.display()),
                 None => eprintln!("configuration: RELAY_* variables only (no relay.toml found)"),
             }
