@@ -1,6 +1,7 @@
 // Deleting folders with a program that really runs, on Windows, which does not delete one: a small
 // program of the system, copied to a temporary folder under the relay's name, waits for its input.
-// On other systems a running program can be deleted, so there is nothing to test.
+// Other systems delete a running program like any file, so there these tests do not exist (as skipped
+// they would hide in CI that the tests with a real relay did not run).
 import { spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -10,8 +11,9 @@ import { removePrograms } from './local'
 import { clearMovedPrograms, removeFolder } from './removal'
 import { realSys, relayPaths } from './system'
 
-const onWindows = test as unknown as (name: string, options: { skip: string | false }, fn: () => unknown) => Promise<void>
-const skip = process.platform === 'win32' ? false as const : 'only Windows holds a running program'
+const onWindows = (name: string, fn: () => Promise<void>) => {
+  if (process.platform === 'win32') void test(name, fn)
+}
 
 async function scene() {
   const root = await mkdtemp(join(tmpdir(), 'relay-plugin-held-'))
@@ -57,7 +59,7 @@ async function cleared(sys: ReturnType<typeof realSys>, aside: string): Promise<
   return false
 }
 
-onWindows('a relay’s folder goes while its tool still runs, and the program once that ended', { skip }, async () => {
+onWindows('a relay’s folder goes while its tool still runs, and the program once that ended', async () => {
   const s = await scene()
   try {
     const old = await s.hold(join(s.data, 'programs', '0.3.0-a', 'orca-relay.exe'))
@@ -90,7 +92,7 @@ onWindows('a relay’s folder goes while its tool still runs, and the program on
   }
 })
 
-onWindows('the installed programs go while a bot’s tool runs one, and the PATH after them', { skip }, async () => {
+onWindows('the installed programs go while a bot’s tool runs one, and the PATH after them', async () => {
   const s = await scene()
   try {
     const tool = await s.hold(join(s.binDir, 'releases', '0.4.0', 'orca-relay.exe'))
@@ -107,7 +109,7 @@ onWindows('the installed programs go while a bot’s tool runs one, and the PATH
   }
 })
 
-onWindows('a connector or another program still running there is named, not moved', { skip }, async () => {
+onWindows('a connector or another program still running there is named, not moved', async () => {
   const s = await scene()
   try {
     const connector = await s.hold(join(s.data, 'programs', '0.4.0-b', 'whatsmeow-connector.exe'))
