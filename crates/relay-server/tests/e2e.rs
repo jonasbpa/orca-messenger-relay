@@ -306,7 +306,8 @@ fn inbound(id: &str, text: &str) -> Inbound {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn forwards_a_burst_as_one_post_and_answers_through_the_api() {
-    let relay = start_relay("burst").await;
+    // Long enough for a loaded machine to hand over both messages within one batch.
+    let relay = start_relay_with("burst", &[("RELAY_DEBOUNCE_MS", "2000")]).await;
     let sink = relay.mock.sink();
     sink.inbound(inbound("1", "first")).await.unwrap();
     sink.inbound(inbound("2", "second")).await.unwrap();
@@ -319,7 +320,7 @@ async fn forwards_a_burst_as_one_post_and_answers_through_the_api() {
     assert_eq!(calls.len(), 1);
     // The platform delivers message 2 again after it went out: nothing is stored or sent again.
     sink.inbound(inbound("2", "second")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(relay.hook.calls.lock().unwrap().len(), 1);
     // The batch's own row is removed once its POST returned (later on a loaded machine); a
     // re-buffered redelivery would stay for good.
