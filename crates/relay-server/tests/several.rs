@@ -1110,3 +1110,21 @@ async fn only_the_message_that_was_worked_on_is_given_up() {
     assert!(told.len() == 1 && told[0].0 == "42" && told[0].1.contains("was dropped"), "{told:?}");
     relay.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requested_stop_never_counts_however_long_it_takes() {
+    let mut relay = relay("slow-stop").await;
+    relay.nova.hangs.store(true, Ordering::SeqCst);
+    relay.mocks["tg"].send(message("1", "42", "42", "on its way")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let starts = relay.dir.join("starts.json");
+    assert!(starts.exists());
+    let _ = relay.stop.take().unwrap().send(());
+    eventually(|| !starts.exists()).await;
+    assert!(!relay.done.is_finished(), "it still waits for the webhook");
+    // Whoever asked loses patience.
+    relay.done.abort();
+    let _ = (&mut relay.done).await;
+    assert!(!starts.exists());
+    let _ = std::fs::remove_dir_all(&relay.dir);
+}

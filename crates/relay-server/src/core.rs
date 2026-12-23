@@ -335,7 +335,7 @@ impl Core {
         let held = Arc::new(Held::default());
         if config.central.is_some() && crate::recovery::keeps_crashing(&config.state_dir) {
             error!(
-                "the relay stopped unexpectedly several times: its bots and connections wait to be turned on"
+                "the relay stopped unexpectedly several times: its bots and connections wait to be turned on again, one by one, with `orca-relay turn-on`"
             );
             for c in &config.connectors {
                 held.hold(Kind::Connection, &c.id);

@@ -15,7 +15,7 @@ const WITHIN_MS: i64 = 10 * 60 * 1000;
 const FILE: &str = "starts.json";
 
 /// Why a part does not run after repeated crashes.
-pub(crate) const HELD: &str = "Off because the relay stopped unexpectedly several times. Turn it on again.";
+pub(crate) const HELD: &str = "Off because the relay stopped unexpectedly several times. Turn the parts on again one by one: `orca-relay turn-on` lists them.";
 
 /// The parts that wait for the owner.
 #[derive(Default)]
@@ -69,7 +69,8 @@ pub(crate) fn keeps_crashing(dir: &Path) -> bool {
     unfinished(dir, relay_core::time::now_ms()).len() >= CRASHES
 }
 
-/// Notes a start; [`ended`] takes the note back.
+/// Notes a start; [`ended`] takes the note back, as soon as a stop is asked for: what the relay
+/// still does then may take longer than whoever asked waits before ending it by force.
 pub(crate) fn started(dir: &Path) {
     let now = relay_core::time::now_ms();
     let mut starts = unfinished(dir, now);

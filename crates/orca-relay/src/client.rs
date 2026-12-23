@@ -388,6 +388,13 @@ impl Api {
         Ok((status, res.json().await.unwrap_or(Value::Null)))
     }
 
+    pub async fn delete(&self, path: &str) -> anyhow::Result<(u16, Value)> {
+        let res = self.auth(self.http.delete(format!("{}{path}", self.base))).send().await?;
+        let status = res.status().as_u16();
+        self.explain(status);
+        Ok((status, res.json().await.unwrap_or(Value::Null)))
+    }
+
     async fn post_multipart(
         &self,
         path: &str,
@@ -640,13 +647,67 @@ pub async fn health(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
     Ok(ok)
 }
 
-pub async fn status(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
-    let mut api = Api::resolve_owner(global, &a).await?;
+/// The relay's API as its owner uses it.
+async fn owner_api(global: &Global, a: &ApiArgs) -> anyhow::Result<Api> {
+    let mut api = Api::resolve_owner(global, a).await?;
     if api.from_config
         && let Ok(l) = setup::load(global)
     {
         api.token = l.config.api.admin_token.or(api.token);
     }
+    Ok(api)
+}
+
+#[derive(Args)]
+pub struct TurnOnArgs {
+    /// What to turn on; without it, what is off is listed.
+    #[arg(value_parser = ["bot", "connection"], requires = "id")]
+    pub kind: Option<String>,
+    /// The id of the bot or connection.
+    pub id: Option<String>,
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
+/// The parts that wait for the owner, as `GET /v1/connectors` tells: what each is, and its id.
+fn held_parts(view: &Value) -> Vec<(&'static str, &str)> {
+    let list = |kind: &'static str, key: &str| {
+        let parts = view[key].as_array().into_iter().flatten();
+        parts.filter(|p| p["held"] == true).filter_map(move |p| Some((kind, p["id"].as_str()?)))
+    };
+    list("connection", "connectors").chain(list("bot", "bots")).collect()
+}
+
+/// `orca-relay turn-on`: the way back after the relay held its parts for repeated crashes.
+pub async fn turn_on(global: &Global, a: TurnOnArgs) -> anyhow::Result<bool> {
+    let api = owner_api(global, &a.api).await?;
+    let (Some(kind), Some(id)) = (&a.kind, &a.id) else {
+        let (status, view) = api.get("/v1/connectors", &[]).await?;
+        if status >= 300 {
+            return Ok(report((status, view)));
+        }
+        let parts = held_parts(&view);
+        if parts.is_empty() {
+            println!("nothing waits to be turned on");
+        }
+        for (kind, id) in parts {
+            println!("off: orca-relay turn-on {kind} {id}");
+        }
+        return Ok(true);
+    };
+    let mut url = Url::parse(&api.base)?;
+    let part = if kind == "bot" { "bots" } else { "connectors" };
+    url.path_segments_mut().map_err(|()| anyhow::anyhow!("the relay's address is not usable"))?.extend([
+        "v1",
+        "held",
+        part,
+        id.as_str(),
+    ]);
+    Ok(report(api.delete(url.path()).await?))
+}
+
+pub async fn status(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
+    let api = owner_api(global, &a).await?;
     let (status, body) = api.get("/v1/status", &[]).await?;
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(status < 300)
@@ -666,6 +727,16 @@ mod tests {
     fn body(args: &[&str]) -> Value {
         let t = T::parse_from(std::iter::once("send").chain(args.iter().copied()));
         send_body(&t.send).unwrap()
+    }
+
+    #[test]
+    fn lists_the_parts_that_wait_for_the_owner() {
+        let view = json!({
+            "bots": [{"id": "nova", "held": true}, {"id": "atlas", "held": false}],
+            "connectors": [{"id": "wa", "held": true}, {"id": "tg"}],
+        });
+        assert_eq!(held_parts(&view), [("connection", "wa"), ("bot", "nova")]);
+        assert!(held_parts(&json!({"connectors": [{"id": "telegram"}]})).is_empty(), "a relay for one bot");
     }
 
     #[test]

@@ -379,8 +379,9 @@ None of them restarts the relay, and a connection starts again only when what it
 ### When a part fails
 
 - A mistake in one `[[bot]]` or `[[connection]]` switches off that part and is listed in `problems`. Only a file that cannot be read, or a wrong `[api]`, stops the start. A group of a bot that is off stays that bot's.
-- A bot whose database cannot be opened is off, and its `problem` says why. Messages for it are refused, and the chat is told, at most every 10 minutes.
-- After three starts within 10 minutes that ended without a stop, the relay opens only the API. Its bots and connections are `held` until `DELETE /v1/held/{bots or connectors}/{id}` turns each on.
+- A bot whose database cannot be opened is off, and its `problem` says why. Messages for it are refused, and the chat is told, at most every 10 minutes. On a Telegram connection without another running bot nothing is said: Telegram delivers them again once the bot is back.
+- After three starts within 10 minutes that ended without a stop, the relay opens only the API and its bots and connections are `held`. `orca-relay turn-on` lists them, and `orca-relay turn-on bot <id>` or `orca-relay turn-on connection <id>` turns one on (as `DELETE /v1/held/{bots or connectors}/{id}` does). Turn them on one by one to find the one that breaks the relay. A requested stop never counts, however long it takes and even when the program is ended by force meanwhile.
+- The messages of a bot turned on this way start with new attempts, and their files are worked on one after the other. Only the message being worked on when the relay ends loses an attempt. After three it is dropped, and the chat is told once its connection is up.
 - A damaged `connections.db` (requests, invites, names, how far Telegram was read) is renamed to `connections.db.damaged-<time>` and a new one is made.
 
 ## History
@@ -432,6 +433,7 @@ orca-relay delete --channel telegram --chat 42 --message-id 11
 orca-relay history --channel telegram --chat 42 --limit 50 --before 120 --text
 orca-relay fetch <attachment url> --out downloads
 orca-relay status | doctor | config check | pair <connector> | health
+orca-relay turn-on [bot|connection <id>]         # what is held after repeated crashes (several bots)
 orca-relay init [--listen 127.0.0.1:7781] [--orca-bot-id <id>] [--send-dir <folder>] | token | paths
 orca-relay service [--instance <name>] install|uninstall|start|stop|restart|status   # named: one service per relay
 orca-relay run --exit-with-stdin              # stops when standard input closes (a parent such as the Orca plugin)

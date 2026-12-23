@@ -94,6 +94,23 @@ pub async fn run(
     if core.central() {
         crate::recovery::started(&core.config.state_dir);
     }
+    // From here on a stop is heard, also while the connectors start.
+    let mut stop = core.stream_stop.subscribe();
+    let asked = core.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = shutdown => {}
+            () = asked.stop_requested() => if asked.restart_requested() {
+                info!("restarting with the edited configuration");
+            } else {
+                info!("stop requested through the API");
+            },
+        }
+        if asked.central() {
+            crate::recovery::ended(&asked.config.state_dir);
+        }
+        asked.stream_stop.send_replace(true);
+    });
     let discovery = options.discovery.as_ref().and_then(|dir| {
         let mut address = bound;
         if address.ip().is_unspecified() {
@@ -138,41 +155,29 @@ pub async fn run(
     );
     info!("{summary}");
     let app = router(core.clone());
-    let mut stop = core.stream_stop.subscribe();
-    let asked = core.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            () = shutdown => {}
-            () = asked.stop_requested() => if asked.restart_requested() {
-                info!("restarting with the edited configuration");
-            } else {
-                info!("stop requested through the API");
-            },
-        }
-        asked.stream_stop.send_replace(true);
-    });
     let wait_stop = async move {
         let _ = stop.wait_for(|s| *s).await;
     };
-    match tls {
+    let served = match tls {
         #[cfg(feature = "tls")]
-        Some((cert, key)) => crate::tls::serve(listener, app, &cert, &key, wait_stop).await?,
+        Some((cert, key)) => crate::tls::serve(listener, app, &cert, &key, wait_stop).await,
         #[cfg(not(feature = "tls"))]
         Some(_) => anyhow::bail!("TLS is configured but this build has no `tls` feature"),
-        None => {
-            axum::serve(listener, app.into_make_service_with_connect_info::<crate::api::Peer>())
-                .with_graceful_shutdown(wait_stop)
-                .await?
-        }
+        None => axum::serve(listener, app.into_make_service_with_connect_info::<crate::api::Peer>())
+            .with_graceful_shutdown(wait_stop)
+            .await
+            .map_err(Into::into),
+    };
+    if served.is_err() && core.central() {
+        // An API that cannot be served, with a wrong certificate for example, is no crash.
+        crate::recovery::ended(&core.config.state_dir);
     }
+    served?;
     info!("stopping");
     if let Some(path) = &discovery {
         crate::discovery::remove(path);
     }
     core.shutdown().await;
-    if core.central() {
-        crate::recovery::ended(&core.config.state_dir);
-    }
     Ok(if core.restart_requested() { Exit::Restart } else { Exit::Stopped })
 }
 
