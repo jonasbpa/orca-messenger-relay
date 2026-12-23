@@ -130,8 +130,26 @@ export function botNameOfConfig(toml: string): string | null {
 
 export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
 
+/** Whether this is a settings file of another format than `relay.toml` has today, such as one for
+ *  several bots: where that keeps a webhook is not known here. */
+function unknownFormat(toml: string): boolean {
+  try {
+    const settings = parseToml(toml)
+    return ['version', 'bot', 'connection'].some((key) => key in settings)
+  } catch {
+    // Not readable as TOML at all: maybe only by this small parser.
+    return /^\s*(version\s*=|\[\[?\s*(bot|connection)\b)/m.test(toml)
+  }
+}
+
+/** Whether a settings file that does not name this webhook may still use it. */
+export function mayUseWebhook(toml: string, hookId: string): boolean {
+  return toml.includes(hookId) || unknownFormat(toml)
+}
+
 /** The webhook a relay.toml names, for a relay that is not running to say; null: it cannot be read. */
 export function webhookOfConfig(toml: string): BoundWebhook | null {
+  if (unknownFormat(toml)) return null
   try {
     const { webhook } = parseToml(toml)
     if (webhook !== undefined && !isTable(webhook)) return null

@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { parseToml } from './toml'
-import { webhookOfConfig } from './webhooks'
+import { mayUseWebhook, webhookOfConfig } from './webhooks'
 
 const ID = 'wh_A1b2C3d4E5f6G7h8'
 const URL = `https://connector.orca.dev/hooks/${ID}/invented`
@@ -32,6 +32,18 @@ test('no webhook, one that is not Orca’s, and one that cannot be read are told
   for (const broken of [`[webhook]\nurl = "${URL}`, `[webhook\nurl = "${URL}"`, '[webhook]\nurl = 5', `[webhook]\nurl = "${URL}"\nurl = "${OTHER}"`, `webhook = "${URL}"`]) {
     assert.equal(webhookOfConfig(broken), null, broken)
   }
+})
+
+test('a settings file of a format not known here cannot tell its webhook, and may use any', () => {
+  for (const other of ['version = 2', '[[bot]]\nid = "b"', '[[connection]]\nid = "c"', `version = 2\n[webhook]\nurl = "${OTHER}"`, 'version = 2\nbroken = "']) {
+    assert.equal(webhookOfConfig(other), null, other)
+    assert.ok(mayUseWebhook(other, ID), other)
+  }
+  // The relay.toml of today, with the same words elsewhere.
+  const today = `bot_name = "version"\n[webhook]\nurl = "${OTHER}"\n[[connectors]]\nversion = "1"`
+  assert.equal(webhookOfConfig(today)?.orcaHookId, 'wh_Z9y8X7w6V5u4T3s2')
+  assert.ok(!mayUseWebhook(today, ID))
+  assert.ok(!mayUseWebhook('[webhook\nurl = "x"', ID))
 })
 
 test('an unreadable file is an error that does not repeat its text', () => {

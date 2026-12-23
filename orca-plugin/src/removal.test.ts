@@ -534,6 +534,17 @@ type Scene = Awaited<ReturnType<typeof scene>>
 const clearHook = (s: Scene) => s.worker.request('relay.deleteWebhook', { botId: BOT.id, hookId: HOOK })
 const cleared = (s: Scene) => s.relay.calls.filter((c) => c.method === 'PUT').map((c) => c.body)
 
+test('a settings file of a format not known here may use the webhook, so it stays', async () => {
+  for (const shared of ['version = 2\n', '[[bot]]\nid = "other-bot"\n', '[[connection]]\nchannel = "telegram"\n']) {
+    const s = await scene()
+    s.sys.files.set('/home/u/.config/orca-relay/bots/shared/relay.toml', shared)
+    assert.match((await s.run({ expectedHookId: HOOK })).notice ?? '', /^The relay in the folder shared on this computer may use the same webhook/)
+    assert.ok(s.bound())
+    assert.equal(s.left(), undefined)
+    await stop?.()
+  }
+})
+
 test('the saved webhook can be cleared when Orca has it no more', async () => {
   const s = await scene()
   s.orca.hooks = s.orca.hooks.filter((h) => h.hookId !== HOOK)

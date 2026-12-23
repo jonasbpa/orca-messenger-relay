@@ -5,7 +5,7 @@ import { removeRelayTool } from './bot-tools'
 import { comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
 import { RelayError } from './relay'
 import { pathsOf, relayPaths, type Sys } from './system'
-import { botNameOfConfig, boundAutomation, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
+import { botNameOfConfig, boundAutomation, mayUseWebhook, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
 
 export type Removal = {
   sys: Sys
@@ -87,7 +87,7 @@ async function usedElsewhere(use: WebhookUse, hookId: string): Promise<{ relay: 
       return ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '') ? null : { relay: relay(), sure: false }
     }
     const hook = webhookOfConfig(text)
-    return (hook ? hook.orcaHookId === hookId : text.includes(hookId)) ? { relay: relay(text), sure: !!hook } : null
+    return (hook ? hook.orcaHookId === hookId : mayUseWebhook(text, hookId)) ? { relay: relay(text), sure: !!hook } : null
   }
   let maybe: { relay: string; sure: boolean } | null = null
   for (const other of use.others) {
