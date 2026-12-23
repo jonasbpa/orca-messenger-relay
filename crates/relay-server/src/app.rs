@@ -166,7 +166,7 @@ pub async fn run(
         None => axum::serve(listener, app.into_make_service_with_connect_info::<crate::api::Peer>())
             .with_graceful_shutdown(wait_stop)
             .await
-            .map_err(Into::into),
+            .map_err(anyhow::Error::from),
     };
     if served.is_err() && core.central() {
         // An API that cannot be served, with a wrong certificate for example, is no crash.
