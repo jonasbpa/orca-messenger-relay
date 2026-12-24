@@ -1255,6 +1255,56 @@ async fn messages_wait_while_an_update_is_checked() {
     let _ = std::fs::remove_dir_all(&relay.dir);
 }
 
+/// A relay that checked an update while Atlas was off, and keeps a message for it.
+async fn kept_for_atlas(name: &str) -> Relay {
+    let marker = |dir: &Path| dir.join("checking-update");
+    let off = |t: String| t.replacen("name = \"Atlas\"", "name = 7", 1);
+    let relay = relay_with(name, off, |dir| std::fs::write(marker(dir), "").unwrap()).await;
+    let first = message("w1", WA_CHAT, "15550100100", "for Atlas only");
+    assert!(relay.mocks["wa"].send(first).await.unwrap().accepted);
+    std::fs::remove_file(marker(&relay.dir)).unwrap();
+    // Taken once the check is over.
+    relay.mocks["tg"].send(message("1", "42", "42", "for Nova")).await.unwrap();
+    assert_eq!(relay.nova.wait(1).await[0]["text"], "for Nova");
+    relay
+}
+
+fn edit_file(dir: &Path, edit: impl FnOnce(String) -> String) {
+    let file = dir.join("relay.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, edit(text.replacen("name = 7", "name = \"Atlas\"", 1))).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_that_is_turned_on_gets_what_was_kept_for_it() {
+    let relay = kept_for_atlas("kept-on").await;
+    edit_file(&relay.dir, |t| t);
+    let owner = relay.key("");
+    let body = Some(json!({"quietMs": 50}));
+    assert_eq!(relay.call(&owner, None, "PUT /v1/bots/atlas", body).await.0, 200);
+    assert_eq!(relay.atlas.wait(1).await[0]["text"], "for Atlas only");
+    assert!(!relay.dir.join("arrived-while-checking.jsonl").exists());
+    assert_eq!(relay.nova.calls().len(), 1);
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_kept_for_a_bot_never_goes_to_another() {
+    let (dir, nova, atlas) = kept_for_atlas("kept-given").await.end().await;
+    // The chat is Nova's from now on.
+    edit_file(&dir, |t| {
+        let at = t.find("id = \"wa\"").unwrap();
+        format!("{}{}", &t[..at], t[at..].replacen("bot = \"atlas\"", "bot = \"nova\"", 1))
+    });
+    let relay = run_in(dir, nova, atlas).await;
+    assert_eq!(relay.atlas.wait(1).await[0]["text"], "for Atlas only");
+    let next = message("w2", WA_CHAT, "15550100100", "for Nova now");
+    assert!(relay.mocks["wa"].send(next).await.unwrap().accepted);
+    assert_eq!(relay.nova.wait(2).await[1]["text"], "for Nova now");
+    assert_eq!((relay.nova.calls().len(), relay.atlas.calls().len()), (2, 1));
+    relay.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_that_goes_back_loses_no_message() {
     let marker = |dir: &Path| dir.join("checking-update");
