@@ -256,6 +256,37 @@ impl Store {
         Ok(())
     }
 
+    /// Every key that starts with `prefix`, with its value.
+    pub fn kv_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1")?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Replaces what is stored under some prefixes, all of it or nothing.
+    pub fn replace_kv(&self, prefixes: &[String], rows: &[(String, String)]) -> Result<()> {
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        for prefix in prefixes {
+            tx.execute("DELETE FROM kv WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
+        }
+        for (key, value) in rows {
+            tx.execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)", [key, value])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The version of a database file, without changing or migrating it; `None`: no file.
+    pub fn version_of(path: &Path) -> Result<Option<i64>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Some(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+    }
+
     /// Key-value state of one connector instance.
     pub fn connector_state(&self, instance: &str) -> Arc<dyn StateStore> {
         Arc::new(ConnectorState { store: self.clone(), prefix: format!("connector:{instance}:") })

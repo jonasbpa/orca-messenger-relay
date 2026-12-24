@@ -16,14 +16,24 @@ use relay_store::{Store, StoredPoll, StoredQuestion};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::Global;
-#[cfg(test)]
 use crate::init::write_private;
 
 #[derive(Args)]
 pub struct ImportArgs {
     /// The old relay's data folder (holds its SQLite database).
-    #[arg(long)]
-    pub from_dir: PathBuf,
+    #[arg(long, required_unless_present = "shared")]
+    pub from_dir: Option<PathBuf>,
+    /// Move a relay of this generation that is set up with RELAY_* variables, or with an .env file
+    /// (--env, else ./.env), into this computer's relay for several bots. Stop it first, and
+    /// remove whatever starts it. Its data stays where it is.
+    #[arg(long, conflicts_with_all = ["from_dir", "to", "db", "env_prefix", "legacy_bot_label", "legacy_relay_label", "config_out", "keep_labels", "skip_running_check", "force"])]
+    pub shared: bool,
+    /// With --shared: the bot's id in Orca (the `id` of its bot.json).
+    #[arg(long, requires = "shared")]
+    pub bot: Option<String>,
+    /// With --shared: the bot's name.
+    #[arg(long, requires = "bot")]
+    pub bot_name: Option<String>,
     /// Database file name inside --from-dir (default: relay.db, or the only *.db there).
     #[arg(long)]
     pub db: Option<String>,
@@ -40,8 +50,8 @@ pub struct ImportArgs {
     #[arg(long)]
     pub legacy_relay_label: Option<String>,
     /// New state folder (database, inbox, logs).
-    #[arg(long)]
-    pub to: PathBuf,
+    #[arg(long, required_unless_present = "shared")]
+    pub to: Option<PathBuf>,
     /// Where to write the new relay.toml (default: <to>/relay.toml).
     #[arg(long)]
     pub config_out: Option<PathBuf>,
@@ -661,8 +671,64 @@ async fn old_relay_answers(env: &Env) -> bool {
     )
 }
 
-pub async fn import(a: ImportArgs) -> anyhow::Result<bool> {
-    let db_path = find_db(&a.from_dir, a.db.as_deref())?;
+/// Writes the settings a relay runs with as a relay.toml next to its data, and has the shared
+/// relay take it in from there.
+async fn import_shared(global: &Global, a: &ImportArgs) -> anyhow::Result<bool> {
+    let dir = crate::setup::discovery_dir().ok_or_else(|| anyhow::anyhow!("no user data folder"))?;
+    let shared = crate::mcp::shared(&dir)
+        .ok_or_else(|| anyhow::anyhow!("no relay for several bots is running on this computer: set one up in the Orca panel, or with `orca-relay init --shared`"))?;
+    let http = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+    if !crate::mcp::verify_instance(&http, &shared.owner).await {
+        anyhow::bail!("the shared relay does not answer; start it first");
+    }
+    let global = Global { env_file: a.env.clone().or_else(|| global.env_file.clone()), ..global.clone() };
+    let config = crate::setup::load(&global).map_err(|e| anyhow::anyhow!(e))?.config;
+    if config.central.is_some() {
+        anyhow::bail!("{} is the relay for several bots itself", config.state_dir.display());
+    }
+    let file = config.state_dir.join("imported").join("relay.toml");
+    if file.exists() {
+        std::fs::remove_file(&file)?;
+    }
+    write_private(&file, &relay_server::as_file(&config))?;
+    let mut body = serde_json::json!({"config": std::path::absolute(&file)?});
+    if let Some(id) = &a.bot {
+        body["bot"] =
+            serde_json::json!({"id": id, "name": a.bot_name.as_deref().unwrap_or(&config.bot_name)});
+    }
+    let res = http
+        .post(format!("{}/v1/moves", shared.owner.url))
+        .bearer_auth(&shared.owner.token)
+        .json(&body)
+        .send()
+        .await?;
+    let ok = res.status().is_success();
+    let said: serde_json::Value = res.json().await.unwrap_or_default();
+    if !ok {
+        let _ = std::fs::remove_file(&file);
+        let why = said["error"].as_str().unwrap_or("the shared relay did not take it in");
+        anyhow::bail!("{why}{}", if why.starts_with("bot:") { " (--bot <id>)" } else { "" });
+    }
+    println!(
+        "{} is in the shared relay now. Its data stays in {}.",
+        said["bot"]["name"].as_str().unwrap_or("The bot"),
+        config.state_dir.display()
+    );
+    for note in said["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
+        println!("  {note}");
+    }
+    println!("Do not start the old relay again: its login works in one place only.");
+    Ok(true)
+}
+
+pub async fn import(global: &Global, a: ImportArgs) -> anyhow::Result<bool> {
+    if a.shared {
+        return import_shared(global, &a).await;
+    }
+    let (Some(from_dir), Some(to)) = (a.from_dir.clone(), a.to.clone()) else {
+        anyhow::bail!("give --from-dir and --to, or --shared");
+    };
+    let db_path = find_db(&from_dir, a.db.as_deref())?;
     let mut raw = Env::new();
     if let Some(env_file) = &a.env {
         merge_dotenv(
@@ -678,10 +744,10 @@ pub async fn import(a: ImportArgs) -> anyhow::Result<bool> {
             "something answers on the old relay's port; stop the old relay first (two Telegram pollers would steal each other's updates)"
         );
     }
-    let config_out = a.config_out.clone().unwrap_or_else(|| a.to.join("relay.toml"));
+    let config_out = a.config_out.clone().unwrap_or_else(|| to.join("relay.toml"));
     let plan = Plan {
         source: db_path.clone(),
-        to: a.to.clone(),
+        to,
         config_out: config_out.clone(),
         force: a.force,
         bot_label: a.legacy_bot_label.clone(),

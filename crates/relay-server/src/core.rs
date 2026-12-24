@@ -309,6 +309,8 @@ pub struct Core {
     pub(crate) held: Arc<Held>,
     /// Whether messages wait for an update to be checked (`trial.rs`).
     pub(crate) trial: crate::trial::Trial,
+    /// Old addresses of bots that moved here (`moves.rs`).
+    pub(crate) doors: crate::moves::Doors,
 }
 
 impl Core {
@@ -378,6 +380,7 @@ impl Core {
             problems,
             held,
             trial: crate::trial::Trial::default(),
+            doors: crate::moves::Doors::default(),
         });
         for bot in core.bots.running() {
             bot.attach(&core);

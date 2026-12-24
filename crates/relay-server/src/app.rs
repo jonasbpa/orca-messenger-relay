@@ -73,6 +73,9 @@ pub async fn run(
         None => Store::open(&config.database)?,
     };
     if config.central.is_some() {
+        if crate::moves::settle(&config, &store) {
+            return Ok(Exit::Restart);
+        }
         crate::bots::clear_removed(&config.state_dir);
     }
     for bot in config.bots() {
@@ -137,6 +140,9 @@ pub async fn run(
             }
         }
     });
+    if core.central() {
+        crate::moves::open_doors(&core).await;
+    }
     let trial = core.central() && crate::trial::asked(&core.config.state_dir);
     if trial {
         core.trial.begin();
@@ -199,6 +205,7 @@ pub async fn run(
     if let Some(path) = &discovery {
         crate::discovery::remove(path);
     }
+    crate::moves::close_doors(&core);
     core.shutdown().await;
     Ok(if core.restart_requested() { Exit::Restart } else { Exit::Stopped })
 }

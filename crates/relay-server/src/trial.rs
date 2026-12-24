@@ -40,6 +40,10 @@ impl Trial {
         self.0.send_replace(State::Failed);
     }
 
+    pub fn waiting(&self) -> bool {
+        *self.0.borrow() == State::Waiting
+    }
+
     /// Waits for the decision; whether messages may be taken now.
     pub async fn passed(&self) -> bool {
         self.0.subscribe().wait_for(|s| *s != State::Waiting).await.is_ok_and(|s| *s == State::Passed)

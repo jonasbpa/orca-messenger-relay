@@ -46,6 +46,11 @@ impl SigningKey {
         Ok(Self(key))
     }
 
+    /// The secret as a settings file has it.
+    pub(crate) fn written(&self) -> String {
+        format!("whsec_{}", STANDARD.encode(&self.0))
+    }
+
     /// The `webhook-signature` value for one attempt.
     pub fn sign(&self, id: &str, timestamp: i64, body: &[u8]) -> String {
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0).expect("HMAC takes any key length");

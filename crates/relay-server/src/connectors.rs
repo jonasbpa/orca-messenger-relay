@@ -78,7 +78,7 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    fn slot(&self, id: &str) -> Arc<Slot> {
+    pub(crate) fn slot(&self, id: &str) -> Arc<Slot> {
         match self.slots.lock() {
             Ok(mut s) => s.entry(id.to_string()).or_default().clone(),
             Err(_) => Arc::default(),
@@ -239,12 +239,12 @@ pub(crate) fn build_handle(
     }))
 }
 
-fn account_key(id: &str) -> String {
+pub(crate) fn account_key(id: &str) -> String {
     format!("relay:account:{id}")
 }
 
 /// An account as two connectors for the same platform may both write it.
-fn account_id(platform: &str, account: &str) -> String {
+pub(crate) fn account_id(platform: &str, account: &str) -> String {
     let a = account.trim().trim_start_matches(['@', '+']).to_lowercase();
     let a = a.split(['@', ':']).next().unwrap_or_default();
     format!("{platform}:{a}")

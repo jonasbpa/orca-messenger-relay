@@ -80,6 +80,23 @@ fn describe_shared(core: &Core, url: &str) -> Value {
     })
 }
 
+/// The file of the old address of a bot that moved to a relay for several. Tools of a chat that
+/// was open then read it: it holds that bot's key and nothing else of the relay. `movedTo` tells
+/// newer programs that this is no relay of its own.
+pub(crate) fn describe_door(core: &Core, id: &str, name: &str, key: &str, at: std::net::SocketAddr) -> Value {
+    json!({
+        "version": crate::core::VERSION,
+        "pid": std::process::id(),
+        "url": format!("http://{at}"),
+        "token": key,
+        "bootId": core.boot_id,
+        "botName": name,
+        "orcaBotId": id,
+        "movedTo": SHARED,
+        "startedAt": relay_core::time::iso_ms(relay_core::time::now_ms()),
+    })
+}
+
 impl Core {
     /// Writes the discovery file of this relay and remembers it.
     pub(crate) fn announce_in(&self, dir: &Path, port: u16, url: &str) -> std::io::Result<PathBuf> {
@@ -106,6 +123,7 @@ impl Core {
         if let Err(e) = written {
             tracing::warn!("could not write the discovery file: {e}");
         }
+        crate::moves::announce_doors(self);
     }
 
     /// The folder with the keys of the relays on this computer.

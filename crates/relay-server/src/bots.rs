@@ -329,6 +329,7 @@ impl Core {
     pub(crate) async fn drop_bot(self: &Arc<Self>, id: &str) -> Result<Option<PathBuf>, EditError> {
         let slot = self.bots.get(id);
         crate::manage::remove_bot(&self.config, id)?;
+        crate::moves::forget_bot(self, id);
         let dir = slot.as_ref().and_then(|s| s.config.as_ref()).map(|c| c.state_dir.clone());
         let made_here = dir.as_ref().is_some_and(|d| d.parent() == Some(&self.config.state_dir.join("bots")));
         if let Some(dir) = dir.as_ref().filter(|d| made_here && d.is_dir()) {

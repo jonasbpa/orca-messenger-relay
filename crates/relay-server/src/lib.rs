@@ -18,6 +18,7 @@ pub mod files;
 mod forward;
 pub mod jobs;
 pub mod manage;
+mod moves;
 pub mod outbox;
 pub mod private_file;
 pub mod process;
@@ -29,9 +30,11 @@ pub mod stdio;
 #[cfg(feature = "tls")]
 mod tls;
 pub mod transcriber;
+mod transfer;
 mod trial;
 
 pub use app::{Exit, RunOptions, build, run};
 pub use config::Config;
 pub use core::{ConnectorFactory, Core, LegacyTelegram, VERSION};
 pub use send::SendError;
+pub use transfer::as_file;

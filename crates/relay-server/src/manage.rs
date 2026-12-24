@@ -206,7 +206,7 @@ impl EditError {
     }
 }
 
-fn invalid(m: impl Into<String>) -> EditError {
+pub(crate) fn invalid(m: impl Into<String>) -> EditError {
     EditError::Invalid(m.into())
 }
 
@@ -317,7 +317,7 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn string_array(items: &[String]) -> Array {
+pub(crate) fn string_array(items: &[String]) -> Array {
     let mut a = Array::new();
     for i in items {
         a.push(i.as_str());
@@ -336,7 +336,7 @@ fn section(doc: &DocumentMut) -> &'static str {
 }
 
 /// The `[[<section>]]` entry with this id, if the file has one.
-fn entry<'a>(doc: &'a mut DocumentMut, section: &str, id: &str) -> Option<&'a mut Table> {
+pub(crate) fn entry<'a>(doc: &'a mut DocumentMut, section: &str, id: &str) -> Option<&'a mut Table> {
     doc.get_mut(section)?
         .as_array_of_tables_mut()?
         .iter_mut()
@@ -350,7 +350,7 @@ fn find<'a>(doc: &'a mut DocumentMut, id: &str) -> Option<&'a mut Table> {
 }
 
 /// Sets `key` in a table: an existing key keeps its comments and the spacing around its value.
-fn put(t: &mut dyn toml_edit::TableLike, key: &str, mut v: toml_edit::Value) {
+pub(crate) fn put(t: &mut dyn toml_edit::TableLike, key: &str, mut v: toml_edit::Value) {
     match t.get_mut(key).and_then(Item::as_value_mut) {
         Some(old) => {
             *v.decor_mut() = old.decor().clone();
@@ -364,7 +364,7 @@ fn put(t: &mut dyn toml_edit::TableLike, key: &str, mut v: toml_edit::Value) {
 
 /// Writes one setting into a connector's `settings`, which may be a `[connector.settings]`
 /// table or an inline table.
-fn set_setting(table: &mut Table, key: &str, v: toml_edit::Value) -> Result<(), EditError> {
+pub(crate) fn set_setting(table: &mut Table, key: &str, v: toml_edit::Value) -> Result<(), EditError> {
     let settings = table.entry("settings").or_insert_with(|| {
         let mut t = Table::new();
         t.set_implicit(false);
@@ -709,7 +709,7 @@ fn alias(doc: &DocumentMut, bot: &str, connection: &str) -> Option<String> {
 }
 
 /// Every channel name the file uses.
-fn channel_names(doc: &DocumentMut) -> Vec<String> {
+pub(crate) fn channel_names(doc: &DocumentMut) -> Vec<String> {
     let bots = doc.get("bot").and_then(Item::as_array_of_tables);
     let aliases = bots.into_iter().flatten().filter_map(|t| t.get("channels")?.as_table_like());
     let aliases = aliases.flat_map(|t| t.iter().filter_map(|(_, v)| v.as_str().map(String::from)));
@@ -717,7 +717,7 @@ fn channel_names(doc: &DocumentMut) -> Vec<String> {
 }
 
 /// `name`, or the first of `name-2`, `name-3`… that is free.
-fn free_name(name: &str, taken: &[String]) -> String {
+pub(crate) fn free_name(name: &str, taken: &[String]) -> String {
     let base: String = name.chars().take(36).collect();
     std::iter::once(name.to_string())
         .chain((2..).map(|n| format!("{base}-{n}")))
@@ -727,7 +727,7 @@ fn free_name(name: &str, taken: &[String]) -> String {
 
 /// A bot tells its connections apart by their names. Where this one has the name of another
 /// that one of its bots already has, that bot gets a second name for it.
-fn name_apart(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> {
+pub(crate) fn name_apart(doc: &mut DocumentMut, id: &str) -> Result<(), EditError> {
     let all = named(doc);
     let Some(this) = all.iter().find(|c| c.id == id) else { return Ok(()) };
     let mut bots = this.bots.clone();
@@ -851,7 +851,7 @@ fn write_connector(
 /// The edited file as the relay would load it, with the same checks as at start and the
 /// connector variables the relay runs with. With several bots a mistake switches off only its
 /// part, so an edit that brings one is refused here.
-fn checked(config: &Config, file: &Path, before: &str, next: &str) -> Result<Config, EditError> {
+pub(crate) fn checked(config: &Config, file: &Path, before: &str, next: &str) -> Result<Config, EditError> {
     let parse = |text: &str| config::parse(text, file, &config.managed_env.0, &config.base_dir);
     let parsed = parse(next).map_err(|e| {
         let e = e.strip_prefix("Invalid configuration:").unwrap_or(&e).trim().replace("\n  ", "; ");
@@ -1121,7 +1121,7 @@ pub struct NewBot {
     pub send_dirs: Option<Vec<String>>,
 }
 
-fn central_doc(text: &str) -> Result<DocumentMut, EditError> {
+pub(crate) fn central_doc(text: &str) -> Result<DocumentMut, EditError> {
     let doc: DocumentMut =
         text.parse().map_err(|_| EditError::Conflict("relay.toml could not be read as TOML".into()))?;
     if !several(&doc) {
@@ -1210,7 +1210,7 @@ pub fn remove_bot(config: &Config, id: &str) -> Result<(), EditError> {
     write_bots(config, |text| apply_remove_bot(text, id))
 }
 
-fn write_bots(
+pub(crate) fn write_bots(
     config: &Config,
     update: impl FnOnce(&str) -> Result<String, EditError>,
 ) -> Result<(), EditError> {

@@ -377,7 +377,7 @@ fn main() -> ExitCode {
                 Ok(true)
             }
             Cmd::Service(c) => service::service(&global, c).await,
-            Cmd::Import(a) => import::import(a).await,
+            Cmd::Import(a) => import::import(&global, a).await,
             Cmd::ExportOffset(a) => import::export_offset(&global, a),
             Cmd::Conformance(a) => conformance(a).await,
             Cmd::Schema(a) => schema(a),
@@ -392,7 +392,7 @@ fn main() -> ExitCode {
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
                         "databaseVersion": relay_store::SCHEMA_VERSION,
-                        "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true, "mcpExactBot": true, "severalBots": true },
+                        "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true, "mcpExactBot": true, "severalBots": true, "moves": true },
                         "build": relay_server::core::build_info(false),
                     })
                 );
