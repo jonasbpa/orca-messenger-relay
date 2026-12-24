@@ -617,7 +617,7 @@ impl Core {
     fn keep_for_later(self: &Arc<Self>, handle: &Arc<Handle>, event: Event) {
         use crate::trial::{Kept, What};
         let what = match &event {
-            Event::Inbound { message, .. } => What::Inbound(message.clone()),
+            Event::Inbound { message, .. } => What::Inbound(Box::new(message.clone())),
             Event::Stranger { stranger, .. } => What::Stranger(stranger.clone()),
             Event::Answer { answer, .. } => What::Answer(answer.clone()),
             _ => return,
@@ -659,7 +659,7 @@ impl Core {
                     if slot.is_some_and(|s| s.running().is_none()) {
                         return false;
                     }
-                    if let Err(e) = self.accept(&handle, message.clone()) {
+                    if let Err(e) = self.accept(&handle, (**message).clone()) {
                         warn!("connector {}: a kept message was not taken: {}", kept.connection, e.message);
                     }
                 }

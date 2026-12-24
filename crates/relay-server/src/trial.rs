@@ -38,7 +38,7 @@ pub(crate) struct Kept {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum What {
-    Inbound(Inbound),
+    Inbound(Box<Inbound>),
     Stranger(Stranger),
     Answer(Answer),
 }
