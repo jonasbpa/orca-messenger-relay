@@ -389,6 +389,7 @@ The Orca plugin does this in its Relay tab, and `orca-relay import --shared` doe
 - The relay then waits up to a minute for each connection to come back with the same account. When one does not, everything goes back and the call fails. A move that was interrupted goes back at the next start. One that could not go back completely stays in `moves` with `unfinished`; `DELETE /v1/moves/{id}` tries again, also when the old `relay.toml` is gone by then.
 - The old `relay.toml` is kept as `relay.toml.moved` for the way back. It holds the tokens of the old relay.
 - The relay also answers at the old address, for that bot only, with its old API token. It does so until the move is taken back, the bot leaves the relay, or `DELETE /v1/moves/{id}/old-address` closes it.
+- Each move is written down in `moves/<id>.json` in the data folder, with a copy in `<id>.json.copy` that counts when the first file is damaged. A move of which neither can be read is not listed in `moves`, and the relay leaves its files as they are. The Orca plugin refuses to remove, move or update relays then, until its owner presses **Set aside** in the panel, which moves those files to `moves-set-aside` next to the folder `bots`.
 - For a bot that is here already, only the connections of the second relay move. Messages must not wait in it.
 - A relay that other computers reach (another address than loopback, `public_url`, TLS), one with a newer database, or one whose account is here already does not move.
 

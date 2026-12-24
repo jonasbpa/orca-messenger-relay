@@ -7,6 +7,10 @@
 //! until another bot answers on one of its connections. The plugin stops the old relay before and
 //! starts it after going back; nothing here runs or ends another program.
 //!
+//! Each record has a copy next to it, so that one damaged file does not hide where a login is. When
+//! both are damaged the move is not known here; the plugin, which refuses to remove anything then,
+//! lets the owner set them aside (`orca-plugin/src/moves.ts`).
+//!
 //! Chats that are already open and scripts keep the old address: the relay listens there too,
 //! for that one bot (`Door`).
 
@@ -40,6 +44,8 @@ const END: Duration = Duration::from_secs(45);
 const FOLDER: &str = "moves";
 /// The settings file of the old relay, kept for going back under this name.
 const RETIRED: &str = "moved";
+/// Where the plugin puts records nobody can read, and logins nobody knows the connection of.
+const SET_ASIDE: &str = "moves-set-aside";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,29 +131,54 @@ impl Record {
         let file = self.file(relay_dir);
         let write = || {
             std::fs::create_dir_all(relay_dir.join(FOLDER))?;
-            crate::private_file::replace(&file, &serde_json::to_vec_pretty(self)?)
+            let text = serde_json::to_vec_pretty(self)?;
+            // The copy first: it is never older than the record it stands in for.
+            crate::private_file::replace(&copy_of(&file), &text)?;
+            crate::private_file::replace(&file, &text)
         };
         write().map_err(|e: std::io::Error| conflict(format!("The move could not be written down: {e}")))
     }
 
     fn forget(&self, relay_dir: &Path) {
-        if let Err(e) = std::fs::remove_file(self.file(relay_dir)) {
+        let file = self.file(relay_dir);
+        // The copy first: it says nothing without its record.
+        let gone = match std::fs::remove_file(copy_of(&file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => std::fs::remove_file(&file),
+        };
+        if let Err(e) = gone {
             warn!("the record of a move could not be deleted: {e}");
         }
     }
 }
 
+fn copy_of(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".copy");
+    name.into()
+}
+
+/// A record, when the text is one. The plugin decides the same way (`moveRecord` in its `local.ts`;
+/// both are tested with `tests/move-records.json`).
+fn parse(text: &[u8], id: &str) -> Option<Record> {
+    serde_json::from_slice(text).ok().filter(|r: &Record| r.id == id)
+}
+
+/// Every move, from its record or else from the copy of it.
 fn records(relay_dir: &Path) -> Vec<Record> {
     let Ok(files) = std::fs::read_dir(relay_dir.join(FOLDER)) else { return Vec::new() };
     let mut list: Vec<Record> = files
         .flatten()
-        .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
-        .filter_map(|f| match serde_json::from_slice(&std::fs::read(f.path()).ok()?) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                warn!("{} cannot be read: {e}", f.path().display());
-                None
+        .map(|f| f.path())
+        .filter(|f| f.extension().is_some_and(|e| e == "json"))
+        .filter_map(|file| {
+            let id = file.file_stem()?.to_str()?;
+            let read = |f: &Path| std::fs::read(f).ok().and_then(|text| parse(&text, id));
+            let record = read(&file).or_else(|| read(&copy_of(&file)));
+            if record.is_none() && file.exists() {
+                warn!("{} cannot be read, so what became of that move is not known", file.display());
             }
+            record
         })
         .collect();
     list.sort_by(|a, b| a.id.cmp(&b.id));
@@ -266,7 +297,16 @@ pub(crate) async fn settle(config: &Config, store: &Store) -> bool {
     let Some(file) = &config.file else { return false };
     let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
     let mut changed = false;
-    for mut record in records(&config.state_dir).into_iter().filter(|r| r.stage != Stage::Here) {
+    let all = records(&config.state_dir);
+    for r in &all {
+        // Known by its copy only: written again, so that there are two of it.
+        if !std::fs::read(r.file(&config.state_dir)).is_ok_and(|text| parse(&text, &r.id).is_some())
+            && let Err(e) = r.save(&config.state_dir)
+        {
+            warn!("{}", e.message());
+        }
+    }
+    for mut record in all.into_iter().filter(|r| r.stage != Stage::Here) {
         let back = || -> Result<bool, EditError> {
             let now = std::fs::read_to_string(&file).map_err(|e| conflict(e.to_string()))?;
             let next = transfer::take_out(&now, &record.bot, &record.connections)?;
@@ -747,10 +787,12 @@ pub(crate) fn private(relay_dir: &Path, bot: &str) -> (Vec<PathBuf>, Vec<PathBuf
     (files, data)
 }
 
-/// Whether a file is the settings of a relay that moved. They stay when their bot leaves.
+/// Whether a file is the settings of a relay that moved, or was set aside with a record. They stay
+/// when their bot leaves.
 pub(crate) fn is_retired(file: &Path) -> bool {
-    file.extension().is_some_and(|e| e.eq_ignore_ascii_case(RETIRED))
-        && file.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(".toml"))
+    file.components().any(|c| c.as_os_str().eq_ignore_ascii_case(SET_ASIDE))
+        || file.extension().is_some_and(|e| e.eq_ignore_ascii_case(RETIRED))
+            && file.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(".toml"))
 }
 
 /// Forgets the moves of a bot that leaves the relay for good, and closes its old addresses.
@@ -845,4 +887,19 @@ pub(crate) fn drop_door(core: &Core, id: &str) -> Result<Value, EditError> {
     record.save(&core.config.state_dir)?;
     close_door(core, id);
     Ok(json!({"ok": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_is_read_as_the_plugin_reads_it() {
+        let all: Vec<Value> = serde_json::from_str(include_str!("../tests/move-records.json")).unwrap();
+        assert!(all.len() > 10);
+        for case in all {
+            let text = case["text"].as_str().map_or_else(|| case["record"].to_string(), String::from);
+            assert_eq!(parse(text.as_bytes(), "m1").is_some(), case["readable"] == true, "{}", case["name"]);
+        }
+    }
 }

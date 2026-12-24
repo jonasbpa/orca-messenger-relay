@@ -495,7 +495,8 @@ async fn a_move_the_relay_was_stopped_in_goes_back_at_the_next_start() {
     assert_eq!(relay.call("POST /v1/moves", Some(s.ask())).await.0, 200);
     relay.stop().await;
     // As if the end of the move was never written down.
-    let record = std::fs::read_dir(s.dir.join("shared/data/moves")).unwrap().next().unwrap().unwrap().path();
+    let mut notes = std::fs::read_dir(s.dir.join("shared/data/moves")).unwrap().map(|f| f.unwrap().path());
+    let record = notes.find(|f| f.extension().is_some_and(|e| e == "json")).unwrap();
     let text = std::fs::read_to_string(&record).unwrap();
     std::fs::write(&record, text.replace("\"here\"", "\"going\"")).unwrap();
 
@@ -560,6 +561,35 @@ async fn trying_a_failed_undo_again_keeps_what_the_old_relay_knew() {
     assert_eq!(s.offset("old/data/relay.db", "telegram").as_deref(), Some("77"));
     assert_eq!(s.offset("shared/data/connections.db", "telegram"), None);
     assert!(s.login("old/data/connectors/whatsapp") && s.old.is_file());
+    relay.stop().await;
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_record_hides_no_move() {
+    let s = setup("damaged").await;
+    let relay = run(&s.shared, &s.world, &s.instances).await;
+    assert_eq!(relay.call("POST /v1/moves", Some(s.ask())).await.0, 200);
+    let id = move_id(&relay).await;
+    let folder = s.dir.join("shared/data/moves");
+    let record = folder.join(format!("{id}.json"));
+    // The undo stops halfway, and then its record is damaged.
+    std::fs::create_dir_all(s.old.join("in the way")).unwrap();
+    assert_eq!(relay.call(&format!("DELETE /v1/moves/{id}"), None).await.0, 409);
+    std::fs::write(&record, "").unwrap();
+    let (_, view) = relay.call("GET /v1/connectors", None).await;
+    assert_eq!((&view["moves"][0]["id"], &view["moves"][0]["unfinished"]), (&json!(id), &json!(true)));
+    // The next start still cannot finish it, and writes the record again.
+    relay.stop().await;
+    let relay = run(&s.shared, &s.world, &s.instances).await;
+    assert!(std::fs::read_to_string(&record).unwrap().contains("\"back\""));
+    std::fs::write(&record, "\0\0\0").unwrap();
+    std::fs::remove_dir_all(&s.old).unwrap();
+    let (status, said) = relay.call(&format!("DELETE /v1/moves/{id}"), None).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(s.offset("old/data/relay.db", "telegram").as_deref(), Some("77"));
+    assert!(s.login("old/data/connectors/whatsapp") && s.old.is_file());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "neither the record nor its copy stays");
     relay.stop().await;
     let _ = std::fs::remove_dir_all(&s.dir);
 }
@@ -634,8 +664,14 @@ async fn nobody_sends_what_a_move_left_behind() {
     let (status, said) = send("report.txt").await;
     assert_eq!(status, 200, "{said}");
     let record = format!("shared/data/moves/{id}.json");
+    let copy = format!("{record}.copy");
+    let aside = "moves-set-aside/1/login";
+    std::fs::create_dir_all(s.dir.join("moves-set-aside/1")).unwrap();
+    std::fs::write(s.dir.join(aside), "x").unwrap();
     let left = [
         record.as_str(),
+        copy.as_str(),
+        aside,
         "old/config/relay.toml.moved",
         "old/config/relay.toml.moved.bak",
         "old/config/secret.txt",
