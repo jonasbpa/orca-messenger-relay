@@ -452,7 +452,7 @@ async fn a_move_that_fails_goes_back_by_itself() {
 
     *s.world.broken.lock().unwrap() = true;
     let (status, said) = relay.call("POST /v1/moves", Some(s.ask())).await;
-    assert_eq!((status, &said["error"]), (409, &json!("whatsapp asked to be linked again.")));
+    assert_eq!((status, &said["error"]), (409, &json!("Its connection whatsapp asked to be linked again.")));
     assert_eq!(std::fs::read_to_string(&s.old).unwrap(), settings);
     assert!(s.login("old/data/connectors/whatsapp") && !s.login("shared/data/connectors/whatsapp-2"));
     let (_, view) = relay.call("GET /v1/connectors", None).await;

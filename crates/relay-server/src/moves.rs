@@ -465,11 +465,12 @@ async fn carry(core: &Arc<Core>, old: &Old, record: &mut Record) -> Result<(), E
 async fn connected(core: &Core, c: &Carried) -> Result<(), EditError> {
     let until = tokio::time::Instant::now() + CONNECT;
     loop {
-        let handle = core.by_id(&c.new).ok_or_else(|| conflict(format!("{} did not start.", c.old)))?;
+        let handle =
+            core.by_id(&c.new).ok_or_else(|| conflict(format!("Its connection {} did not start.", c.old)))?;
         let s = handle.snapshot();
         if handle.duplicate() {
             let why = s.problem.map(|p| p.message).unwrap_or_default();
-            return Err(conflict(format!("{}: {why}", c.old)));
+            return Err(conflict(format!("Its connection {}: {why}", c.old)));
         }
         let known = c.account.is_some();
         match s.status.state {
@@ -477,7 +478,10 @@ async fn connected(core: &Core, c: &Carried) -> Result<(), EditError> {
                 let now = s.info.as_ref().zip(s.account());
                 let now = now.map(|(info, account)| crate::connectors::account_id(&info.platform, account));
                 if known && now.is_some() && now != c.account {
-                    return Err(conflict(format!("{} connected with another account.", c.old)));
+                    return Err(conflict(format!(
+                        "Its connection {} connected with another account.",
+                        c.old
+                    )));
                 }
                 return Ok(());
             }
@@ -486,17 +490,17 @@ async fn connected(core: &Core, c: &Carried) -> Result<(), EditError> {
                 return Ok(());
             }
             ConnectorState::Pairing | ConnectorState::LoggedOut => {
-                return Err(conflict(format!("{} asked to be linked again.", c.old)));
+                return Err(conflict(format!("Its connection {} asked to be linked again.", c.old)));
             }
             ConnectorState::Error => {
                 let why = s.status.detail.unwrap_or_else(|| "it reports an error".into());
-                return Err(conflict(format!("{} did not connect: {why}", c.old)));
+                return Err(conflict(format!("Its connection {} did not connect: {why}", c.old)));
             }
             _ => {}
         }
         if tokio::time::Instant::now() >= until {
             if known {
-                return Err(conflict(format!("{} did not connect in time.", c.old)));
+                return Err(conflict(format!("Its connection {} did not connect in time.", c.old)));
             }
             return Ok(());
         }
@@ -520,7 +524,7 @@ async fn go_back(core: &Arc<Core>, record: &mut Record) -> Result<(), EditError>
         let slot = core.slots.slot(&c.new);
         while slot.running.read().await.is_some() {
             if tokio::time::Instant::now() >= until {
-                return Err(conflict(format!("{} did not stop.", c.old)));
+                return Err(conflict(format!("Its connection {} did not stop.", c.old)));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
