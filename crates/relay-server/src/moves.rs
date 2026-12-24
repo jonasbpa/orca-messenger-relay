@@ -358,6 +358,9 @@ impl Plan {
 /// `POST /v1/moves`. The caller holds the edit lock, and has stopped the old relay.
 pub(crate) async fn bring(core: &Arc<Core>, ask: &Ask) -> Result<Value, EditError> {
     let dir = &core.config.state_dir;
+    if records(dir).iter().any(|r| r.stage == Stage::Here && r.config == ask.config) {
+        return Err(conflict("That relay is in the shared one already."));
+    }
     // One that could not go back completely does so first.
     let halfway = records(dir).into_iter().find(|r| r.stage != Stage::Here && r.config == ask.config);
     if let Some(mut record) = halfway.filter(|_| !ask.check) {

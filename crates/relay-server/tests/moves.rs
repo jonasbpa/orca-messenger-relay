@@ -346,6 +346,8 @@ async fn a_relay_moves_with_everything_and_back_with_what_changed() {
 
     let (status, moved) = relay.call("POST /v1/moves", Some(s.ask())).await;
     assert_eq!(status, 200, "{moved}");
+    let (status, again) = relay.call("POST /v1/moves", Some(s.ask())).await;
+    assert_eq!((status, &again["error"]), (409, &json!("That relay is in the shared one already.")));
     assert!(s.login("shared/data/connectors/whatsapp-2") && !s.login("old/data/connectors/whatsapp"));
     assert!(!s.old.exists() && s.retired().exists());
     assert_eq!(s.offset("shared/data/connections.db", "telegram").as_deref(), Some("77"));
