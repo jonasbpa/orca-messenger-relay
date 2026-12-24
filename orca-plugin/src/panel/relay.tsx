@@ -29,6 +29,7 @@ export function RelayTab() {
     return (
       <div class="stack-lg">
         {rows.length > 1 ? <Back label="All relays" onClick={() => s.openRelay(null)} /> : null}
+        {view.problem ? <Note tone="danger">{view.problem}</Note> : null}
         {rows.length > 1 ? null : <WaitingMoves except={row} />}
         <RelayPage row={row} />
         {rows.length > 1 ? null : <LeftRelays />}
@@ -37,6 +38,7 @@ export function RelayTab() {
   }
   return (
     <div class="stack-lg">
+      {view.problem ? <Note tone="danger">{view.problem}</Note> : null}
       {rows.length ? (
         <div class="list">
           {rows.map((r) => (
@@ -91,11 +93,11 @@ function RelayPage({ row }: { row: RelayRow }) {
             </div>
             {link.mode && !link.updating ? (
               relay ? (
-                <Button icon="stop" busy="stop" onClick={() => s.askStop()}>
+                <Button icon="stop" busy="stop" onClick={() => s.askStop(row)}>
                   Stop
                 </Button>
               ) : link.programMissing ? null : (
-                <Button icon="play" variant="primary" busy="start" onClick={() => s.start()}>
+                <Button icon="play" variant="primary" busy="start" onClick={() => s.start(row)}>
                   Start
                 </Button>
               )
@@ -125,7 +127,7 @@ function RelayPage({ row }: { row: RelayRow }) {
       {link.mode && !link.updating ? (
         <Card title="How it runs" icon="power">
           <div class="stack">
-            <Choices label="How the relay runs" options={MODES} value={link.mode} onChange={(m) => s.setMode(m)} busyPrefix="mode:" />
+            <Choices label="How the relay runs" options={MODES} value={link.mode} onChange={(m) => s.setMode(row, m)} busyPrefix="mode:" />
             <p class="muted small">Switching moves the same relay: same channels, same settings.</p>
             {link.serviceLeft ? (
               <>
@@ -133,7 +135,7 @@ function RelayPage({ row }: { row: RelayRow }) {
                   A switch did not finish, and this relay’s logon service may still be registered. It would start the relay at logon too.
                 </Note>
                 <div class="row">
-                  <Button icon="trash" variant="danger" busy="leftService" onClick={() => s.removeLeftService()}>
+                  <Button icon="trash" variant="danger" busy="leftService" onClick={() => s.removeLeftService(row)}>
                     Remove logon service
                   </Button>
                 </div>
@@ -143,7 +145,7 @@ function RelayPage({ row }: { row: RelayRow }) {
               <>
                 <Note tone="warn">This relay runs now, but it is not set up to start at your next logon.</Note>
                 <div class="row">
-                  <Button icon="power" variant="primary" busy="registerService" onClick={() => s.registerService()}>
+                  <Button icon="power" variant="primary" busy="registerService" onClick={() => s.registerService(row)}>
                     Set up logon service
                   </Button>
                 </div>
@@ -160,7 +162,7 @@ function RelayPage({ row }: { row: RelayRow }) {
                 : `This panel did not set this relay up. Unlinking keeps it running; it stops serving ${nameOf(bots, row.key)}.`}
             </p>
             <div class="row">
-              <Button icon="unlink" variant="danger" busy="unlink" onClick={() => s.unlink()}>
+              <Button icon="unlink" variant="danger" busy="unlink" onClick={() => s.unlink(row)}>
                 {link.kind === 'remote' ? 'Forget relay' : 'Unlink relay'}
               </Button>
             </div>
@@ -207,7 +209,7 @@ function MoveCard({ row }: { row: RelayRow }) {
           {link.mode ? '' : ' You set this relay up yourself, so you also stop it yourself.'}
         </p>
         <div class="row">
-          {link.mode ? <Button icon="relay" busy="move" onClick={() => s.askMove(config, name, true)}>Move {name}…</Button>
+          {link.mode ? <Button icon="relay" busy="move" onClick={() => s.askMove(config, { id: row.key, name }, true)}>Move {name}…</Button>
             : <Button icon="relay" busy="prepareMove" onClick={() => s.prepareMove(config)}>Prepare move</Button>}
         </div>
       </div>
@@ -225,7 +227,7 @@ function Waiting({ move }: { move: MoveRow }) {
         {move.ready ? <Note tone="info">{move.bot}’s relay is stopped. Make sure that nothing starts it again.</Note>
           : <Note tone="warn">Stop {move.bot}’s relay (port {move.port}), and remove whatever starts it, such as a logon task or a script. Then move it here.</Note>}
         <div class="row">
-          <Button icon="relay" variant="primary" busy="move" disabled={!move.ready} onClick={() => s.askMove(move.config, move.bot, false)}>Move {move.bot}…</Button>
+          <Button icon="relay" variant="primary" busy="move" disabled={!move.ready} onClick={() => s.askMove(move.config, { id: move.botId, name: move.bot }, false)}>Move {move.bot}…</Button>
           <Button variant="ghost" busy="cancelMove" onClick={() => s.cancelMove(move.config)}>Do not move</Button>
         </div>
       </div>
@@ -412,7 +414,7 @@ function RelayUpgradeCard({ row }: { row: RelayRow }) {
         {row.link.canUpgrade ? (
           <>
             <div class="row">
-              <Button icon="download" busy="checkUpgrade" onClick={() => s.checkRelayUpgrade()}>Check for update</Button>
+              <Button icon="download" busy="checkUpgrade" onClick={() => s.checkRelayUpgrade(row)}>Check for update</Button>
               <ExternalLink href="https://github.com/jonasbpa/orca-messenger-relay/releases">Relay releases</ExternalLink>
             </div>
             {s.canSelectLocalBuild ? (
@@ -421,12 +423,12 @@ function RelayUpgradeCard({ row }: { row: RelayRow }) {
                   <Field label="Executable path" hint="Choose or paste the absolute path to a trusted orca-relay executable on this computer.">
                     <div class="input-row">
                       <TextInput label="Executable path" value={s.state.localBuildPath} mono
-                        onInput={(localBuildPath) => s.set({ localBuildPath })} onEnter={() => s.reviewLocalBuild()} />
-                      <Button small busy="chooseLocalBuild" onClick={() => s.chooseLocalBuild()}>Choose…</Button>
+                        onInput={(localBuildPath) => s.set({ localBuildPath })} onEnter={() => s.reviewLocalBuild(row)} />
+                      <Button small busy="chooseLocalBuild" onClick={() => s.chooseLocalBuild(row)}>Choose…</Button>
                     </div>
                   </Field>
                   <div class="row">
-                    <Button busy="reviewLocalBuild" disabled={!s.state.localBuildPath.trim()} onClick={() => s.reviewLocalBuild()}>
+                    <Button busy="reviewLocalBuild" disabled={!s.state.localBuildPath.trim()} onClick={() => s.reviewLocalBuild(row)}>
                       Review local build
                     </Button>
                   </div>
@@ -449,19 +451,19 @@ function RelayUpgradeCard({ row }: { row: RelayRow }) {
 
 export function ConfirmRelayUpgrade() {
   const s = useStore()
-  const offer = s.state.relayUpgrade
-  if (!offer || !s.relay) return null
+  const { relayUpgrade: offer, upgradeFor: relay } = s.state
+  if (!offer || !relay) return null
   return (
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="upgrade-title">
-        <h2 id="upgrade-title">Update {s.relayName(s.relay)}?</h2>
+        <h2 id="upgrade-title">Update {s.relayName(relay)}?</h2>
         <p>
-          {s.relay.shared
+          {relay.shared
             ? `Download verified v${offer.version}, then restart the relay. Messages wait until every bot and connection is back. If one does not come back, the previous version runs again by itself.`
             : `Download verified v${offer.version}, then restart the relay that runs inside Orca. Messages may be delayed while it reconnects. Its settings and data are kept.`}
         </p>
         <div class="row end">
-          <Button variant="ghost" onClick={() => s.set({ relayUpgrade: null })}>Cancel</Button>
+          <Button variant="ghost" onClick={() => s.set({ relayUpgrade: null, upgradeFor: null })}>Cancel</Button>
           <Button variant="primary" icon="download" onClick={() => s.upgradeRelay()}>Update and restart</Button>
         </div>
       </div>
@@ -471,15 +473,15 @@ export function ConfirmRelayUpgrade() {
 
 export function ConfirmLocalRelayBuild() {
   const s = useStore()
-  const offer = s.state.localBuild
-  if (!offer || !s.relay) return null
+  const { localBuild: offer, upgradeFor: relay } = s.state
+  if (!offer || !relay) return null
   return (
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="local-build-title">
-        <h2 id="local-build-title">Use this build for {s.relayName(s.relay)}?</h2>
+        <h2 id="local-build-title">Use this build for {s.relayName(relay)}?</h2>
         <p>
           Orca will verify and run a copy with your user’s access, then restart this relay.{' '}
-          {s.relay.shared ? 'If a bot or a connection does not come back, the previous version runs again by itself.' : 'Its settings and data are kept.'}
+          {relay.shared ? 'If a bot or a connection does not come back, the previous version runs again by itself.' : 'Its settings and data are kept.'}
         </p>
         <Facts items={[
           { label: 'Executable', value: <span class="mono" style={{ overflowWrap: 'anywhere' }}>{offer.path}</span> },
@@ -490,7 +492,7 @@ export function ConfirmLocalRelayBuild() {
           I trust this executable
         </label>
         <div class="row end">
-          <Button variant="ghost" onClick={() => s.set({ localBuild: null, trustLocalBuild: false })}>Cancel</Button>
+          <Button variant="ghost" onClick={() => s.set({ localBuild: null, trustLocalBuild: false, upgradeFor: null })}>Cancel</Button>
           <Button variant="primary" disabled={!s.state.trustLocalBuild} onClick={() => s.useLocalBuild()}>Run and restart</Button>
         </div>
       </div>
@@ -509,11 +511,12 @@ function RemoveRelayCard({ row }: { row: RelayRow }) {
   return (
     <Card title="Remove relay" icon="trash">
       <div class="stack">
+        {s.removalWaits ? <Note tone="warn">{s.removalWaits}</Note> : null}
         <p class="muted small">
           Stops it and deletes its service, its settings and everything it keeps{row.shared ? ', for every bot. To take out one bot, use the Bots tab' : ''}. You confirm first.
         </p>
         <div class="row">
-          <Button icon="trash" variant="danger" onClick={() => s.askRemove()}>
+          <Button icon="trash" variant="danger" disabled={!!s.removalWaits} onClick={() => s.askRemove(row)}>
             Remove {s.relayName(row)}…
           </Button>
         </div>
@@ -525,8 +528,8 @@ function RemoveRelayCard({ row }: { row: RelayRow }) {
 /** The one confirmation before a relay goes, with exactly what goes. */
 export function ConfirmRemove() {
   const s = useStore()
-  const row = s.relay
-  if (!s.state.confirmRemove || !row?.link.mode) return null
+  const row = s.state.confirmRemove
+  if (!row) return null
   const { bots } = s.state.view!
   const name = row.shared ? listed(row.bots.map((id) => nameOf(bots, id))) || 'your bots' : nameOf(bots, row.key)
   const connections = row.relay?.connectors ?? []
@@ -553,7 +556,7 @@ export function ConfirmRemove() {
         <KeepWebhook several={row.shared} />
         {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
         <div class="row end">
-          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: false })}>
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: null })}>
             Cancel
           </Button>
           <Button icon="trash" variant="danger" busy="removeRelay" disabled={s.state.lookingUp && !s.state.keepWebhook} onClick={() => s.removeRelay()}>
@@ -605,8 +608,8 @@ export function KeepWebhook({ several = false }: { several?: boolean }) {
 /** Stopping the shared relay silences all its bots. */
 export function ConfirmStop() {
   const s = useStore()
-  const row = s.relay
-  if (!s.state.confirmStop || !row) return null
+  const row = s.state.confirmStop
+  if (!row) return null
   const names = row.bots.map((id) => nameOf(s.state.view!.bots, id))
   return (
     <div class="modal-back" role="presentation">
@@ -614,7 +617,7 @@ export function ConfirmStop() {
         <h2 id="stop-title">Stop the relay?</h2>
         <p>{listed(names)} get no messages and cannot answer until you start it again.</p>
         <div class="row end">
-          <Button variant="ghost" onClick={() => s.set({ confirmStop: false })}>Cancel</Button>
+          <Button variant="ghost" onClick={() => s.set({ confirmStop: null })}>Cancel</Button>
           <Button variant="primary" icon="stop" onClick={() => s.stop()}>Stop relay</Button>
         </div>
       </div>
@@ -645,7 +648,7 @@ export function LeftRelays() {
           <div class="stack">
             <Note tone={l.why === 'failed' ? 'danger' : 'warn'}>{whyLeft(l)}</Note>
             <div class="row">
-              <Button icon="trash" variant="danger" onClick={() => s.askRemoveLeft(l.botId)}>
+              <Button icon="trash" variant="danger" disabled={!!s.removalWaits} onClick={() => s.askRemoveLeft(l)}>
                 {l.shared ? `Remove ${l.bot} from the relay…` : `Remove relay of ${l.bot}…`}
               </Button>
             </div>

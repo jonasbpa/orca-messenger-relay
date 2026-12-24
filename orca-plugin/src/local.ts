@@ -52,7 +52,12 @@ export type Managed = {
   /** Stopped by the owner (not running is then expected, not a failure). */
   stopped?: boolean
   /** What a removal that stopped halfway already settled (`deleted`: also when there was no webhook). */
-  removal?: { serviceRemoved?: boolean; webhook?: { deleted: true } | { notice: string } }
+  removal?: {
+    serviceRemoved?: boolean
+    webhook?: { deleted: true } | { notice: string }
+    /** The relay for several: the bots it had, for when its settings are gone already. */
+    bots?: { id: string; name: string }[]
+  }
   /** Run inside Orca, with a logon service that a failed switch may have left registered. */
   serviceLeft?: boolean
   /** Its bot was deleted in Orca, and removing the relay for that did not finish: why. */
@@ -644,26 +649,95 @@ export function sharedFolders(sys: Sys): { configFile: string; dataDir: string }
  * What the plugin knows of the relay for several bots. It is next to that relay's data, not in the
  * plugin's storage: every Orca profile of this user has the same one.
  */
-const recordFile = (sys: Sys) => pathsOf(sys).join(sharedFolders(sys).dataDir, 'panel.json')
+export const recordFile = (sys: Sys) => pathsOf(sys).join(sharedFolders(sys).dataDir, 'panel.json')
 
-export async function readShared(sys: Sys): Promise<Managed | null> {
-  try {
-    const m = JSON.parse(await sys.readText(recordFile(sys))) as Partial<Managed> | null
-    if (!m || (m.mode !== 'orca' && m.mode !== 'service') || !Number.isInteger(m.port)) return null
-    // Where it is was never a choice, so the file does not get to say it.
-    return { ...m, instance: SHARED_INSTANCE, configFile: sharedFolders(sys).configFile } as Managed
-  } catch {
-    return null
+/** Tries again for a moment: on Windows a file cannot be replaced while something reads it, nor read
+ *  while it is being replaced. */
+async function patiently<T>(sys: Sys, work: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work()
+    } catch (err) {
+      if (attempt >= 40 || !['EPERM', 'EBUSY', 'EACCES'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err
+      await sys.sleep(50)
+    }
   }
 }
 
-export async function writeShared(sys: Sys, m: Managed | null): Promise<void> {
+/** Null: there is none. One that is there and cannot be read is an error: taken for none, its relay
+ *  would be set up a second time. */
+export async function readShared(sys: Sys): Promise<Managed | null> {
   const file = recordFile(sys)
-  if (!m) return sys.remove(file)
+  const unreadable = (why: string) => new RelayError(`What this panel noted about the shared relay cannot be read, so the relay was left as it is (${why}). ` +
+    `The file is ${file}. If it stays like this, move that file away; the relay then runs on, but this panel does not look after it.`, 'conflict')
+  let text: string
+  try {
+    text = await patiently(sys, () => sys.readText(file))
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null
+    throw unreadable(code ?? 'unknown error')
+  }
+  let m: Partial<Managed> | null = null
+  try {
+    m = JSON.parse(text) as Partial<Managed> | null
+  } catch {
+    // Said below.
+  }
+  if (!m || (m.mode !== 'orca' && m.mode !== 'service') || !Number.isInteger(m.port)) throw unreadable('it is damaged')
+  // Where it is was never a choice, so the file does not get to say it.
+  return { ...m, instance: SHARED_INSTANCE, configFile: sharedFolders(sys).configFile } as Managed
+}
+
+async function replaceShared(sys: Sys, m: Managed | null): Promise<void> {
+  const file = recordFile(sys)
+  if (!m) return patiently(sys, () => sys.remove(file))
   const { instance: _always, configFile: _the, ...record } = m
   await sys.makeDir(pathsOf(sys).dirname(file))
-  await sys.writeText(`${file}.new`, JSON.stringify(record))
-  await sys.rename(`${file}.new`, file)
+  // A name of its own: another Orca profile may save at the same time.
+  const next = `${file}.${randomUUID()}.new`
+  try {
+    await sys.writeText(next, JSON.stringify(record))
+    await patiently(sys, () => sys.rename(next, file))
+  } catch (err) {
+    await sys.remove(next).catch(() => undefined)
+    throw err
+  }
+}
+
+/** Saves of the record, one after the other. */
+let sharedSaves: Promise<unknown> = Promise.resolve()
+
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const mine = sharedSaves.then(work)
+  sharedSaves = mine.catch(() => undefined)
+  return mine
+}
+
+export const writeShared = (sys: Sys, m: Managed | null): Promise<void> => inTurn(() => replaceShared(sys, m))
+
+/** Changes what the record says now, whoever saved it last. Without one there is nothing to change. */
+export const changeShared = (sys: Sys, change: (m: Managed) => Managed): Promise<void> => inTurn(async () => {
+  const m = await readShared(sys)
+  if (m) await replaceShared(sys, change(m))
+})
+
+/** The bot whose move into the relay for several, or back, that relay has not finished, by the
+ *  relay's own notes (`relay-server/src/moves.rs`); they are there also while it does not run. */
+export async function unfinishedMove(sys: Sys): Promise<string | null> {
+  const { join } = pathsOf(sys)
+  const folder = join(sharedFolders(sys).dataDir, 'moves')
+  for (const name of await sys.list(folder)) {
+    if (!name.endsWith('.json')) continue
+    try {
+      const { stage, bot } = JSON.parse(await patiently(sys, () => sys.readText(join(folder, name)))) as { stage?: string; bot?: { id?: string; name?: string } }
+      if (stage !== 'here') return bot?.name ?? bot?.id ?? 'a bot'
+    } catch (err) {
+      // Forgotten since the folder was read.
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return 'a bot'
+    }
+  }
+  return null
 }
 
 /** The bots in the settings of the relay for several, for while it does not run. */
@@ -673,13 +747,20 @@ export async function sharedBots(sys: Sys): Promise<{ id: string; name: string }
 }
 
 /**
- * Writes the relay.toml of the relay for several bots, still without any. One that is already there
- * is used as it is.
+ * Writes the relay.toml of the relay for several bots, still without any. One that is there without
+ * a record is only used while it is empty: its bots would be back without anybody asking for them.
  */
 export async function createShared(sys: Sys, bin: string, mode: RelayMode, taken: number[]): Promise<Managed> {
   const { configFile, dataDir } = sharedFolders(sys)
   const m = { instance: SHARED_INSTANCE, configFile, mode }
   if (await sys.exists(configFile)) {
+    const text = await sys.readText(configFile)
+    const bots = webhooksOfConfig(text)
+    if (!bots || bots.length || /^\s*\[\[\s*connection\s*\]\]/m.test(text)) {
+      const names = (bots ?? []).flatMap(({ id, bot }) => bot ?? id ?? []).join(', ')
+      throw new RelayError(`Settings of an earlier shared relay${names ? ` with ${names}` : ''} are still in ${configFile}, so nothing was set up. ` +
+        `To begin anew, move that file and the folder ${dataDir} away. To keep that relay, start it yourself with orca-relay.`, 'conflict')
+    }
     const port = Number(/^127\.0\.0\.1:(\d+)$/.exec((await readConfig(sys, bin, configFile))?.api?.listen ?? '')?.[1])
     if (taken.includes(port)) throw new RelayError(`Another relay uses port ${port} of the shared relay.`, 'conflict')
     const saved = { ...m, port }

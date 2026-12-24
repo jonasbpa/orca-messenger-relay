@@ -1,6 +1,6 @@
 // What the panel shows of a relay, one form for both kinds: a relay for one bot says things of its
 // bot at the top of its answer, one for several in a list. Pure, for the worker, the panel and tests.
-import type { Bot, BotPart, Connector, LinkInfo, RelayInfo, RelayRow, RelayShown, Setup, View } from './protocol'
+import type { Bot, BotPart, Connector, LinkInfo, RelayInfo, RelayRow, RelayShown, Setup, ShownRelay, View } from './protocol'
 
 /** The key of the relay for several bots; every other relay goes by its bot's ID. */
 export const SHARED = '*shared'
@@ -35,6 +35,11 @@ export function relayOf(row: RelayRow, botId: string): RelayInfo | null {
     ...(delivery ? { delivery } : {}), ...(transcription ? { transcription } : {})
   }
 }
+
+/** Which relay a confirmation is about, as it shows it. */
+export const shownAs = (row: RelayRow): ShownRelay => ({
+  bots: row.bots, ...(row.relay ? { connections: row.relay.connectors.map((c) => c.id) } : {}), ...(row.configFile ? { configFile: row.configFile } : {})
+})
 
 /** The relay a bot is in. */
 export const relayOfBot = (relays: readonly RelayRow[], botId: string) => relays.find((r) => r.bots.includes(botId))

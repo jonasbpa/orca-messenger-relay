@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { assert, mockHost, test } from 'orca/testing'
 import type { Connector, RelayInfo, View } from './protocol'
 import { forSelected, selectedView } from './selected-view'
-import { SHARED } from './shown'
+import { SHARED, shownAs } from './shown'
 import type { Managed } from './local'
 import { mountStrict } from './strict-host'
 import { realSys, relayPaths, type Sys } from './system'
@@ -255,7 +255,7 @@ optIn('the panel removes a running relay with no channel left, through Orca’s 
       await panel.refresh()
       const v = panel.state.view && selectedView(panel.state.view)
       assert.ok(v?.focus === 'bot' && v.link?.running && 'relay' in v && v.relay?.webhook.configured && v.relay.connectors.length === 0, JSON.stringify(v))
-      panel.askRemove()
+      panel.askRemove(panel.relay!)
       assert.ok(await panel.removeRelay(), panel.state.removeError ?? '')
       assert.deepEqual(host.data().storage.managed, {})
       const { configDir, dataDir } = relayPaths(sys)
@@ -365,7 +365,7 @@ optIn('two bots join one real relay, an update of it goes through or back, and t
     const one = await ask('relay.removeBot', { botId: 'e2e-bot', keepWebhook: true })
     assert.deepEqual([shared(one).bots, one.notice], [['e2e-other'], undefined])
     assert.equal(await pid(), now)
-    const gone = await ask('relay.removeRelay', { relay: SHARED, keepWebhook: true })
+    const gone = await ask('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: shownAs(shared(one)) })
     assert.deepEqual([gone.relays, gone.notice], [[], undefined])
     for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
   } finally {

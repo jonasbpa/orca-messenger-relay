@@ -547,16 +547,16 @@ test('a local relay build is reviewed, then used only after the owner trusts it'
   const hidden = store(answers)
   await hidden.s.refresh()
   hidden.s.set({ localBuildPath: offer.path })
-  await hidden.s.reviewLocalBuild()
+  await hidden.s.reviewLocalBuild(hidden.s.relay!)
   assert.equal(hidden.s.canSelectLocalBuild, false)
   assert.equal(hidden.asked.length, 1)
 
   const { s, asked } = store(answers, { localExecutableSelection: true })
   await s.refresh()
-  await s.reviewLocalBuild()
+  await s.reviewLocalBuild(s.relay!)
   assert.equal(asked.length, 1, 'an empty path is not reviewed')
   s.set({ localBuildPath: offer.path })
-  await s.reviewLocalBuild()
+  await s.reviewLocalBuild(s.relay!)
   assert.deepEqual(asked.at(-1), ['relay.reviewLocalBuild', { relay: 'bot-1', path: offer.path }])
   assert.deepEqual(s.state.localBuild, offer)
   await s.useLocalBuild()
@@ -598,16 +598,16 @@ test('Choose opens the system dialog for a local build, then shows the same revi
     'relay.reviewLocalBuild': () => offer
   }, { localExecutableSelection: true })
   await s.refresh()
-  await s.chooseLocalBuild()
+  await s.chooseLocalBuild(s.relay!)
   assert.deepEqual(asked.slice(1), [['relay.pickLocalBuild', { relay: 'bot-1' }], ['relay.reviewLocalBuild', { relay: 'bot-1', path: offer.path }]])
   assert.equal(s.state.localBuildPath, offer.path)
   assert.deepEqual(s.state.localBuild, offer)
   s.set({ localBuild: null })
   picked = { path: null, supported: true }
-  await s.chooseLocalBuild()
+  await s.chooseLocalBuild(s.relay!)
   assert.equal(asked.length, 4, 'a cancelled dialog reviews nothing')
   picked = { path: null, supported: false }
-  await s.chooseLocalBuild()
+  await s.chooseLocalBuild(s.relay!)
   assert.match(s.state.toast?.text ?? '', /no file dialog/)
 })
 
@@ -634,7 +634,7 @@ test('removes a stopped relay with its webhook, without having to keep it first'
   const stopped: View = { ...alone, relays: [{ ...row, link: { ...row.link, running: false }, relay: null }] }
   const { s, asked } = store({ 'relay.view': () => stopped, 'relay.removeRelay': () => alone })
   await s.refresh()
-  s.askRemove()
+  s.askRemove(s.relay!)
   assert.equal(s.state.keepWebhook, false)
   assert.ok(await s.removeRelay())
   assert.deepEqual(asked.at(-1), ['relay.removeRelay', { relay: 'bot-1', keepWebhook: false }])
@@ -658,7 +658,7 @@ test('a removal that stops halfway keeps the confirmation open with the reason, 
     }
   })
   await s.refresh()
-  s.askRemove()
+  s.askRemove(s.relay!)
   assert.ok(!(await s.removeRelay()))
   assert.ok(s.state.confirmRemove)
   assert.match(s.state.removeError ?? '', /Still there: data and settings/)
@@ -680,7 +680,7 @@ test('an error of Orca’s own in passing a message on is said in plain words', 
   ] as const) {
     const { s } = store({ 'relay.view': () => linked([]), 'relay.removeRelay': () => { throw new Error(said) } })
     await s.refresh()
-    s.askRemove()
+    s.askRemove(s.relay!)
     assert.ok(!(await s.removeRelay()))
     assert.match(s.state.removeError ?? '', shown)
   }
@@ -701,14 +701,14 @@ test('a relay without a bot is removed with no bot selected; a failure keeps the
     }
   })
   await s.refresh()
-  s.askRemoveLeft('bot-9')
+  s.askRemoveLeft(view.left![0])
   assert.equal(s.leftToRemove?.bot, 'Lyra')
   assert.ok(!(await s.removeLeft()))
   assert.equal(s.leftToRemove?.why, 'failed')
   assert.equal(s.state.removeError, 'Still there: data.')
   fail = false
   assert.ok(await s.removeLeft())
-  assert.deepEqual(asked.filter(([n]) => n === 'relay.removeLeft').at(-1), ['relay.removeLeft', { botId: 'bot-9' }])
+  assert.deepEqual(asked.filter(([n]) => n === 'relay.removeLeft').at(-1), ['relay.removeLeft', { botId: 'bot-9', shared: false }])
   assert.equal(s.leftToRemove, undefined)
   assert.equal(s.state.toast?.text, 'The relay of Lyra was removed.')
 })
@@ -726,26 +726,26 @@ test('clearing a webhook says what happened to its automation, and a reason to k
       'relay.deleteWebhook': () => ({ ...linked([]), ...answer })
     })
     await s.refresh()
-    s.set({ confirmWebhookId: 'wh_A1b2C3d4E5f6G7h8' })
+    s.set({ confirmWebhook: { bot, hookId: 'wh_A1b2C3d4E5f6G7h8' } })
     await s.deleteWebhook()
     assert.equal(s.state.toast?.text, text)
     assert.equal(s.state.toast?.stays, stays)
     assert.ok(asked.some(([name]) => name === 'relay.deleteWebhook'))
-    assert.equal(s.state.confirmWebhookId, null)
+    assert.equal(s.state.confirmWebhook, null)
   }
 })
 
 test('a logon service left by a failed switch can be removed on its own', async () => {
   const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
   await s.refresh()
-  assert.ok(await s.removeLeftService())
+  assert.ok(await s.removeLeftService(s.relay!))
   assert.deepEqual(asked.at(-1), ['relay.setMode', { relay: 'bot-1', mode: 'orca' }])
 })
 
 test('a relay that would not start at logon can be set up to', async () => {
   const { s, asked } = store({ 'relay.view': () => linked([]), 'relay.setMode': () => linked([]) })
   await s.refresh()
-  assert.ok(await s.registerService())
+  assert.ok(await s.registerService(s.relay!))
   assert.deepEqual(asked.at(-1), ['relay.setMode', { relay: 'bot-1', mode: 'service' }])
 })
 
@@ -791,12 +791,12 @@ test('stopping or removing the shared relay is confirmed for every bot in it', a
   for (const [i, id] of ['wh_A1b2C3d4E5f6G7h8', null].entries()) view.relays[0].relay!.bots[i].webhook = { configured: !!id, lastAttempt: null, lastDelivered: null, orcaHookId: id }
   const { s, asked } = store({ 'relay.view': () => view, 'relay.stop': () => view, 'relay.removeRelay': () => alone })
   await s.refresh()
-  await s.askStop()
+  await s.askStop(s.relay!)
   assert.ok(s.state.confirmStop)
   assert.deepEqual(asked.map(([n]) => n), ['relay.view'])
   assert.ok(await s.stop())
   assert.ok(!s.state.confirmStop)
-  s.askRemove()
+  s.askRemove(s.relay!)
   assert.ok(await s.removeRelay())
   assert.deepEqual(asked.at(-1), ['relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: ['wh_A1b2C3d4E5f6G7h8'] }])
   assert.equal(s.state.toast?.text, 'The shared relay was removed.')
@@ -820,11 +820,11 @@ test('a relay of one bot moves after its check, and what stands against it is sa
     'relay.closeOldAddress': () => (view = { ...after, moves: [{ ...moved, oldAddress: undefined }] })
   })
   await s.refresh()
-  await s.askMove(config, 'Nova', true)
+  await s.askMove(config, bot, true)
   assert.equal(s.state.confirmMove?.error, no)
   assert.equal(await s.move(), false)
   no = null
-  await s.askMove(config, 'Nova', true)
+  await s.askMove(config, bot, true)
   assert.deepEqual([s.state.confirmMove?.notes, s.state.confirmMove?.creates], [['Groups are off.'], 'service'])
   assert.ok(await s.move())
   assert.deepEqual([s.state.confirmMove, s.state.toast?.text, s.moveRow(config)?.state], [null, 'Nova is in the shared relay now.', 'moved'])
@@ -832,7 +832,7 @@ test('a relay of one bot moves after its check, and what stands against it is sa
   assert.ok(await s.undoMove())
   assert.deepEqual([s.state.confirmUndo, s.state.toast?.text, s.state.toast?.stays], [null, 'Start it again.', true])
   assert.deepEqual(asked.filter(([name]) => name !== 'relay.view').map(([name, input]) => [name, input]),
-    [['relay.checkMove', { config }], ['relay.checkMove', { config }], ['relay.move', { config }], ['relay.undoMove', { config }]])
+    [['relay.checkMove', { config }], ['relay.checkMove', { config }], ['relay.move', { config, botId: bot.id }], ['relay.undoMove', { config, botId: bot.id }]])
 })
 
 test('a move that takes longer than a request may says so, and a closed confirmation stays closed', async () => {
@@ -841,12 +841,61 @@ test('a move that takes longer than a request may says so, and a closed confirma
   let answer = (_: unknown) => {}
   const { s } = store({ 'relay.view': () => view, 'relay.checkMove': () => new Promise((r) => { answer = r }), 'relay.move': () => view })
   await s.refresh()
-  const check = s.askMove(config, 'Nova', true)
+  const check = s.askMove(config, bot, true)
   s.set({ confirmMove: null })
   answer({ notes: [] })
   await check
   assert.equal(s.state.confirmMove, null)
-  s.set({ confirmMove: { config, bot: 'Nova', own: true, notes: [] } })
+  s.set({ confirmMove: { config, botId: bot.id, bot: 'Nova', own: true, notes: [] } })
   assert.ok(await s.move())
   assert.match(s.state.toast!.text, /still coming back/)
+})
+
+test('a confirmation is only ever about what it showed when it opened', async () => {
+  const own = { ...rowOf(other, []), configFile: '/config/juno/relay.toml' }
+  const both = several([], [own])
+  const { relays: [everyone] } = both
+  everyone.link.mode = 'service'
+  const gone: View = { ...both, relays: [everyone] }
+  let view = both
+  const { s, asked } = store({
+    'relay.view': () => view, 'relay.removeRelay': () => alone, 'relay.stop': () => view,
+    'relay.checkUpgrade': () => ({ version: '0.4.0', running: '0.3.0' }), 'relay.upgrade': () => view
+  })
+  const acts = () => asked.filter(([name]) => !['relay.view', 'relay.checkUpgrade', 'relay.removalWebhooks'].includes(name))
+  const open = async () => {
+    view = both
+    await s.refresh()
+    s.set({ relayKey: other.id })
+    assert.equal(s.relay?.key, other.id)
+  }
+  // Juno's relay is gone meanwhile, so the tab shows the shared one: no dialog turns into one for it.
+  await open()
+  s.askRemove(s.relay!)
+  view = gone
+  await s.refresh()
+  assert.equal(s.relay?.key, SHARED)
+  assert.equal(s.state.confirmRemove, null)
+  assert.match(s.state.toast?.text ?? '', /nothing was changed/)
+  assert.equal(await s.removeRelay(), false)
+  await open()
+  await s.checkRelayUpgrade(s.relay!)
+  assert.equal(s.state.upgradeFor?.key, other.id)
+  view = gone
+  await s.refresh()
+  assert.equal(s.state.relayUpgrade, null)
+  await s.upgradeRelay()
+  assert.deepEqual(acts(), [])
+  // While both are there, looking at another one changes nothing for the dialog either.
+  await open()
+  s.askRemove(s.relay!)
+  s.set({ relayKey: SHARED })
+  assert.ok(await s.removeRelay())
+  assert.deepEqual(acts(), [['relay.removeRelay', { relay: other.id, keepWebhook: false }]])
+  await open()
+  s.set({ relayKey: SHARED })
+  await s.askStop(s.relay!)
+  s.set({ relayKey: other.id })
+  await s.stop()
+  assert.deepEqual(acts().at(-1), ['relay.stop', { relay: SHARED }])
 })

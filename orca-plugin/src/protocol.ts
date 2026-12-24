@@ -405,7 +405,13 @@ export type View = {
   left?: LeftRelay[]
   /** Only when there are any. */
   moves?: MoveRow[]
+  /** Why the shared relay cannot be looked after now. */
+  problem?: string
 }
+
+/** A relay as a confirmation showed it (`shownAs`): what was confirmed is refused for another one.
+ *  `connections`: absent when it did not answer. */
+export type ShownRelay = { bots: string[]; connections?: string[]; configFile?: string }
 
 export type RelaySettings = {
   echo: boolean
@@ -491,7 +497,8 @@ declare module 'orca' {
     /** Switches how a relay the plugin set up runs; same relay, same configuration. */
     'relay.setMode': { input: RelayInput & { mode: RelayMode }; output: View }
     'relay.start': { input: RelayInput; output: View }
-    'relay.stop': { input: RelayInput; output: View }
+    /** `seen`: what the confirmation showed, when there was one. */
+    'relay.stop': { input: RelayInput & { seen?: ShownRelay }; output: View }
     /** Adds or changes a channel on the bot's relay, then waits for the relay to come back. */
     'relay.saveConnector': { input: ConnectorEdit; output: View }
     /** Shows the system's dialog for a connector's folder or program, or a path setting. */
@@ -531,9 +538,10 @@ declare module 'orca' {
     /** Removes the relay the panel set up for the selected bot: webhook automation (unless kept),
      *  service, tool, data and settings. `expectedHookId` is the webhook the confirmation named
      *  (null: none, absent: not known), `alsoDelete` the ones the owner chose where the saved URL
-     *  names none (`only` above). `notice` says why a webhook was left. */
+     *  names none (`only` above). `notice` says why a webhook was left. `seen` must be there for
+     *  the shared relay. */
     'relay.removeRelay': {
-      input: RelayInput & { keepWebhook?: boolean; expectedHookId?: string | null; expectedHookIds?: string[]; alsoDelete?: string[] }
+      input: RelayInput & { keepWebhook?: boolean; expectedHookId?: string | null; expectedHookIds?: string[]; alsoDelete?: string[]; seen?: ShownRelay }
       output: View & { notice?: string }
     }
     /** Takes a bot out of the relay for several: webhook automation (unless kept), tool, settings and
@@ -546,13 +554,14 @@ declare module 'orca' {
     'relay.prepareMove': { input: { config: string }; output: View }
     'relay.cancelMove': { input: { config: string }; output: View }
     /** Moves a relay of one bot into the shared one, which is made first when there is none. */
-    'relay.move': { input: { config: string }; output: View }
+    'relay.move': { input: { config: string; botId?: string }; output: View }
     /** Takes a move back, also one that did not finish. `notice`: what the owner has to know or do. */
-    'relay.undoMove': { input: { config: string }; output: View & { notice?: string } }
+    'relay.undoMove': { input: { config: string; botId?: string }; output: View & { notice?: string } }
     /** Stops answering at the address of the old relay. */
     'relay.closeOldAddress': { input: { config: string }; output: View }
-    /** Removes, on this computer only, a relay in `left`: no bot has to be selected. */
-    'relay.removeLeft': { input: BotInput; output: View & { notice?: string } }
+    /** Removes, on this computer only, a relay in `left`: no bot has to be selected. `shared`: as the
+     *  confirmation said it. */
+    'relay.removeLeft': { input: BotInput & { shared?: boolean }; output: View & { notice?: string } }
     /** Sends a test message through the path messages take now. */
     'relay.test': { input: BotInput; output: { via: string } }
     /** A one-time invite for a channel. */

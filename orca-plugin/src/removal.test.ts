@@ -938,7 +938,7 @@ test('the panel removes a relay through Orca’s checks: running or stopped, wit
             const s = await scene({ mode, running, ...(hookUrl === undefined ? {} : { hookUrl }) })
             if (!channels) s.relay.info.connectors = []
             const panel = await panelOf(s)
-            panel.askRemove()
+            panel.askRemove(panel.relay!)
             panel.set({ keepWebhook: keep })
             const what = JSON.stringify({ mode, running, channels, hookUrl, keep })
             assert.ok(await panel.removeRelay(), `${what}: ${panel.state.removeError}`)
@@ -957,7 +957,7 @@ test('with Orca’s webhook service out of reach the panel says so, changes noth
   s.orca.offline = true
   const before = JSON.stringify([s.left(), [...s.sys.files]])
   const panel = await panelOf(s)
-  panel.askRemove()
+  panel.askRemove(panel.relay!)
   assert.ok(!(await panel.removeRelay()))
   assert.match(panel.state.removeError ?? '', /Orca cannot reach its webhook service right now\. .*select Keep webhook/)
   assert.ok(!/webhooks_unavailable/.test(panel.state.removeError ?? ''))

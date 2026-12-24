@@ -4,7 +4,9 @@
 import { afterEach, assert, mockHost, test } from 'orca/testing'
 import { ADMIN, relayInfo, telegram } from './fake-relay'
 import { fakeSys } from './fake-sys'
-import type { Connector, View } from './protocol'
+import type { Connector, ShownRelay, View } from './protocol'
+import { changeShared, readShared, writeShared } from './local'
+import { storageOf } from './own-relay'
 import { SHARED } from './shown'
 import { mountStrict } from './strict-host'
 import * as main from './worker'
@@ -209,6 +211,8 @@ async function until(ok: () => boolean): Promise<void> {
 }
 
 const shared = (view: View) => view.relays.find((r) => r.key === SHARED)
+/** What the confirmation showed of the relay with both bots. */
+const BOTH: ShownRelay = { bots: [NOVA.id, JUNO.id], connections: ['telegram'], configFile: CONFIG }
 
 test('the first bot makes the relay for several, the next ones join it while it runs', async () => {
   const s = await scene()
@@ -339,14 +343,160 @@ test('removing the relay for several names every webhook, and takes all of it', 
   const s = await scene({ inRelay: [NOVA, JUNO], mode: 'service' })
   for (const b of [NOVA, JUNO]) s.world.tools.set(b.id, `"${PROGRAM}" mcp --bot ${b.id}`)
   s.sys.files.set('/home/u/.local/share/orca-relay/bots/other/relay.db', 'another relay')
-  await assert.rejects(s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA)] }), /webhook/)
+  await assert.rejects(s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA)], seen: BOTH }), /webhook/)
   assert.ok(s.world.running)
   await assert.rejects(s.worker.request('relay.unlink', { relay: SHARED }), /one by one/)
-  const view = await s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA), hookOf(JUNO)] })
+  const view = await s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA), hookOf(JUNO)], seen: BOTH })
   assert.deepEqual([view.relays, view.notice, s.world.hooks, s.world.tools.size, s.world.running], [[], undefined, [], 0, null])
   assert.ok(s.world.services.includes('uninstall shared'))
   assert.deepEqual([...s.sys.files.keys()].filter((f) => f.startsWith(DATA) || f === CONFIG), [])
   assert.ok(s.sys.files.has('/home/u/.local/share/orca-relay/bots/other/relay.db'))
+})
+
+type Scene = Awaited<ReturnType<typeof scene>>
+/** Every file of the relay for several, without what only says how it runs. */
+const kept = (s: Scene) => [...s.sys.files].filter(([f]) => f === CONFIG || (f.startsWith(DATA) && f !== RECORD)).map(([f, text]) => `${f} ${text}`)
+const OLD = '/home/u/.config/orca-relay/bots/bot-1/relay.toml'
+const removals = (s: Scene) => [
+  () => s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: BOTH }),
+  () => s.worker.request('relay.removeBot', { botId: JUNO.id, keepWebhook: true })
+]
+
+test('nothing is removed while a move or an undo has not finished, whoever noted it', async () => {
+  const half = (state: string) => (s: Scene) => storageOf({ whole: s.worker } as never).set('moves', { [OLD]: { botId: NOVA.id, bot: 'Nova', state, port: 7781 } } as never)
+  const noted = (stage: string) => (s: Scene) => void s.sys.files.set(`${DATA}/moves/m1.json`, JSON.stringify({ stage, bot: NOVA, config: OLD }))
+  for (const begun of [half('moving'), half('undoing'), noted('going'), noted('back')]) {
+    const s = await scene({ inRelay: [NOVA, JUNO] })
+    await begun(s)
+    const before = kept(s)
+    for (const remove of removals(s)) await assert.rejects(remove(), /move of Nova’s relay has not finished/)
+    assert.deepEqual([kept(s), s.world.calls, !!s.world.running], [before, [], true])
+    await stop?.()
+  }
+  // One that is finished holds nothing back.
+  const s = await scene({ inRelay: [NOVA, JUNO] })
+  await noted('here')(s)
+  await removals(s)[0]()
+  assert.deepEqual(kept(s), [])
+})
+
+test('a move that begins while the relay stops keeps its files', async () => {
+  const s = await scene({ inRelay: [NOVA, JUNO], mode: 'service' })
+  const { run } = s.sys
+  s.sys.run = async (program, args, ...rest) => {
+    if (args.includes('service') && args.at(-1) === 'stop') s.sys.files.set(`${DATA}/moves/m1.json`, JSON.stringify({ stage: 'going', bot: NOVA, config: OLD }))
+    return run(program, args, ...rest)
+  }
+  const before = kept(s)
+  await assert.rejects(removals(s)[0](), /has not finished/)
+  assert.deepEqual(kept(s).slice(0, before.length), before)
+  assert.ok(s.record())
+})
+
+test('while a bot is being added, no other relay is removed', async () => {
+  const lyra = { id: 'bot-3', name: 'Lyra' }
+  const s = await scene({ bots: [NOVA, JUNO, lyra], inRelay: [NOVA] })
+  const own = '/home/u/.config/orca-relay/bots/bot-juno'
+  s.sys.files.set(`${own}/relay.toml`, 'settings')
+  await storageOf({ whole: s.worker } as never).set('managed', { [JUNO.id]: { instance: 'bot-juno', configFile: `${own}/relay.toml`, port: 7795, mode: 'orca', stopped: true } } as never)
+  let go = () => {}
+  const held = new Promise<void>((r) => { go = r })
+  const { fetch } = s.sys
+  s.sys.fetch = async (url, init) => {
+    if (init?.method === 'POST' && url.endsWith('/v1/bots')) await held
+    return fetch(url, init)
+  }
+  const adding = s.worker.request('relay.create', { botId: lyra.id, mode: 'orca' })
+  await new Promise((r) => setTimeout(r, 50))
+  await assert.rejects(s.worker.request('relay.removeRelay', { relay: JUNO.id, keepWebhook: true }), /being set up, moved or removed/)
+  assert.ok(s.sys.files.has(`${own}/relay.toml`))
+  go()
+  assert.deepEqual(shared(await adding)?.bots, [NOVA.id, lyra.id])
+})
+
+test('what was confirmed for another relay, or for this one as it was, is refused', async () => {
+  const s = await scene({ inRelay: [NOVA, JUNO] })
+  const before = kept(s)
+  const remove = (seen?: ShownRelay) => s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: true, ...(seen ? { seen } : {}) })
+  for (const seen of [undefined, { ...BOTH, bots: [NOVA.id] }, { ...BOTH, configFile: OLD }, { ...BOTH, connections: ['whatsapp'] }]) {
+    await assert.rejects(remove(seen), /nothing was changed/)
+  }
+  await assert.rejects(s.worker.request('relay.stop', { relay: SHARED, seen: { bots: [NOVA.id] } }), /nothing was changed/)
+  assert.deepEqual([kept(s), !!s.world.running], [before, true])
+  assert.deepEqual((await remove(BOTH)).relays, [])
+})
+
+test('a file in use holds the removal up, not back: the next one finishes, and no bot returns', async () => {
+  for (const held of [CONFIG, `${DATA}/logs`, `${DATA}/bots`]) {
+    const s = await scene({ inRelay: [NOVA, JUNO] })
+    s.sys.files.set(`${DATA}/logs/relay.log`, 'log')
+    const { remove } = s.sys
+    let locked = true
+    s.sys.remove = async (path) => {
+      // As Windows does it: the rest of a folder goes, the file in use stays.
+      const within = [...s.sys.files].filter(([f]) => f === held || f.startsWith(`${held}/`))
+      if (!locked || !within.length || !(held === path || held.startsWith(`${path}/`))) return remove(path)
+      await remove(path)
+      const [file, text] = within[0]
+      s.sys.files.set(file, text)
+      throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${file}'`), { code: 'EBUSY', path: file })
+    }
+    await assert.rejects(removals(s)[0](), /in use/)
+    assert.ok(s.record()?.removal, held)
+    // Halfway, it is still there to be removed, and is not taken for a new one.
+    const view = await s.worker.request('relay.view')
+    assert.equal(shared(view)?.link.mode, 'orca', held)
+    await assert.rejects(s.worker.request('relay.create', { botId: NOVA.id, mode: 'orca' }), /did not finish|already has/)
+    if (!s.sys.files.has(CONFIG)) await assert.rejects(s.worker.request('relay.start', { relay: SHARED }), /settings are deleted/)
+    locked = false
+    const row = shared(await s.worker.request('relay.view'))!
+    assert.deepEqual((await s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: { bots: row.bots } })).relays, [], held)
+    assert.deepEqual([kept(s), s.record()], [[], null], held)
+    s.world.bots = []
+    assert.deepEqual(shared(await s.worker.request('relay.create', { botId: NOVA.id, mode: 'orca' }))?.bots, [NOVA.id], held)
+    await stop?.()
+  }
+})
+
+test('settings an earlier shared relay left are not used for a new one', async () => {
+  const s = await scene()
+  s.sys.files.set(CONFIG, `version = 2\nstate_dir = "${DATA}"\n[api]\nlisten = "127.0.0.1:7799"\n[[bot]]\nid = "${JUNO.id}"\nname = "Juno"\n`)
+  await assert.rejects(s.worker.request('relay.create', { botId: NOVA.id, mode: 'orca' }), /earlier shared relay with Juno/)
+  assert.equal(s.world.running, null)
+})
+
+test('the record of the shared relay: every change stays, and a file in use is tried again', async () => {
+  const s = await scene()
+  const m = { instance: 'shared', configFile: CONFIG, port: 7790, mode: 'orca' as const }
+  const { rename } = s.sys
+  let busy = 3
+  s.sys.rename = async (from, to) => {
+    if (busy-- > 0) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
+    return rename(from, to)
+  }
+  await writeShared(s.sys, m)
+  await Promise.all([
+    changeShared(s.sys, (now) => ({ ...now, stopped: true })),
+    changeShared(s.sys, (now) => ({ ...now, updateError: 'x' })),
+    changeShared(s.sys, (now) => ({ ...now, cleanup: { [JUNO.id]: 'y' } }))
+  ])
+  assert.deepEqual(await readShared(s.sys), { ...m, stopped: true, updateError: 'x', cleanup: { [JUNO.id]: 'y' } })
+  assert.deepEqual([...s.sys.files.keys()].filter((f) => f.endsWith('.new')), [])
+})
+
+test('a record that cannot be read is said, not taken for none', async () => {
+  const s = await scene({ inRelay: [NOVA] })
+  s.sys.files.set(RECORD, '{"port": 77')
+  assert.match((await s.worker.request('relay.view')).problem ?? '', /cannot be read.*damaged/)
+  await assert.rejects(s.worker.request('relay.create', { botId: JUNO.id, mode: 'orca' }), /cannot be read/)
+  assert.equal(s.sys.files.get(RECORD), '{"port": 77')
+})
+
+test('the relay for several leaves alone the port of a relay that waits to move into it', async () => {
+  const s = await scene()
+  await storageOf({ whole: s.worker } as never).set('moves', { '/srv/relay.toml': { botId: JUNO.id, bot: 'Juno', state: 'waiting', port: 7781 } } as never)
+  await s.worker.request('relay.create', { botId: NOVA.id, mode: 'orca' })
+  assert.ok(Number(s.record()?.port) > 7781, String(s.record()?.port))
 })
 
 test('a new program for new relays leaves those that are there with theirs', async () => {

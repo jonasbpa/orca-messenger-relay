@@ -68,9 +68,10 @@ function BotPage({ v }: { v: Linked }) {
       {row.shared && row.link.mode ? (
         <Card title="Remove from relay" icon="trash">
           <div class="stack">
+            {s.removalWaits ? <Note tone="warn">{s.removalWaits}</Note> : null}
             <p class="muted small">Takes {v.bot.name} out of the shared relay. Its connections and the other bots stay. You confirm first.</p>
             <div class="row">
-              <Button icon="trash" variant="danger" onClick={() => s.askRemoveBot(v.bot.id)}>Remove {v.bot.name}…</Button>
+              <Button icon="trash" variant="danger" disabled={!!s.removalWaits} onClick={() => s.askRemoveBot(v.bot.id)}>Remove {v.bot.name}…</Button>
             </div>
           </div>
         </Card>
@@ -421,7 +422,7 @@ function WebhookAutomation({ v }: { v: Linked }) {
           <Note tone="warn">The webhook this relay has saved is not among {v.bot.name}’s webhooks in Orca, so messages may not arrive.</Note>
           {canClear ? (
             <div class="row">
-              <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.set({ confirmWebhookId: boundId ?? null })}>
+              <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.set({ confirmWebhook: boundId ? { bot: v.bot, hookId: boundId } : null })}>
                 Clear saved webhook…
               </Button>
             </div>
@@ -441,7 +442,7 @@ function WebhookAutomation({ v }: { v: Linked }) {
             <span class="muted small">{hook.state ?? 'In Orca'}</span>
           </span>
           <IconButton icon="refresh" label="Check again" onClick={() => s.loadWebhooks()} />
-          {canDelete ? <IconButton icon="trash" label="Delete webhook automation" onClick={() => s.set({ confirmWebhookId: hook.id })} /> : null}
+          {canDelete ? <IconButton icon="trash" label="Delete webhook automation" onClick={() => s.set({ confirmWebhook: { bot: v.bot, hookId: hook.id! } })} /> : null}
         </div>
       ) : (
         <div class="stack">
@@ -471,16 +472,18 @@ function savedWebhookUnlisted(v: Linked, info: import('../protocol').WebhookInfo
 
 export function ConfirmWebhookDelete() {
   const s = useStore()
-  if (!s.state.confirmWebhookId || !s.bot) return null
-  const v = s.shown
+  const asked = s.state.confirmWebhook
+  if (!asked) return null
+  const { bot } = asked
+  const v = s.shown?.bot.id === bot.id ? s.shown : null
   const clear = !!v?.link && savedWebhookUnlisted(v, s.state.hooks.info)
   return (
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-hook-title">
-        <h2 id="delete-hook-title">{clear ? `Clear ${s.bot.name}’s saved webhook?` : `Delete ${s.bot.name}’s webhook automation?`}</h2>
+        <h2 id="delete-hook-title">{clear ? `Clear ${bot.name}’s saved webhook?` : `Delete ${bot.name}’s webhook automation?`}</h2>
         <p>{clear ? 'The relay forgets the webhook URL and its signing secret.' : 'Orca deletes this automation and its run history.'} The relay keeps incoming messages until you set another webhook.</p>
         <div class="row end">
-          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmWebhookId: null })}>Cancel</Button>
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmWebhook: null })}>Cancel</Button>
           <Button icon="trash" variant="danger" busy="deleteWebhook" onClick={() => s.deleteWebhook()}>{clear ? 'Clear webhook' : 'Delete webhook'}</Button>
         </div>
       </div>

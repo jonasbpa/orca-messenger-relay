@@ -237,6 +237,11 @@ export async function dropMoved(t: Pick<MoveTools, 'sys' | 'moves' | 'save'>, bo
   const notices: string[] = []
   for (const [config, entry] of Object.entries(await t.moves())) {
     if (entry.state !== 'moved' || (botId !== undefined && entry.botId !== botId)) continue
+    // Taken back somewhere else: the relay in these folders is the bot's own again.
+    if (await t.sys.exists(config)) {
+      await t.save(config, null)
+      continue
+    }
     if (entry.managed) {
       const { configDir, dataDir } = relayFolders(t.sys, entry.managed.instance)
       for (const dir of new Set([configDir, dataDir])) {

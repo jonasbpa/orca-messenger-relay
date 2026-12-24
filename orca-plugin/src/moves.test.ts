@@ -213,3 +213,11 @@ test('for a bot that leaves for good, the settings kept for an undo go too', asy
   assert.deepEqual(Object.keys(world.moves), ['/srv/relay.toml'])
   assert.match((await dropMoved(t))[0], /srv\/relay\.toml\.moved, with its tokens/)
 })
+
+test('a relay that is the bot’s own again is never deleted as the rest of a move', async () => {
+  const { sys, world, t } = scene({ entry: { ...nova, state: 'moved' } })
+  sys.files.set(CONFIG, 'settings')
+  sys.files.set(`${DATA}/connectors/whatsapp/session`, 'login')
+  assert.deepEqual(await dropMoved(t), [])
+  assert.deepEqual([sys.files.get(CONFIG), sys.files.get(`${DATA}/connectors/whatsapp/session`), world.moves], ['settings', 'login', {}])
+})

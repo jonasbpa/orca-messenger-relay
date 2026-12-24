@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, MoveRow, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RemovalWebhook, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
+import type { Bot, BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, MoveRow, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RemovalWebhook, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkChannel,
@@ -29,7 +29,7 @@ import {
 } from './logic'
 import { webhookPrompt } from '../inbox'
 import { plain } from '../plain'
-import { botView, partOf, relayOfBot, seenOf, SHARED, type Linked, type Unlinked } from '../shown'
+import { botView, partOf, relayOfBot, seenOf, SHARED, shownAs, type Linked, type Unlinked } from '../shown'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -91,6 +91,8 @@ export type State = {
   /** The relay opened on the Relay tab. */
   relayKey: string | null
   relayUpgrade: { version: string; running: string } | null
+  /** The relay the update or the local build being confirmed is for. */
+  upgradeFor: RelayRow | null
   localBuildPath: string
   localBuild: LocalRelayBuild | null
   trustLocalBuild: boolean
@@ -120,16 +122,17 @@ export type State = {
   asked: boolean
   /** Invites made in this panel run, by `keyOf` (the code is shown only here). */
   invites: Record<string, NewInvite>
-  /** The remove-relay confirmation is open. */
-  confirmRemove: boolean
-  /** The relay without a bot whose removal is being confirmed, by bot ID. */
-  confirmLeft: string | null
+  /** The relay whose removal is being confirmed, as it was when that was asked. Each confirmation keeps
+   *  what it is about: what the panel shows can become something else while it is open. */
+  confirmRemove: RelayRow | null
+  /** The relay without a bot whose removal is being confirmed. */
+  confirmLeft: { botId: string; shared: boolean } | null
   /** The step the last attempt failed at and what is left, shown in the confirmation. */
   removeError: string | null
   /** The confirmation to delete the downloaded programs is open. */
   confirmProgram: boolean
   /** The move into the shared relay being confirmed; `notes` null: still being checked. */
-  confirmMove: { config: string; bot: string; own: boolean; notes: string[] | null; creates?: RelayMode; error?: string } | null
+  confirmMove: { config: string; botId: string; bot: string; own: boolean; notes: string[] | null; creates?: RelayMode; error?: string } | null
   /** The move whose undo is being confirmed, by its settings file. */
   confirmUndo: string | null
   keepWebhook: boolean
@@ -145,8 +148,8 @@ export type State = {
   /** The bot whose removal from the shared relay is being confirmed. */
   confirmBot: string | null
   /** Stopping a relay that serves several bots is being confirmed. */
-  confirmStop: boolean
-  confirmWebhookId: string | null
+  confirmStop: RelayRow | null
+  confirmWebhook: { bot: Bot; hookId: string } | null
   /** Replace was pressed on the saved signing secret: its field asks for the new one. */
   replaceSecret: boolean
   /** The saved webhook URL is being replaced: its field shows again. */
@@ -174,6 +177,7 @@ export function initial(): State {
     confirmOne: null,
     relayKey: null,
     relayUpgrade: null,
+    upgradeFor: null,
     localBuildPath: '',
     localBuild: null,
     trustLocalBuild: false,
@@ -197,7 +201,7 @@ export function initial(): State {
     saves: {},
     asked: false,
     invites: {},
-    confirmRemove: false,
+    confirmRemove: null,
     confirmLeft: null,
     removeError: null,
     confirmProgram: false,
@@ -208,8 +212,8 @@ export function initial(): State {
     lookingUp: false,
     alsoDelete: {},
     confirmBot: null,
-    confirmStop: false,
-    confirmWebhookId: null,
+    confirmStop: null,
+    confirmWebhook: null,
     replaceSecret: false,
     replaceUrl: false,
     hooks: { status: 'idle', info: null },
@@ -235,8 +239,8 @@ function refusal(name: string, err: unknown): unknown {
 
 /** What belongs to the bot shown: another bot starts clean, so nothing pasted for one lands at another. */
 const ofOneBot = () => {
-  const { urlPaste, urlNote, secretPaste, secretNote, pendingWebhookUrl, asked, confirmWebhookId, replaceSecret, replaceUrl, hooks } = initial()
-  return { urlPaste, urlNote, secretPaste, secretNote, pendingWebhookUrl, asked, confirmWebhookId, replaceSecret, replaceUrl, hooks }
+  const { urlPaste, urlNote, secretPaste, secretNote, pendingWebhookUrl, asked, confirmWebhook, replaceSecret, replaceUrl, hooks } = initial()
+  return { urlPaste, urlNote, secretPaste, secretNote, pendingWebhookUrl, asked, confirmWebhook, replaceSecret, replaceUrl, hooks }
 }
 
 export class Store {
@@ -279,7 +283,8 @@ export class Store {
     if (id !== this.bot?.id) this.set({ botId: id, ...ofOneBot() })
   }
 
-  /** The relay the Relay tab shows: the one opened there, else the only one. */
+  /** The relay the Relay tab shows: the one opened there, else the only one. Only for showing it:
+   *  what is done names its relay, because this can become another one meanwhile. */
   get relay(): RelayRow | null {
     const rows = this.state.view?.relays ?? []
     return rows.find((r) => r.key === this.state.relayKey) ?? (rows.length === 1 ? rows[0] : null)
@@ -342,7 +347,42 @@ export class Store {
     }
     // Selecting a bot in Orca shows that one, and what was typed for the other goes.
     const other = this.state.view !== null && this.state.view.selected !== next.selected
-    this.set({ view: next, drafts, ...(other ? { botId: null, addBot: null, ...ofOneBot() } : {}) })
+    const closed = this.outdated(next)
+    this.set({ view: next, drafts, ...(other ? { botId: null, addBot: null, ...ofOneBot() } : {}), ...closed })
+    if (Object.keys(closed).length && !this.state.busy) {
+      this.toast('info', 'What you were about to confirm is not there any more, so nothing was changed.')
+    }
+  }
+
+  /** The confirmations whose relay, bot or connection this view does not have any more. */
+  private outdated(next: View): Partial<State> {
+    const { confirmRemove, confirmStop, upgradeFor, relayUpgrade, localBuild, confirmBot, confirmLeft, confirmMove, confirmUndo, confirmOne, confirmWebhook } = this.state
+    const row = (r: RelayRow) => next.relays.find((x) => x.key === r.key)
+    const move = (config: string, botId?: string) => next.moves?.find((m) => m.config === config && (!botId || m.botId === botId))
+    return {
+      ...(confirmRemove && !row(confirmRemove)?.link.mode ? { confirmRemove: null } : {}),
+      ...(confirmStop && !row(confirmStop) ? { confirmStop: null } : {}),
+      ...(upgradeFor && (relayUpgrade || localBuild) && !row(upgradeFor) ? { upgradeFor: null, relayUpgrade: null, localBuild: null, trustLocalBuild: false } : {}),
+      ...(confirmBot && !next.relays.find((r) => r.shared)?.bots.includes(confirmBot) ? { confirmBot: null } : {}),
+      ...(confirmLeft && !next.left?.some((l) => l.botId === confirmLeft.botId && !!l.shared === confirmLeft.shared) ? { confirmLeft: null } : {}),
+      ...(confirmMove && !move(confirmMove.config, confirmMove.botId) && !next.relays.some((r) => r.key === confirmMove.botId && r.configFile === confirmMove.config) ? { confirmMove: null } : {}),
+      ...(confirmUndo && move(confirmUndo)?.state !== 'moved' ? { confirmUndo: null } : {}),
+      ...(confirmWebhook && !next.bots.some((b) => b.id === confirmWebhook.bot.id) ? { confirmWebhook: null } : {}),
+      ...(confirmOne && !this.sameOwners(confirmOne, connectionsOf(next).find((c) => keyOf(c) === confirmOne.key)) ? { confirmOne: null } : {})
+    }
+  }
+
+  /** Whether the groups that are to change hands still belong to whom the confirmation said. */
+  private sameOwners(asked: NonNullable<State['confirmOne']>, c: Connection | null | undefined): boolean {
+    if (!c) return false
+    const routes = shownRoutes(c, this.draft(c))
+    return asked.groups.every((g) => routes.some((r) => r.id === g.id && r.bot === g.from))
+  }
+
+  /** Why nothing can be removed now: a move that has not finished. The worker checks it too. */
+  get removalWaits(): string | null {
+    const half = this.state.view?.moves?.find((m) => m.state === 'moving' || m.state === 'undoing')
+    return half ? `The move of ${half.bot}’s relay has not finished. Until it has, nothing can be removed.` : null
   }
 
   async refresh(): Promise<void> {
@@ -421,14 +461,13 @@ export class Store {
     return this.act('removeProgram', () => this.bridge.request('relay.removeProgram', {}, SLOW), 'orca-relay removed from this computer.')
   }
 
-  async checkRelayUpgrade(): Promise<void> {
-    const relay = this.relay
+  async checkRelayUpgrade(relay: RelayRow): Promise<void> {
     if (!relay || this.state.busy) return
     this.set({ busy: 'checkUpgrade', toast: null })
     try {
       const offer = await this.bridge.request('relay.checkUpgrade', { relay: relay.key }) as State['relayUpgrade']
       if (this.relay?.key !== relay.key) return
-      if (offer) this.set({ relayUpgrade: offer })
+      if (offer) this.set({ relayUpgrade: offer, upgradeFor: relay })
       else this.toast('info', 'No compatible verified release is published for this computer yet.')
     } catch (err) {
       if (this.relay?.key === relay.key) this.toast('danger', message(err))
@@ -438,10 +477,9 @@ export class Store {
   }
 
   async upgradeRelay(): Promise<void> {
-    const relay = this.relay
-    const offer = this.state.relayUpgrade
+    const { upgradeFor: relay, relayUpgrade: offer } = this.state
     if (!relay || !offer || this.state.busy) return
-    this.set({ relayUpgrade: null })
+    this.set({ relayUpgrade: null, upgradeFor: null })
     await this.act('upgrade', () => this.bridge.request('relay.upgrade', { relay: relay.key, ...offer }, SLOW),
       `The relay is running on v${offer.version}.`)
     this.stillUpdating(relay.key)
@@ -451,13 +489,12 @@ export class Store {
     return this.bridge.localExecutableSelection === true
   }
 
-  async reviewLocalBuild(): Promise<void> {
-    const relay = this.relay
+  async reviewLocalBuild(relay: RelayRow): Promise<void> {
     if (!relay || this.state.busy || !this.canSelectLocalBuild || !this.state.localBuildPath.trim()) return
     this.set({ busy: 'reviewLocalBuild', toast: null, trustLocalBuild: false })
     try {
       const offer = await this.bridge.request('relay.reviewLocalBuild', { relay: relay.key, path: this.state.localBuildPath }) as LocalRelayBuild
-      if (this.relay?.key === relay.key) this.set({ localBuild: offer })
+      if (this.relay?.key === relay.key) this.set({ localBuild: offer, upgradeFor: relay })
     } catch (err) {
       if (this.relay?.key === relay.key) this.toast('danger', message(err))
     } finally {
@@ -466,8 +503,7 @@ export class Store {
   }
 
   /** The system's file dialog for the build, then the same review (path and SHA-256). */
-  async chooseLocalBuild(): Promise<void> {
-    const relay = this.relay
+  async chooseLocalBuild(relay: RelayRow): Promise<void> {
     if (!relay || this.state.busy || !this.canSelectLocalBuild) return
     this.set({ busy: 'chooseLocalBuild', toast: null })
     let picked: { path: string | null; supported: boolean } | null = null
@@ -485,14 +521,13 @@ export class Store {
     }
     if (!picked.path) return
     this.set({ localBuildPath: picked.path })
-    await this.reviewLocalBuild()
+    await this.reviewLocalBuild(relay)
   }
 
   async useLocalBuild(): Promise<void> {
-    const relay = this.relay
-    const offer = this.state.localBuild
+    const { upgradeFor: relay, localBuild: offer } = this.state
     if (!relay || !offer || !this.state.trustLocalBuild || this.state.busy || !this.canSelectLocalBuild) return
-    this.set({ localBuild: null, trustLocalBuild: false })
+    this.set({ localBuild: null, trustLocalBuild: false, upgradeFor: null })
     await this.act('upgrade', () => this.bridge.request('relay.useLocalBuild', {
       relay: relay.key, reviewId: offer.reviewId, trusted: true
     }, SLOW), `The relay is running on the selected build.`)
@@ -511,8 +546,8 @@ export class Store {
   }
 
   /** Opens the confirmation, and asks meanwhile whether and how it can move. */
-  async askMove(config: string, bot: string, own: boolean): Promise<void> {
-    const asked = { config, bot, own, notes: null }
+  async askMove(config: string, { id: botId, name: bot }: Bot, own: boolean): Promise<void> {
+    const asked = { config, botId, bot, own, notes: null }
     this.set({ confirmMove: asked })
     const answer = await this.bridge.request('relay.checkMove', { config }, EDIT).then(
       (a) => a as { notes: string[]; creates?: RelayMode }, (err) => ({ notes: [], error: message(err) }))
@@ -523,7 +558,7 @@ export class Store {
     const asked = this.state.confirmMove
     if (!asked?.notes || asked.error) return false
     this.set({ confirmMove: null })
-    const ok = await this.act('move', () => this.bridge.request('relay.move', { config: asked.config }, SLOW), `${asked.bot} is in the shared relay now.`)
+    const ok = await this.act('move', () => this.bridge.request('relay.move', { config: asked.config, botId: asked.botId }, SLOW), `${asked.bot} is in the shared relay now.`)
     if (!ok) await this.refresh()
     else this.stillMoving(asked.config)
     return ok
@@ -544,7 +579,7 @@ export class Store {
     if (!config || !move) return false
     let notice: string | undefined
     const ok = await this.act(`undoMove:${config}`, async () => {
-      const next = await this.bridge.request('relay.undoMove', { config }, SLOW) as View & { notice?: string }
+      const next = await this.bridge.request('relay.undoMove', { config, botId: move.botId }, SLOW) as View & { notice?: string }
       notice = next.notice
       return next
     }, `${move.bot} has its own relay again.`)
@@ -593,35 +628,29 @@ export class Store {
     return ok
   }
 
-  unlink(): Promise<boolean> {
-    const relay = this.relay
-    if (!relay) return Promise.resolve(false)
+  unlink(relay: RelayRow): Promise<boolean> {
     return this.act('unlink', () => this.bridge.request('relay.unlink', { relay: relay.key }, SLOW), 'Relay unlinked.')
   }
 
-  start(): Promise<boolean> {
-    const relay = this.relay
-    if (!relay) return Promise.resolve(false)
+  start(relay: RelayRow): Promise<boolean> {
     return this.act('start', () => this.bridge.request('relay.start', { relay: relay.key }, SLOW), 'Relay started.')
   }
 
   /** Stopping a relay silences every bot in it, so with more than one that is said first. */
-  askStop(): Promise<boolean> {
-    if ((this.relay?.bots.length ?? 0) < 2) return this.stop()
-    this.set({ confirmStop: true })
+  askStop(relay: RelayRow): Promise<boolean> {
+    if (relay.bots.length < 2) return this.stop(relay)
+    this.set({ confirmStop: relay })
     return Promise.resolve(false)
   }
 
-  stop(): Promise<boolean> {
-    const relay = this.relay
-    this.set({ confirmStop: false })
+  stop(relay = this.state.confirmStop): Promise<boolean> {
+    const seen = this.state.confirmStop ? shownAs(this.state.confirmStop) : undefined
+    this.set({ confirmStop: null })
     if (!relay) return Promise.resolve(false)
-    return this.act('stop', () => this.bridge.request('relay.stop', { relay: relay.key }, SLOW), 'Relay stopped.')
+    return this.act('stop', () => this.bridge.request('relay.stop', { relay: relay.key, seen }, SLOW), 'Relay stopped.')
   }
 
-  setMode(mode: RelayMode): Promise<boolean> {
-    const relay = this.relay
-    if (!relay) return Promise.resolve(false)
+  setMode(relay: RelayRow, mode: RelayMode): Promise<boolean> {
     return this.act(
       `mode:${mode}`,
       () => this.bridge.request('relay.setMode', { relay: relay.key, mode }, SLOW),
@@ -630,16 +659,12 @@ export class Store {
   }
 
   /** Removes the logon service a failed switch left behind. */
-  removeLeftService(): Promise<boolean> {
-    const relay = this.relay
-    if (!relay) return Promise.resolve(false)
+  removeLeftService(relay: RelayRow): Promise<boolean> {
     return this.act('leftService', () => this.bridge.request('relay.setMode', { relay: relay.key, mode: 'orca' }, SLOW), 'The logon service was removed.')
   }
 
   /** Registers the logon service of a relay that runs without one. */
-  registerService(): Promise<boolean> {
-    const relay = this.relay
-    if (!relay) return Promise.resolve(false)
+  registerService(relay: RelayRow): Promise<boolean> {
     return this.act('registerService', () => this.bridge.request('relay.setMode', { relay: relay.key, mode: 'service' }, SLOW), 'The relay starts at logon now.')
   }
 
@@ -837,9 +862,12 @@ export class Store {
   async takeOver(): Promise<boolean> {
     const asked = this.state.confirmOne
     const c = asked && this.connector(asked.key)
-    if (!asked || !c) return false
+    if (!asked || !this.sameOwners(asked, c)) {
+      this.set({ confirmOne: null })
+      return false
+    }
     this.set({ confirmOne: null, several: { ...this.state.several, [asked.key]: false } })
-    return this.setRoutes(c, asked.groups.map((g) => g.id), { bot: asked.bot })
+    return this.setRoutes(c!, asked.groups.map((g) => g.id), { bot: asked.bot })
   }
 
   /** Saves one of a connector's own settings; what is wrong with it, or null once it is saved. */
@@ -1218,9 +1246,9 @@ export class Store {
   }
 
   /** Removes a relay the panel set up (after the owner confirmed). */
-  askRemove(): void {
-    this.set({ confirmRemove: true, removeError: null, keepWebhook: false, ...this.boundHooks() })
-    if (this.relay) void this.lookUpWebhooks(this.relay.key)
+  askRemove(relay: RelayRow): void {
+    this.set({ confirmRemove: relay, removeError: null, keepWebhook: false, ...this.boundHooks(relay) })
+    void this.lookUpWebhooks(relay.key)
   }
 
   /** Asks which webhooks a removal deletes, so that the confirmation names them. Without an answer
@@ -1249,9 +1277,9 @@ export class Store {
   }
 
   /** The relay's webhooks as the confirmation names them. */
-  private boundHooks(): Pick<State, 'removeHookId' | 'removeHookIds'> {
-    const bots = this.relay?.relay?.bots
-    if (!this.relay?.shared) return { removeHookId: this.boundHook(bots?.[0]), removeHookIds: undefined }
+  private boundHooks(row: RelayRow): Pick<State, 'removeHookId' | 'removeHookIds'> {
+    const bots = row.relay?.bots
+    if (!row.shared) return { removeHookId: this.boundHook(bots?.[0]), removeHookIds: undefined }
     // One that cannot say leaves the looking up to the worker.
     const ids = bots?.every((b) => b.webhook) ? bots.flatMap((b) => b.webhook?.orcaHookId ?? []) : undefined
     return { removeHookId: undefined, removeHookIds: ids }
@@ -1279,9 +1307,16 @@ export class Store {
     if (removed) this.set({ confirmBot: null })
     else {
       await this.refresh()
-      this.set(this.shared?.bots.includes(id) ? { removeHookId: this.boundHook(partOf(this.shared, id)) } : { confirmBot: null })
+      if (this.shared?.bots.includes(id)) this.set({ confirmBot: id, removeHookId: this.boundHook(partOf(this.shared, id)) })
+      else this.notConfirmed({ confirmBot: null })
     }
     return removed
+  }
+
+  /** Closes a confirmation whose relay is gone after a failure, which is then said outside of it. */
+  private notConfirmed(patch: Partial<State>): void {
+    const { removeError } = this.state
+    this.set({ ...patch, toast: removeError ? { tone: 'danger', text: removeError, at: Date.now() } : null })
   }
 
   /** One removal. What was left in place is said until dismissed; a failure goes to the
@@ -1297,50 +1332,52 @@ export class Store {
   }
 
   async removeRelay(): Promise<boolean> {
-    const row = this.relay
+    const { confirmRemove: row, keepWebhook, removeHookId, removeHookIds } = this.state
     if (!row) return false
-    const { keepWebhook, removeHookId, removeHookIds } = this.state
     const removed = await this.removal('removeRelay', () =>
-      this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId, expectedHookIds: removeHookIds, alsoDelete: this.chosenHooks() }, SLOW),
+      this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId, expectedHookIds: removeHookIds, alsoDelete: this.chosenHooks(), seen: shownAs(row) }, SLOW),
     row.shared ? 'The shared relay was removed.' : `The relay was removed from ${nameOf(this.state.view?.bots ?? [], row.key)}.`)
     if (removed) {
-      this.set({ confirmRemove: false, relayKey: null })
+      this.set({ confirmRemove: null, relayKey: null })
       return true
     }
     // The confirmation stays open over what the relay looks like now: some steps may be done, and
     // the next press goes on from there. It is gone after all when only the answer took too long.
     await this.refresh()
-    this.set(this.row(row.key)?.link.mode ? this.boundHooks() : { confirmRemove: false })
+    const now = this.row(row.key)
+    if (now?.link.mode) this.set({ confirmRemove: now, ...this.boundHooks(now) })
+    else this.notConfirmed({ confirmRemove: null })
     return false
   }
 
   /** A relay whose bot Orca does not have: no bot has to be selected. */
   get leftToRemove(): LeftRelay | undefined {
-    return this.state.view?.left?.find((l) => l.botId === this.state.confirmLeft)
+    const { view, confirmLeft: asked } = this.state
+    return view?.left?.find((l) => l.botId === asked?.botId && !!l.shared === asked.shared)
   }
 
-  askRemoveLeft(botId: string): void {
-    this.set({ confirmLeft: botId, removeError: null })
+  askRemoveLeft({ botId, shared }: LeftRelay): void {
+    this.set({ confirmLeft: { botId, shared: !!shared }, removeError: null })
   }
 
   async removeLeft(): Promise<boolean> {
     const left = this.leftToRemove
     if (!left) return false
-    const removed = await this.removal('removeLeft', () => this.bridge.request('relay.removeLeft', { botId: left.botId }, SLOW),
+    const removed = await this.removal('removeLeft', () => this.bridge.request('relay.removeLeft', { botId: left.botId, shared: !!left.shared }, SLOW),
       left.shared ? `${left.bot} was taken out of the relay.` : `The relay of ${left.bot} was removed.`)
     if (removed) {
       this.set({ confirmLeft: null })
       return true
     }
     await this.refresh()
-    if (!this.leftToRemove) this.set({ confirmLeft: null, toast: this.state.removeError ? { tone: 'danger', text: this.state.removeError, at: Date.now() } : null })
+    if (!this.leftToRemove) this.notConfirmed({ confirmLeft: null })
     return false
   }
 
   async deleteWebhook(): Promise<boolean> {
-    const bot = this.bot
-    const hookId = this.state.confirmWebhookId
-    if (!bot || !hookId) return false
+    const asked = this.state.confirmWebhook
+    if (!asked) return false
+    const { bot, hookId } = asked
     let answer = { deleted: true } as { deleted: boolean; notice?: string }
     const ok = await this.act('deleteWebhook', async () => {
       const next = await this.bridge.request('relay.deleteWebhook', { botId: bot.id, hookId }, SLOW) as View & typeof answer
@@ -1351,10 +1388,8 @@ export class Store {
       const text = answer.notice ? `The saved webhook URL was cleared. ${answer.notice}` : 'The webhook was already gone in Orca. The saved URL was cleared.'
       this.set({ toast: { tone: 'info', text, at: Date.now(), ...(answer.notice ? { stays: true } : {}) } })
     }
-    if (this.bot?.id === bot.id) {
-      this.set({ confirmWebhookId: null })
-      await this.loadWebhooks()
-    }
+    this.set({ confirmWebhook: null })
+    if (this.bot?.id === bot.id) await this.loadWebhooks()
     return ok
   }
 

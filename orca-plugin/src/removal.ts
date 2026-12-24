@@ -39,6 +39,10 @@ export type Removal = {
   /** Stops the relay when it runs inside Orca. */
   stopChild(): Promise<void>
   save(managed: Managed): Promise<void>
+  /** Refuses while a move needs what is in these folders. */
+  nothingMoves(): Promise<void>
+  /** The relay for several: the record in its data folder. It goes last, by the caller. */
+  record?: string
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err)).trim().replace(/[.!]?$/, '.')
@@ -97,8 +101,9 @@ export async function clearMovedPrograms(sys: Sys): Promise<void> {
 }
 
 /** Deletes a folder; a program that is just ending can hold it for a moment (Windows), and one that
- *  runs on is moved out of it. `close` says what the owner can close when something else stays in use. */
-export async function removeFolder(sys: Sys, folder: string, close = 'Close what uses it, such as an open chat of this bot, then try again.'): Promise<void> {
+ *  runs on is moved out of it (`relay`: the relay's folder, when this is only a part of it). `close` says
+ *  what the owner can close when something else stays in use. */
+export async function removeFolder(sys: Sys, folder: string, close = 'Close what uses it, such as an open chat of this bot, then try again.', relay = folder): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       await sys.remove(folder)
@@ -108,10 +113,10 @@ export async function removeFolder(sys: Sys, folder: string, close = 'Close what
       if (!code || !['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) throw err
       if (attempt < 10) {
         await sys.sleep(500)
-        if (attempt >= 3) await moveProgramsAside(sys, folder)
+        if (attempt >= 3) await moveProgramsAside(sys, relay)
         continue
       }
-      const name = path && path !== folder ? pathsOf(sys).basename(path) : 'the folder'
+      const name = path && path !== folder ? pathsOf(sys).basename(path) : relay === folder ? 'the folder' : pathsOf(sys).basename(folder)
       throw new RelayError(`${name} is in use or protected (${code}). ${close}`, 'conflict')
     }
   }
@@ -283,6 +288,8 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
       `${r.installHint} Then remove the relay again. Nothing was removed.`, 'conflict')
   }
 
+  await r.nothingMoves()
+
   let notice: string | null = null
   const automations: { bot: string; hookId: string; automation: string }[] = []
 
@@ -297,7 +304,12 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
     return new RelayError(`Could not ${what}: ${message(err)} Still there: ${list}. Remove relay again to finish.${notice ? ` ${notice}` : ''}`, 'conflict')
   }
 
-  if (!keepWebhook) {
+  const settledBefore = m.removal?.webhook
+  if (!keepWebhook && bots && text === null && settledBefore) {
+    // An earlier attempt settled them all, before the settings went.
+    notice = 'notice' in settledBefore ? settledBefore.notice : null
+    done('webhook automation')
+  } else if (!keepWebhook) {
     const said = live && await r.webhooksOf(live)
     const written = text === null ? null : webhooksOfConfig(text)
     const notices: string[] = []
@@ -332,7 +344,7 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   }
 
   // From here on Orca must not start it again by itself.
-  m = { ...m, stopped: true }
+  m = { ...m, stopped: true, removal: { ...m.removal, ...(bots ? { bots } : {}) } }
   // Settled already: nothing to delete, or a reason not to.
   if (!keepWebhook && !automations.length) m.removal = { ...m.removal, webhook: notice ? { notice } : { deleted: true } }
   await r.save(m)
@@ -359,6 +371,9 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   } catch (err) {
     throw failed('stop the relay', err)
   }
+
+  // While it stopped, another Orca profile or the command line may have begun a move.
+  await r.nothingMoves()
 
   if (automations.length) {
     for (const { bot, hookId, automation } of automations) {
@@ -401,23 +416,40 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
       toolError = err
     }
   }
-  try {
-    await removeFolder(sys, dataDir)
-    done('data')
-    if (oneFolder) done('settings')
-  } catch (err) {
-    throw failed('delete the relay’s data', err)
-  }
-  if (!oneFolder) {
+  const deleteSettings = async () => {
     try {
-      await removeFolder(sys, configDir)
+      // The file first: whatever else stays, its bots cannot come back.
+      await removeFolder(sys, m.configFile)
+      if (!oneFolder) await removeFolder(sys, configDir)
       done('settings')
     } catch (err) {
       throw failed('delete the relay’s settings', err)
     }
   }
+  const deleteData = async () => {
+    try {
+      if (r.record) {
+        const { join, basename } = pathsOf(sys)
+        for (const name of await sys.list(dataDir)) {
+          if (name !== basename(r.record)) await removeFolder(sys, join(dataDir, name), undefined, dataDir)
+        }
+      } else {
+        await removeFolder(sys, dataDir)
+        if (oneFolder) done('settings')
+      }
+      done('data')
+    } catch (err) {
+      throw failed('delete the relay’s data', err)
+    }
+  }
+  if (r.record) {
+    await deleteSettings()
+    await deleteData()
+  } else {
+    await deleteData()
+    if (!oneFolder) await deleteSettings()
+  }
   if (toolError) {
-    // The settings that named the bots are gone, so a second attempt could not go on from here.
     if (bots) return `${notice ? `${notice} ` : ''}Could not take the relay tool from every bot: ${message(toolError)} Remove the tool orca-relay in Orca from the bots that still have it.`
     throw failed('take the relay tool from the bot', toolError)
   }
