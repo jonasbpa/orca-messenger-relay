@@ -490,3 +490,134 @@ optIn('a move Orca was closed in is taken back at the next start, and the bot ha
   }
   await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })
+
+optIn('nothing goes while an undo is stuck, a program holds a file, or the relay ends in the middle of a move', { skip }, async () => {
+  const { root, sys, env, rows, host, worker, make } = await scene(() => [{ id: 'e2e-bot', name: 'Nova' }, { id: 'e2e-other', name: 'Juno' }])
+  const { configDir, dataDir } = relayPaths(sys)
+  const holders: ReturnType<typeof spawn>[] = []
+  /** A program that works in this folder: Windows then neither moves nor deletes it. */
+  const hold = async (folder: string) => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: folder, stdio: 'ignore', windowsHide: true })
+    holders.push(child)
+    await new Promise((r) => child.once('spawn', r))
+    return async () => {
+      const ended = new Promise((r) => child.once('exit', r))
+      child.kill()
+      await ended
+    }
+  }
+  const windows = process.platform === 'win32'
+  try {
+    const juno = join(root, 'bots', 'juno')
+    await mkdir(juno)
+    await writeFile(join(juno, 'bot.json'), JSON.stringify({ id: 'e2e-other', name: 'Juno' }))
+    rows.push({ ...rows[0], id: 'folder:other', path: juno })
+    const ask = worker.whole.request as (name: string, input?: unknown) => Promise<View & { notice?: string }>
+    const of = (view: View, key: string) => view.relays.find((r) => r.key === key)
+    const until = async (what: string, ok: () => Promise<unknown>) => {
+      for (let i = 0; i < 240; i++) {
+        if (await ok()) return
+        await new Promise((r) => setTimeout(r, 250))
+      }
+      assert.fail(`${what}: ${worker.logs.join('\n')}`)
+    }
+    const sharedPid = async () => JSON.parse(await readFile(join(env.ORCA_RELAY_DISCOVERY_DIR, 'shared.json'), 'utf8')).pid as number
+    const there = (path: string) => readFile(path).then(() => true, () => false)
+
+    await make()
+    const own = { relay: 'e2e-bot' }
+    const found = await worker.request('relay.reviewConnector', { ...own, path: join(import.meta.dirname, '..', '..', 'connectors', 'template') })
+    assert.ok('review' in found, JSON.stringify(found))
+    const { id, channel } = found.suggest
+    await worker.request('relay.saveConnector', { ...own, id, review: found.review.digest, channel, enabled: true })
+    await worker.request('relay.saveConnector', { ...own, id, settings: { passphrase: 'invented' }, addAllowed: ['amelia'] })
+    const config = of(await ask('relay.view'), 'e2e-bot')!.configFile!
+    const data = join(dataDir, 'bots', (await readdir(join(dataDir, 'bots')))[0])
+    const sharedData = join(dataDir, 'bots', 'shared')
+    const [mine, theirs] = [join(data, 'connectors', id), join(sharedData, 'connectors', id)]
+    await mkdir(mine, { recursive: true })
+    await writeFile(join(mine, 'login'), 'invented')
+    /** In exactly one place. */
+    const login = async () => {
+      const at = [await there(join(mine, 'login')), await there(join(theirs, 'login'))]
+      assert.notEqual(at[0], at[1], `login: ${at}`)
+      return at[0] ? 'own' : 'shared'
+    }
+    const seen = async (key: string) => shownAs(of(await ask('relay.view'), key)!)
+
+    if (windows) {
+      // A login in use does not move, and the old relay runs again.
+      const release = await hold(mine)
+      await assert.rejects(ask('relay.move', { config }), /was not moved.*runs again as before/)
+      await release()
+      assert.equal(await login(), 'own')
+      await until('its own relay runs', async () => of(await ask('relay.view'), 'e2e-bot')?.relay)
+    }
+
+    await ask('relay.move', { config, botId: 'e2e-bot' })
+    assert.equal(await login(), 'shared')
+    // An undo that cannot put the login back.
+    await mkdir(mine, { recursive: true })
+    await writeFile(join(mine, 'other'), 'x')
+    await assert.rejects(ask('relay.undoMove', { config, botId: 'e2e-bot' }), /did not finish/)
+    assert.equal(await login(), 'shared')
+    await assert.rejects(ask('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: await seen(SHARED) }), /has not finished/)
+    assert.equal(await login(), 'shared')
+    await rm(mine, { recursive: true })
+    await ask('relay.undoMove', { config, botId: 'e2e-bot' })
+    assert.equal(await login(), 'own')
+    assert.equal(of(await ask('relay.view'), 'e2e-bot')?.link.running, true)
+
+    // The shared relay is killed in the middle of a move, then of an undo.
+    const settled = async () => {
+      const view = await ask('relay.view')
+      const half = view.moves?.find((m) => m.state === 'moving' || m.state === 'undoing')
+      if (half) await ask('relay.undoMove', { config }).catch(() => undefined)
+      return !half && view.relays.some((r) => r.bots.includes('e2e-bot') && r.relay)
+    }
+    const journal = async () => (await readdir(join(sharedData, 'moves')).catch(() => [])).find((f) => f.endsWith('.json'))
+    const stage = async () => journal().then(async (f) => f && JSON.parse(await readFile(join(sharedData, 'moves', f), 'utf8')).stage).catch(() => undefined)
+    const killIn = async (which: string, act: () => Promise<unknown>) => {
+      const pid = await sharedPid()
+      const done = act().then(() => 'through', (err: Error) => err.message)
+      for (let i = 0; i < 2000 && (await stage()) !== which; i++) await new Promise((r) => setTimeout(r, 5))
+      process.kill(pid, 'SIGKILL')
+      await done
+      await until(`settled after ${which}`, settled)
+      const where = await login()
+      const view = await ask('relay.view')
+      assert.ok(of(view, where === 'own' ? 'e2e-bot' : SHARED)?.bots.includes('e2e-bot'), `${where}: ${JSON.stringify(view.relays)}`)
+      return where
+    }
+    if (await killIn('going', () => ask('relay.move', { config })) === 'own') await ask('relay.move', { config })
+    assert.equal(await login(), 'shared')
+    if (await killIn('back', () => ask('relay.undoMove', { config })) === 'shared') await ask('relay.undoMove', { config })
+    assert.equal(await login(), 'own')
+
+    // Another bot in the shared relay; Nova's own one goes, with a file in use on Windows.
+    await ask('relay.create', { botId: 'e2e-other', mode: 'orca' })
+    const remove = async (key: string) => ask('relay.removeRelay', { relay: key, keepWebhook: true, seen: await seen(key) })
+    const whileHeld = async (key: string, folder: string) => {
+      if (windows) {
+        const release = await hold(folder)
+        await assert.rejects(remove(key), /in use or protected/)
+        assert.ok(of(await ask('relay.view'), key)?.link.mode, 'it can be removed again')
+        await release()
+      }
+      return remove(key)
+    }
+    const left = await whileHeld('e2e-bot', mine)
+    assert.deepEqual([left.relays.map((r) => [r.key, r.bots]), left.notice], [[[SHARED, ['e2e-other']]], undefined])
+    const inbox = join(sharedData, 'bots')
+    const gone = await whileHeld(SHARED, inbox)
+    assert.deepEqual([gone.relays, host.data().storage.managed, host.data().storage.moves ?? {}], [[], {}, {}])
+    for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
+    // Nobody comes back with a new one.
+    const again = await ask('relay.create', { botId: 'e2e-bot', mode: 'orca' })
+    assert.deepEqual(of(again, SHARED)?.bots, ['e2e-bot'])
+  } finally {
+    for (const child of holders) child.kill()
+    await worker.deactivate()
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})
