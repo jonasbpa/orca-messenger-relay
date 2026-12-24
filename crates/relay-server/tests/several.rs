@@ -275,7 +275,14 @@ async fn relay_with(name: &str, edit: impl FnOnce(String) -> String, prepare: im
     let file = dir.join("relay.toml");
     std::fs::write(&file, edit(settings(&nova.url, &atlas.url, port))).unwrap();
     prepare(&dir);
+    run_in(dir, nova, atlas).await
+}
+
+/// Starts the relay of a folder that is ready, as at the first start or a later one.
+async fn run_in(dir: PathBuf, nova: Hook, atlas: Hook) -> Relay {
+    let file = dir.join("relay.toml");
     let config = relay_server::config::load(Some(&file), &Env::new(), &dir).unwrap();
+    let listen = config.api.listen;
     let mocks: HashMap<&'static str, Arc<Mock>> = [("tg", "telegram"), ("wa", "whatsapp")]
         .map(|(id, platform)| (id, Arc::new(Mock { platform, ..Default::default() })))
         .into();
@@ -292,7 +299,7 @@ async fn relay_with(name: &str, edit: impl FnOnce(String) -> String, prepare: im
             let _ = stopped.await;
         },
     ));
-    let base = format!("http://127.0.0.1:{port}");
+    let base = format!("http://{listen}");
     // Not only an answer on the port: another test's relay could have taken it.
     if held {
         eventually(|| discovery.join("shared.json").exists()).await;
@@ -335,10 +342,16 @@ impl Relay {
         (status, body)
     }
 
-    async fn stop(mut self) {
+    async fn stop(self) {
+        let dir = self.end().await.0;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Stops it and leaves its folder, for another start.
+    async fn end(mut self) -> (PathBuf, Hook, Hook) {
         let _ = self.stop.take().unwrap().send(());
         self.done.await.unwrap().unwrap();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        (self.dir, self.nova, self.atlas)
     }
 }
 
@@ -1171,6 +1184,8 @@ async fn messages_wait_while_an_update_is_checked() {
     )
     .await;
     let (tg, wa) = (relay.mocks["tg"].clone(), &relay.mocks["wa"]);
+    // WhatsApp does not offer a message again, so it is kept, and its connection is still heard.
+    assert!(wa.send(message("w1", WA_CHAT, "15550100100", "meanwhile")).await.unwrap().accepted);
     // Whoever checks sees the connections; the bots get nothing, old or new.
     let sent = tokio::spawn({
         let tg = tg.clone();
@@ -1187,7 +1202,7 @@ async fn messages_wait_while_an_update_is_checked() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!sent.is_finished() && relay.nova.calls().is_empty());
+    assert!(!sent.is_finished() && relay.nova.calls().is_empty() && relay.atlas.calls().is_empty());
 
     std::fs::remove_file(marker(&relay.dir)).unwrap();
     assert!(sent.await.unwrap().unwrap().accepted);
@@ -1196,6 +1211,8 @@ async fn messages_wait_while_an_update_is_checked() {
         texts.contains("from before") && texts.contains("new")
     })
     .await;
+    assert_eq!(relay.atlas.wait(1).await[0]["text"], "meanwhile");
+    assert!(!relay.dir.join("arrived-while-checking.jsonl").exists());
     relay.stop().await;
 
     // Stopped before a decision: the message was not taken, and the file says so.
@@ -1208,6 +1225,70 @@ async fn messages_wait_while_an_update_is_checked() {
     assert!(sent.await.unwrap().is_err());
     assert!(marker(&relay.dir).exists() && relay.nova.calls().is_empty());
     let _ = std::fs::remove_dir_all(&relay.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_goes_back_loses_no_message() {
+    let marker = |dir: &Path| dir.join("checking-update");
+    let relay = relay_with("trial-kept", |t| t, |dir| std::fs::write(marker(dir), "").unwrap()).await;
+    let (tg, wa) = (relay.mocks["tg"].clone(), relay.mocks["wa"].clone());
+    // The databases as they were copied before the update.
+    let copies: Vec<(PathBuf, Vec<u8>)> = ["connections.db", "bots/nova/relay.db", "bots/atlas/relay.db"]
+        .map(|f| relay.dir.join(f))
+        .into_iter()
+        .map(|f| {
+            // Everything in the one file.
+            let store = relay_store::Store::open(&f).unwrap();
+            drop(store);
+            let bytes = std::fs::read(&f).unwrap();
+            (f, bytes)
+        })
+        .collect();
+    let telegram = tokio::spawn(async move { tg.send(message("1", "42", "42", "on Telegram")).await });
+    let private = with_file(&wa, message("w1", WA_CHAT, "15550100100", "a file"), "a.txt", "content");
+    assert!(wa.send(private).await.unwrap().accepted);
+    let group = in_group(message("w2", WA_GROUP, "15550100100", "in the group"), true);
+    assert!(wa.send(group).await.unwrap().accepted);
+    // What the connection says after a message is heard: a broken update must not look sound.
+    let sink = wa.sink.lock().unwrap().clone().unwrap();
+    sink.status(Status::new(ConnectorState::LoggedOut, None)).await;
+    let owner = relay.key("");
+    let mut state = Value::Null;
+    for _ in 0..100 {
+        let (_, view) = relay.call(&owner, None, "GET /v1/connectors", None).await;
+        let list = view["connectors"].as_array().unwrap().clone();
+        state = list.iter().find(|c| c["id"] == "wa").unwrap()["state"].clone();
+        if state == "loggedOut" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state, "loggedOut");
+    let (dir, nova, atlas) = relay.end().await;
+    assert!(telegram.await.unwrap().is_err(), "Telegram offers it again");
+    assert!(marker(&dir).exists() && nova.calls().is_empty() && atlas.calls().is_empty());
+
+    // The version before, with the copies.
+    for (file, bytes) in copies {
+        eventually(|| !relay_store::Store::in_use(&file).unwrap()).await;
+        for more in ["db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(file.with_extension(more));
+        }
+        std::fs::write(&file, bytes).unwrap();
+    }
+    std::fs::remove_file(marker(&dir)).unwrap();
+    let relay = run_in(dir, nova, atlas).await;
+    let got = relay.atlas.wait(1).await;
+    assert_eq!(got[0]["text"], "a file");
+    let path = got[0]["attachments"][0]["path"].as_str().unwrap_or_else(|| panic!("{got:?}"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "content");
+    assert_eq!(relay.nova.wait(1).await[0]["text"], "in the group");
+    // Once.
+    let (dir, nova, atlas) = relay.end().await;
+    let relay = run_in(dir, nova, atlas).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!((relay.nova.calls().len(), relay.atlas.calls().len()), (1, 1));
+    relay.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

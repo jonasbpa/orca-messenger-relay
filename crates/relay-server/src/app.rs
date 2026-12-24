@@ -157,13 +157,14 @@ pub async fn run(
         tokio::spawn(async move {
             if crate::trial::approved(&core.config.state_dir, core.stream_stop.subscribe()).await {
                 core.replay();
-                core.trial.pass();
+                core.take_kept();
             } else {
                 core.trial.fail();
             }
         });
     } else {
         core.replay();
+        core.take_kept();
         core.listen();
     }
 

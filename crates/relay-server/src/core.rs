@@ -501,27 +501,23 @@ impl Core {
         if handle.duplicate() && !matches!(ev.event, Event::Log(_) | Event::Audit(_)) {
             return;
         }
-        if matches!(ev.event, Event::Inbound { .. } | Event::Stranger { .. } | Event::Answer { .. })
-            && !self.trial.passed().await
-        {
-            // Dropped without an answer: the connector offers it again to whoever runs next.
-            return;
-        }
         match ev.event {
-            Event::Inbound { message, reply } => {
-                let result = self.accept(&handle, message);
-                let _ = reply.send(result);
-            }
-            Event::Stranger { stranger, reply } => {
-                let core = self.clone();
-                tokio::spawn(async move {
-                    let result = core.stranger(&handle, stranger).await;
-                    let _ = reply.send(Ok(result));
-                });
-            }
-            Event::Answer { answer, reply } => {
-                let result = self.answer(&handle, answer);
-                let _ = reply.send(Ok(result));
+            event @ (Event::Inbound { .. } | Event::Stranger { .. } | Event::Answer { .. }) => {
+                if self.trial.over() {
+                    return self.from_people(&handle, event);
+                }
+                if handle.config.platform() == "telegram" {
+                    // Without an answer it is offered again to whoever runs next. Its loop goes
+                    // on: how the connection does is part of what is being checked.
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        if core.trial.passed().await {
+                            core.from_people(&handle, event);
+                        }
+                    });
+                    return;
+                }
+                self.keep_for_later(&handle, event);
             }
             Event::Status(status) => {
                 match status.state {
@@ -595,6 +591,96 @@ impl Core {
             }
             _ => {}
         }
+    }
+
+    /// Something a person did: a message, a first contact or an answer.
+    fn from_people(self: &Arc<Self>, handle: &Arc<Handle>, event: Event) {
+        match event {
+            Event::Inbound { message, reply } => {
+                let _ = reply.send(self.accept(handle, message));
+            }
+            Event::Stranger { stranger, reply } => {
+                let (core, handle) = (self.clone(), handle.clone());
+                tokio::spawn(async move {
+                    let _ = reply.send(Ok(core.stranger(&handle, stranger).await));
+                });
+            }
+            Event::Answer { answer, reply } => {
+                let _ = reply.send(Ok(self.answer(handle, answer)));
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes down what arrived while an update is checked, and answers as if it was taken. When
+    /// that fails nothing is answered, and the connector does what it does for a relay that is off.
+    fn keep_for_later(self: &Arc<Self>, handle: &Arc<Handle>, event: Event) {
+        use crate::trial::{Kept, What};
+        let what = match &event {
+            Event::Inbound { message, .. } => What::Inbound(message.clone()),
+            Event::Stranger { stranger, .. } => What::Stranger(stranger.clone()),
+            Event::Answer { answer, .. } => What::Answer(answer.clone()),
+            _ => return,
+        };
+        let kept = Kept { connection: handle.config.id.clone(), event: what };
+        match self.trial.keep(&self.config.state_dir, &kept) {
+            Ok(true) => match event {
+                Event::Inbound { reply, .. } => {
+                    let mut result = InboundResult::default();
+                    result.accepted = true;
+                    let _ = reply.send(Ok(result));
+                }
+                Event::Stranger { reply, .. } => {
+                    let _ = reply.send(Ok(relay_connector::StrangerResult::default()));
+                }
+                Event::Answer { reply, .. } => {
+                    let _ = reply.send(Ok(relay_connector::AnswerResult::default()));
+                }
+                _ => {}
+            },
+            Ok(false) => self.from_people(handle, event),
+            Err(e) => error!("connector {}: a message could not be kept: {e}", handle.config.id),
+        }
+    }
+
+    /// Takes in what arrived while an update was checked, by this program or the one before it.
+    /// From then on messages are taken as they come.
+    pub(crate) fn take_kept(self: &Arc<Self>) {
+        use crate::trial::What;
+        self.trial.pass(&self.config.state_dir, |kept| {
+            let Some(handle) = self.by_id(&kept.connection) else {
+                // One that is off can come back; one that was removed cannot.
+                return !self.connectors().iter().any(|c| c.id == kept.connection);
+            };
+            match &kept.event {
+                What::Inbound(message) => {
+                    let group = message.group.is_some();
+                    let slot = handle.answers_in(&message.chat, group).and_then(|bot| self.bots.get(bot));
+                    if slot.is_some_and(|s| s.running().is_none()) {
+                        return false;
+                    }
+                    if let Err(e) = self.accept(&handle, message.clone()) {
+                        warn!("connector {}: a kept message was not taken: {}", kept.connection, e.message);
+                    }
+                }
+                What::Stranger(stranger) => {
+                    let (core, stranger) = (self.clone(), stranger.clone());
+                    tokio::spawn(async move {
+                        let chat = stranger.chat.clone();
+                        // Whoever came with an invite was not welcomed yet.
+                        if let Some(text) = core.stranger(&handle, stranger).await.reply {
+                            let mut cmd = relay_connector::SendText::default();
+                            (cmd.chat, cmd.text) = (chat, text);
+                            let _ = handle.call(Command::SendText(cmd)).await;
+                        }
+                    });
+                }
+                What::Answer(answer) => {
+                    let _ = self.answer(&handle, answer.clone());
+                }
+            }
+            true
+        });
     }
 
     /// An inbound message from a connector: checked, then taken by the bot of its chat, which
