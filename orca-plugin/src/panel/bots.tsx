@@ -138,6 +138,7 @@ export function ConfirmRemoveBot() {
         <ul class="list-plain">
           <li>deletes what the relay keeps for {name}: its settings, history, and messages still waiting;</li>
           <li>takes the orca-relay tool away from {name}.</li>
+          {s.state.view!.moves?.some((m) => m.botId === id && m.state === 'moved') ? <li>deletes the settings of its old relay, so its move cannot be undone.</li> : null}
         </ul>
         {silent.length ? (
           <>

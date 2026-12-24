@@ -7,9 +7,9 @@ export const SHARED = '*shared'
 
 /** The relay as the panel gets it. `botId`: the bot of a relay for one. */
 export function shownRelay(info: RelayInfo, botId: string): RelayShown {
-  const { version, editable, readOnly, connectors, build, bots, problems, botName, settings, webhook, delivery, pending, transcription } = info
+  const { version, editable, readOnly, connectors, build, bots, problems, moves, botName, settings, webhook, delivery, pending, transcription } = info
   const common = { version, editable, readOnly, connectors, ...(build ? { build } : {}) }
-  if (bots) return { ...common, bots, problems: problems ?? [] }
+  if (bots) return { ...common, bots, problems: problems ?? [], ...(moves ? { moves } : {}) }
   const only: BotPart = {
     id: botId, name: botName, running: true, settings, webhook, pending,
     ...(delivery ? { delivery } : {}), ...(transcription ? { transcription } : {})
@@ -28,7 +28,7 @@ export const partOf = (row: RelayRow | undefined, botId: string): BotPart | unde
 export function relayOf(row: RelayRow, botId: string): RelayInfo | null {
   const part = partOf(row, botId)
   if (!row.relay || !part?.settings || !part.webhook || !part.pending) return null
-  const { bots: _all, problems: _any, connectors, ...common } = row.relay
+  const { bots: _all, problems: _any, moves: _moves, connectors, ...common } = row.relay
   const { settings, webhook, pending, delivery, transcription } = part
   return {
     ...common, botName: part.name, connectors: connectors.filter((c) => answers(c, botId)), settings, webhook, pending,

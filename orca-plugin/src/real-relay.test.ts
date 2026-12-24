@@ -12,9 +12,10 @@ import { assert, mockHost, test } from 'orca/testing'
 import type { Connector, RelayInfo, View } from './protocol'
 import { forSelected, selectedView } from './selected-view'
 import { SHARED } from './shown'
+import type { Managed } from './local'
 import { mountStrict } from './strict-host'
 import { realSys, relayPaths, type Sys } from './system'
-import { ownRelay } from './own-relay'
+import { ownRelay, storageOf } from './own-relay'
 import * as main from './worker'
 import { Store } from './panel/store'
 
@@ -370,6 +371,122 @@ optIn('two bots join one real relay, an update of it goes through or back, and t
   } finally {
     main.deps.updateWaitMs = wait
     await worker.deactivate()
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})
+
+optIn('a real relay moves into the shared one with its connection, and back with what changed; one started by hand too', { skip }, async () => {
+  const listed = [{ id: 'e2e-bot', name: 'Nova' }, { id: 'e2e-other', name: 'Juno' }]
+  const { root, sys, env, rows, host, worker, make } = await scene(() => listed)
+  const { configDir, dataDir, binDir } = relayPaths(sys)
+  let byHand: ReturnType<typeof spawn> | undefined
+  try {
+    const ask = worker.whole.request as (name: string, input?: unknown) => Promise<View & { notice?: string }>
+    const of = (view: View, key: string) => view.relays.find((r) => r.key === key)
+    const connected = async (key: string, id: string) => {
+      for (let i = 0; i < 60; i++) {
+        const c = of(await ask('relay.view'), key)?.relay?.connectors.find((x) => x.id === id)
+        if (c?.state === 'connected') return c
+        await new Promise((r) => setTimeout(r, 250))
+      }
+      return assert.fail(`${id} did not connect in ${key}: ${worker.logs.join('\n')}`)
+    }
+    await make()
+    const own = { relay: 'e2e-bot' }
+    const found = await worker.request('relay.reviewConnector', { ...own, path: join(import.meta.dirname, '..', '..', 'connectors', 'template') })
+    assert.ok('review' in found, JSON.stringify(found))
+    const { id, channel } = found.suggest
+    await worker.request('relay.saveConnector', { ...own, id, review: found.review.digest, channel, enabled: true })
+    await worker.request('relay.saveConnector', { ...own, id, settings: { passphrase: 'invented' }, addAllowed: ['amelia'] })
+    await connected('e2e-bot', id)
+    const config = of(await ask('relay.view'), 'e2e-bot')!.configFile!
+    const health = async (port: number) => fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false)
+
+    // In: the shared relay is made first, the same way to run.
+    assert.deepEqual(await ask('relay.checkMove', { config }), { notes: [], creates: 'orca' })
+    const inside = await ask('relay.move', { config })
+    assert.deepEqual([inside.relays.map((r) => [r.key, r.bots]), inside.moves?.map((m) => [m.state, m.own, m.oldAddress, m.undoBlocked])],
+      [[[SHARED, ['e2e-bot']]], [['moved', true, true, undefined]]], JSON.stringify(inside))
+    assert.deepEqual(host.data().storage.managed, {})
+    assert.deepEqual((await connected(SHARED, id)).allowed, ['amelia'])
+    assert.ok(await health(FIRST_PORT), 'the old address is answered')
+    await ask('relay.saveConnector', { relay: SHARED, id, addAllowed: ['bessie'] })
+
+    // And back, with who was let in since.
+    const back = await ask('relay.undoMove', { config })
+    assert.deepEqual([of(back, 'e2e-bot')?.link.mode, of(back, SHARED)?.bots, back.moves], ['orca', [], undefined], JSON.stringify(back))
+    assert.deepEqual((await connected('e2e-bot', id)).allowed, ['amelia', 'bessie'])
+    assert.equal(of(back, 'e2e-bot')?.link.url, `http://127.0.0.1:${FIRST_PORT}`)
+
+    // Once more, and the old address closes.
+    await ask('relay.move', { config })
+    const closed = await ask('relay.closeOldAddress', { config })
+    assert.equal(closed.moves?.[0].oldAddress, undefined)
+    assert.ok(!(await health(FIRST_PORT)))
+
+    // A relay its owner started: only once it is stopped.
+    const other = join(root, 'bots', 'juno')
+    await mkdir(other)
+    await writeFile(join(other, 'bot.json'), JSON.stringify(listed[1]))
+    rows.push({ ...rows[0], id: 'folder:other', path: other })
+    const manual = join(root, 'manual')
+    const theirs = join(manual, 'relay.toml')
+    await mkdir(manual)
+    const program = join(binDir, process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay')
+    const port = FIRST_PORT + 15
+    const made = await sys.run(program, ['init', '--path', theirs, '--state-dir', join(manual, 'state'), '--bot-name', 'Juno', '--orca-bot-id', 'e2e-other', '--listen', `127.0.0.1:${port}`], 30000, env)
+    assert.equal(made.code, 0, made.stderr)
+    const child = spawn(program, ['--config', theirs, '--no-env-file', 'run', '--exit-with-stdin'], { cwd: manual, env, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    byHand = child
+    for (let i = 0; i < 80 && !of(await ask('relay.view'), 'e2e-other')?.relay; i++) await new Promise((r) => setTimeout(r, 250))
+    const file = of(await ask('relay.view'), 'e2e-other')!.configFile!
+    const state = (view: View) => view.moves?.filter((m) => m.botId === 'e2e-other').map((m) => [m.state, !!m.ready])
+    assert.deepEqual(state(await ask('relay.prepareMove', { config: file })), [['waiting', false]])
+    await assert.rejects(ask('relay.move', { config: file }), /Stop Juno’s relay first/)
+    const ended = new Promise((r) => child.once('exit', r))
+    child.stdin.end()
+    await ended
+    assert.deepEqual(state(await ask('relay.view')), [['waiting', true]])
+    const both = await ask('relay.move', { config: file })
+    assert.deepEqual([of(both, SHARED)?.bots, state(both)], [['e2e-bot', 'e2e-other'], [['moved', false]]], JSON.stringify(both))
+    const theirsAgain = await ask('relay.undoMove', { config: file })
+    assert.match(theirsAgain.notice ?? '', /start Juno’s relay the way you did before/)
+    assert.deepEqual([of(theirsAgain, SHARED)?.bots, state(theirsAgain)], [['e2e-bot'], []])
+    assert.ok((await readdir(manual)).includes('relay.toml'))
+
+    // A bot that leaves for good leaves nothing of its old relay.
+    const gone = await ask('relay.removeBot', { botId: 'e2e-bot', keepWebhook: true })
+    assert.deepEqual([gone.moves, gone.notice, host.data().storage.moves], [undefined, undefined, {}])
+    for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), ['shared'])
+  } finally {
+    byHand?.kill()
+    await worker.deactivate()
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})
+
+optIn('a move Orca was closed in is taken back at the next start, and the bot has its relay again', { skip }, async () => {
+  const { root, host, worker, make } = await scene(() => [{ id: 'e2e-bot', name: 'Nova' }])
+  let next: typeof worker | undefined
+  try {
+    await make()
+    const storage = storageOf(worker)
+    const { 'e2e-bot': managed } = await storage.get('managed') as unknown as Record<string, Managed>
+    // As right after the first step: noted as moving, and not known as a relay of its own any more.
+    await storage.set('moves', { [managed.configFile]: { botId: 'e2e-bot', bot: 'Nova', state: 'moving', port: managed.port, managed } } as never)
+    await storage.set('managed', {})
+    await worker.deactivate()
+    next = forSelected(await mountStrict(main, { host }))
+    const ask = next.whole.request as (name: string, input?: unknown) => Promise<View>
+    let view = await ask('relay.view')
+    for (let i = 0; i < 60 && !view.relays[0]?.relay; i++) {
+      await new Promise((r) => setTimeout(r, 250))
+      view = await ask('relay.view')
+    }
+    assert.deepEqual([view.relays.map((r) => [r.key, r.link.running, r.link.mode]), view.moves], [[['e2e-bot', true, 'orca']], undefined], next.logs.join('\n'))
+    assert.match(view.relays[0].link.moveError ?? '', /did not finish, so it was taken back/)
+  } finally {
+    await (next ?? worker).deactivate()
   }
   await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })

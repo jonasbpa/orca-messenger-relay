@@ -57,7 +57,8 @@ async function call(
   token: string,
   path: string,
   init: RequestInit = {},
-  problems = false
+  problems = false,
+  timeoutMs = TIMEOUT_MS
 ): Promise<unknown> {
   let res: Response
   try {
@@ -65,7 +66,7 @@ async function call(
       ...init,
       headers: { ...(init.headers as Record<string, string>), authorization: `Bearer ${token}` },
       redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS)
+      signal: AbortSignal.timeout(timeoutMs)
     })
   } catch {
     throw new RelayError(`The relay does not answer at ${base}. Is it running?`)
@@ -85,7 +86,7 @@ async function call(
   if (problems && res.ok && body?.problem) return body
   if (!res.ok || !body || body.ok === false) {
     const why = typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
-    throw new RelayError(`The relay refused: ${why}`, res.status === 409 ? 'conflict' : 'action_failed')
+    throw new RelayError(`The relay refused: ${why}`, res.status === 409 ? 'conflict' : 'action_failed', res.status)
   }
   return body
 }
@@ -185,6 +186,25 @@ export async function removeBot(fetchImpl: Fetch, base: string, token: string, b
     if (err instanceof RelayError && err.httpStatus === 404) return null
     throw err
   }
+}
+
+/** Long enough for every connection of a relay to come back, or to go back. */
+const MOVE_MS = 280000
+
+/** Moves the relay with this settings file into the one for several. `check`: only tells whether it can. */
+export async function moveHere(fetchImpl: Fetch, base: string, token: string,
+  ask: { config: string; bot: { id: string; name: string; sendDirs: string[] }; check?: true }): Promise<string[]> {
+  const { notes } = await call(fetchImpl, base, token, '/v1/moves', put(ask, 'POST'), false, ask.check ? 20000 : MOVE_MS) as { notes?: string[] }
+  return notes ?? []
+}
+
+export async function moveBack(fetchImpl: Fetch, base: string, token: string, id: string): Promise<string[]> {
+  const { notes } = await call(fetchImpl, base, token, `/v1/moves/${encodeURIComponent(id)}`, { method: 'DELETE' }, false, MOVE_MS) as { notes?: string[] }
+  return notes ?? []
+}
+
+export async function closeOldAddress(fetchImpl: Fetch, base: string, token: string, id: string): Promise<void> {
+  await call(fetchImpl, base, token, `/v1/moves/${encodeURIComponent(id)}/old-address`, { method: 'DELETE' })
 }
 
 /** Turns on a bot or a connection that waits after repeated crashes. */

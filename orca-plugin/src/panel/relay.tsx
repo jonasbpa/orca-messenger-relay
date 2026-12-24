@@ -1,12 +1,13 @@
 /** @jsxImportSource preact */
 // The Relay tab: every relay, how each runs, its program and what it transcribes with. Nothing
 // here depends on the bot selected in Orca.
-import type { LeftRelay, RelayMode, RelayRow } from '../protocol'
+import type { LeftRelay, MoveRow, RelayMode, RelayRow } from '../protocol'
 import { listed, localBuild, nameOf, titleOf } from './logic'
 import { Programs } from './transcription'
 import { Button, Card, Choices, Disclosure, Dot, Empty, ExternalLink, Facts, Field, Icon, Note, Pill, TextInput, useStore, type Tone } from './ui'
 
 export function relayTone(row: RelayRow): { tone: Tone; text: string } {
+  if (row.link.moving) return row.link.moveError ? { tone: 'bad', text: 'half moved' } : { tone: 'warn', text: 'moving' }
   if (row.link.updating) return { tone: 'warn', text: 'updating' }
   if (row.relay) return { tone: 'ok', text: 'running' }
   if (row.link.running && row.link.upgradeNeeded) return { tone: 'warn', text: 'update needed' }
@@ -28,6 +29,7 @@ export function RelayTab() {
     return (
       <div class="stack-lg">
         {rows.length > 1 ? <Back label="All relays" onClick={() => s.openRelay(null)} /> : null}
+        {rows.length > 1 ? null : <WaitingMoves except={row} />}
         <RelayPage row={row} />
         {rows.length > 1 ? null : <LeftRelays />}
       </div>
@@ -56,6 +58,7 @@ export function RelayTab() {
       )}
       {rows.length ? null : <InstallCard row={null} />}
       {rows.length ? null : <Program row={null} />}
+      <WaitingMoves />
       <LeftRelays />
     </div>
   )
@@ -111,6 +114,7 @@ function RelayPage({ row }: { row: RelayRow }) {
           {status.text === 'not starting' ? <Note tone="danger">It should run but does not start. Its log, in the logs folder next to its settings file, says why. Then press Start.</Note> : null}
         </div>
       </Card>
+      <MoveCard row={row} />
       <SettingsProblems row={row} />
       <InstallCard row={row} />
       {link.updating ? (
@@ -147,7 +151,7 @@ function RelayPage({ row }: { row: RelayRow }) {
             ) : null}
           </div>
         </Card>
-      ) : row.shared || link.updating ? null : (
+      ) : row.shared || link.updating || link.moving ? null : (
         <Card title="Link" icon="link">
           <div class="stack">
             <p class="muted small">
@@ -163,10 +167,153 @@ function RelayPage({ row }: { row: RelayRow }) {
           </div>
         </Card>
       )}
+      {row.shared ? <Moved /> : null}
       {relay ? <Programs key={row.key} row={row} /> : null}
-      <Program row={row} />
+      {link.moving ? null : <Program row={row} />}
       {link.mode && !link.updating ? <RemoveRelayCard row={row} /> : null}
     </>
+  )
+}
+
+// --- One relay for all bots ------------------------------------------------------------------
+
+/** What a relay of one bot offers: to join the shared one. */
+function MoveCard({ row }: { row: RelayRow }) {
+  const s = useStore()
+  const { link, configFile: config } = row
+  const name = nameOf(s.state.view!.bots, row.key)
+  if (link.moving) {
+    const move = s.state.view!.moves?.find((m) => m.botId === row.key && (m.state === 'moving' || m.state === 'undoing'))
+    return (
+      <Card title={move?.state === 'undoing' ? 'Moving back' : 'Moving to the shared relay'} icon="relay">
+        {link.moveError ? (
+          <div class="stack">
+            <Note tone="danger">{link.moveError}</Note>
+            {move ? <div class="row"><Button icon="refresh" busy={`undoMove:${move.config}`} onClick={() => s.undoMove(move.config)}>Go back</Button></div> : null}
+          </div>
+        ) : <p class="muted">Messages wait until the connections are back. If one does not come back, {name}’s relay runs again as before.</p>}
+      </Card>
+    )
+  }
+  if (row.shared || link.kind !== 'local' || !config) return null
+  const waiting = s.moveRow(config)
+  if (waiting?.state === 'waiting') return <Waiting move={waiting} />
+  return (
+    <Card title="Move to the shared relay" icon="relay">
+      <div class="stack">
+        {link.moveError ? <Note tone="danger">{link.moveError}</Note> : null}
+        <p class="muted small">
+          All bots and connections in one relay. WhatsApp stays linked.
+          {link.mode ? '' : ' You set this relay up yourself, so you also stop it yourself.'}
+        </p>
+        <div class="row">
+          {link.mode ? <Button icon="relay" busy="move" onClick={() => s.askMove(config, name, true)}>Move {name}…</Button>
+            : <Button icon="relay" busy="prepareMove" onClick={() => s.prepareMove(config)}>Prepare move</Button>}
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+/** A relay the panel did not set up, until its owner stopped it. */
+function Waiting({ move }: { move: MoveRow }) {
+  const s = useStore()
+  return (
+    <Card title={`Move ${move.bot} to the shared relay`} icon="relay">
+      <div class="stack">
+        {move.error ? <Note tone="danger">{move.error}</Note> : null}
+        {move.ready ? <Note tone="info">{move.bot}’s relay is stopped. Make sure that nothing starts it again.</Note>
+          : <Note tone="warn">Stop {move.bot}’s relay (port {move.port}), and remove whatever starts it, such as a logon task or a script. Then move it here.</Note>}
+        <div class="row">
+          <Button icon="relay" variant="primary" busy="move" disabled={!move.ready} onClick={() => s.askMove(move.config, move.bot, false)}>Move {move.bot}…</Button>
+          <Button variant="ghost" busy="cancelMove" onClick={() => s.cancelMove(move.config)}>Do not move</Button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+/** Those that are not on a relay's own page: once stopped, such a relay has none. */
+function WaitingMoves({ except }: { except?: RelayRow }) {
+  const s = useStore()
+  return <>{(s.state.view?.moves ?? []).filter((m) => m.state === 'waiting' && m.config !== except?.configFile).map((m) => <Waiting key={m.config} move={m} />)}</>
+}
+
+/** The relays that joined the shared one, with the way back. */
+function Moved() {
+  const s = useStore()
+  const moves = (s.state.view?.moves ?? []).filter((m) => m.state === 'moved')
+  if (!moves.length) return null
+  return (
+    <Card title="Moved here" icon="relay">
+      <div class="stack">
+        {moves.map((m) => (
+          <div key={m.config} class="stack">
+            <div class="row between">
+              <strong>{m.bot}</strong>
+              <Button small icon="refresh" busy={`undoMove:${m.config}`} disabled={!!m.undoBlocked} onClick={() => s.set({ confirmUndo: m.config })}>Undo move…</Button>
+            </div>
+            {m.error ? <Note tone="danger">{m.error}</Note> : null}
+            {m.undoBlocked ? <p class="muted small">Undo is not possible now. {m.undoBlocked}</p> : null}
+            {m.oldAddress ? (
+              <div class="row between">
+                <span class="muted small grow" style={{ flexBasis: 0 }}>Chats that were open and scripts still reach it at port {m.port}.</span>
+                <Button small busy={`closeOld:${m.config}`} onClick={() => s.closeOldAddress(m.config)}>Close port</Button>
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    </Card>
+  )
+}
+
+export function ConfirmMove() {
+  const s = useStore()
+  const asked = s.state.confirmMove
+  if (!asked) return null
+  const { bot, own, notes, creates, error } = asked
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="move-title">
+        <h2 id="move-title">Move {bot} to the shared relay?</h2>
+        {error ? <Note tone="danger">{error}</Note> : (
+          <>
+            <ul class="list-plain">
+              <li>Its connections, people, groups, history and webhook go along. WhatsApp stays linked.</li>
+              <li>{own ? 'Its own relay stops. ' : ''}Messages sent during the move arrive after it.</li>
+              <li>If a connection does not come back, {own ? 'its own relay runs again by itself' : 'everything goes back, and you start its own relay again'}.</li>
+              <li>You can undo the move on the Relay tab.</li>
+            </ul>
+            {creates ? <p class="muted small">The shared relay is set up first, to run {creates === 'service' ? 'at logon' : 'inside Orca'}. You can change that later.</p> : null}
+            {notes?.map((note) => <Note key={note} tone="warn">{note}</Note>)}
+            {notes ? null : <p class="muted small">Checking whether it can move…</p>}
+          </>
+        )}
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmMove: null })}>{error ? 'Close' : 'Cancel'}</Button>
+          {error ? null : <Button variant="primary" icon="relay" disabled={!notes} onClick={() => s.move()}>Move {bot}</Button>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function ConfirmUndoMove() {
+  const s = useStore()
+  const move = s.moveRow(s.state.confirmUndo)
+  if (!move) return null
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="undo-title">
+        <h2 id="undo-title">Move {move.bot} back to its own relay?</h2>
+        <p>Its connections go back with it, and so do the people, groups and settings changed since the move. {move.own ? 'Its own relay then starts by itself.' : 'You then start its own relay the way you did before.'}</p>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmUndo: null })}>Cancel</Button>
+          <Button variant="primary" icon="refresh" onClick={() => s.undoMove()}>Move back</Button>
+        </div>
+      </div>
+    </div>
   )
 }
 

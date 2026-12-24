@@ -206,12 +206,48 @@ export type RelayInfo = {
   /** A relay for several bots: they are here, and nothing of one bot is at the top. */
   bots?: BotPart[]
   problems?: SectionProblem[]
+  /** Relays of one bot that moved into it (newer relays; only for the relay's own session). */
+  moves?: RelayMove[]
+}
+
+/** A move as the relay for several keeps it. `config`: the settings file of the old relay. */
+export type RelayMove = {
+  id: string
+  bot: string
+  config: string
+  connections: string[]
+  unfinished: boolean
+  /** The port of the old relay, while it is still answered there. */
+  oldPort: number | null
+  undoBlocked: string | null
+}
+
+/**
+ * A relay of one bot on its way into the shared one, or moved there. `waiting`: one the panel did
+ * not set up, which its owner has to stop first (`ready`: it is gone and its port is free).
+ */
+export type MoveRow = {
+  config: string
+  botId: string
+  bot: string
+  state: 'waiting' | 'moving' | 'moved' | 'undoing'
+  ready?: boolean
+  port: number
+  /** The panel set it up, so an undo starts it again. */
+  own: boolean
+  /** What went wrong at the last try. */
+  error?: string
+  /** The old address is still answered, for open chats and scripts. */
+  oldAddress?: boolean
+  /** Why it cannot be undone now. */
+  undoBlocked?: string
 }
 
 /** A relay as the panel shows it, for one bot or several. */
 export type RelayShown = Pick<RelayInfo, 'version' | 'editable' | 'readOnly' | 'connectors' | 'build'> & {
   bots: BotPart[]
   problems: SectionProblem[]
+  moves?: RelayMove[]
 }
 
 export type RelayBuild = { official: boolean; release: string | null; executable?: string | null }
@@ -271,6 +307,10 @@ export type LinkInfo = {
   updating?: boolean
   /** The shared relay: how its last update failed. */
   updateError?: string
+  /** On its way into the shared relay, or back. */
+  moving?: boolean
+  /** How the last move of this relay failed. */
+  moveError?: string
 }
 
 /** What the panel needs to set a relay up for a bot. */
@@ -363,6 +403,8 @@ export type View = {
   relays: RelayRow[]
   setup: Setup
   left?: LeftRelay[]
+  /** Only when there are any. */
+  moves?: MoveRow[]
 }
 
 export type RelaySettings = {
@@ -497,6 +539,18 @@ declare module 'orca' {
     /** Takes a bot out of the relay for several: webhook automation (unless kept), tool, settings and
      *  data. The connections stay, with nobody who answers there. */
     'relay.removeBot': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null; alsoDelete?: string[] }; output: View & { notice?: string } }
+    /** What moving a relay of one bot into the shared one changes. `config`: its settings file.
+     *  Refused when it cannot move. `creates`: how the shared relay, made first, will run. */
+    'relay.checkMove': { input: { config: string }; output: { notes: string[]; creates?: RelayMode } }
+    /** Notes that a relay the panel did not set up is to move, once its owner stopped it. */
+    'relay.prepareMove': { input: { config: string }; output: View }
+    'relay.cancelMove': { input: { config: string }; output: View }
+    /** Moves a relay of one bot into the shared one, which is made first when there is none. */
+    'relay.move': { input: { config: string }; output: View }
+    /** Takes a move back, also one that did not finish. `notice`: what the owner has to know or do. */
+    'relay.undoMove': { input: { config: string }; output: View & { notice?: string } }
+    /** Stops answering at the address of the old relay. */
+    'relay.closeOldAddress': { input: { config: string }; output: View }
     /** Removes, on this computer only, a relay in `left`: no bot has to be selected. */
     'relay.removeLeft': { input: BotInput; output: View & { notice?: string } }
     /** Sends a test message through the path messages take now. */

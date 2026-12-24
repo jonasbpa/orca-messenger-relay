@@ -68,6 +68,8 @@ export type Managed = {
   updating?: { from: Program; to: Program; backup?: string }
   /** The relay for several: how its last update failed. */
   updateError?: string
+  /** How its last move into the relay for several failed. */
+  moveError?: string
 }
 
 const exe = (sys: Pick<Sys, 'platform'>, name: string) => (sys.platform === 'win32' ? `${name}.exe` : name)
@@ -87,6 +89,8 @@ export async function instances(sys: Sys): Promise<Instance[]> {
     }
     if (typeof v?.url !== 'string' || typeof v.token !== 'string' || !/^[a-f0-9]{64}$/i.test(v.token) ||
         typeof v.pid !== 'number' || !Number.isSafeInteger(v.pid) || v.pid < 1) continue
+    // The old address of a bot that moved into the relay for several, which has its own file.
+    if (v.movedTo !== undefined) continue
     // A file left by a crash names a relay that no longer answers.
     try {
       const url = new URL(v.url)
@@ -553,6 +557,14 @@ export async function readConfig(sys: Sys, bin: string, configFile: string): Pro
 export const comparablePath = (sys: Sys, path: string) => {
   const plain = pathsOf(sys).normalize(path).replace(/^\\\\\?\\/, '')
   return sys.platform === 'win32' ? plain.toLowerCase() : plain
+}
+
+/** Where a relay the panel made has its settings and its data (one folder on macOS). */
+export function relayFolders(sys: Sys, instance: string): { configDir: string; dataDir: string } {
+  if (!/^[a-z0-9-]{1,40}$/.test(instance)) throw new RelayError('This relay is not in the folder the panel made for it.', 'conflict')
+  const { join } = pathsOf(sys)
+  const { configDir, dataDir } = relayPaths(sys)
+  return { configDir: join(configDir, 'bots', instance), dataDir: join(dataDir, 'bots', instance) }
 }
 
 /** The two folders of a relay the panel made, where they belong and not redirected elsewhere. */

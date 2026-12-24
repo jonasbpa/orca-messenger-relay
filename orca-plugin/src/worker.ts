@@ -39,15 +39,18 @@ import {
   type Managed
 } from './local'
 import { plain } from './plain'
-import type { Bot, BotAvatar, BotRow, ConnectorEdit, LeftRelay, LinkInfo, LocalRelayBuild, RelayInfo, RelayRow, RelayShown, RemovalWebhook, SettingsEdit, Setup, View } from './protocol'
+import type { Bot, BotAvatar, BotRow, ConnectorEdit, LeftRelay, LinkInfo, LocalRelayBuild, MoveRow, RelayInfo, RelayMove, RelayRow, RelayShown, RemovalWebhook, SettingsEdit, Setup, View } from './protocol'
 import {
   addBot,
+  closeOldAddress,
   checkTelegramToken,
   checkToken,
   connectorJob,
   connectors,
   createInvite,
   markRequest,
+  moveBack,
+  moveHere,
   olderVersion,
   pairing,
   RelayError,
@@ -71,6 +74,7 @@ import { listWebhooks, webhooksOfConfig, type UsedWebhook } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
 import { BotWatch, listedBots } from './deleted-bots'
 import { clearMovedPrograms, deleteAutomation, onlyWebhook, removalProgram, removeManagedRelay, removeSharedBot, webhookToDelete, type OtherConfig, type Removal } from './removal'
+import { dropMoved, moveIn, moveOf, moveOut, settleMove, type Moved, type MoveTools } from './moves'
 import { recoverUpdate, updateShared } from './shared-update'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
@@ -79,6 +83,8 @@ import { WHISPER_MODELS } from './transcription-models'
 const REMOTE = 'links'
 /** Storage: relays the plugin set up, `{ [botId]: Managed }`. */
 const MANAGED = 'managed'
+/** Storage: relays on their way into the relay for several, and moved there, `{ [configFile]: Moved }`. */
+const MOVES = 'moves'
 type RemoteLink = { url: string; id?: string }
 const tokenKey = (botId: string, link: RemoteLink) => link.id ? `admin-link:${link.id}` : `admin-token:${botId}`
 /** Storage: removing the downloaded programs was started and has not finished. */
@@ -106,6 +112,8 @@ export const deps: {
   localWaitMs: number
   /** How long an update of the relay for several bots has to bring everything back. */
   updateWaitMs: number
+  /** How long a move whose answer was lost, or that has to be settled, is waited for. */
+  moveWaitMs: number
   /** When an update still under way is answered; Orca gives a request at most 120 s. */
   answerMs: number
   /** How often the status bar is refreshed; 0: only after events (tests). */
@@ -113,7 +121,7 @@ export const deps: {
   /** How often the bots of the relays are looked for in Orca. */
   botsEveryMs: number
   now(): number
-} = { sys: realSys(), version: null, localWaitMs: 20000, updateWaitMs: 60000, answerMs: 100000, statusEveryMs: 15000, botsEveryMs: 300000, now: () => Date.now() }
+} = { sys: realSys(), version: null, localWaitMs: 20000, updateWaitMs: 60000, moveWaitMs: 180000, answerMs: 100000, statusEveryMs: 15000, botsEveryMs: 300000, now: () => Date.now() }
 
 async function record<T>(orca: OrcaWorkerApi, key: string): Promise<Record<string, T>> {
   const value = await orca.storage.get(key)
@@ -386,6 +394,7 @@ class Relays {
     void this.listBots().catch(() => undefined)
     const live = await instances(deps.sys)
     const [relays, setup, left, folders] = await Promise.all([this.rows(live), this.setup(live), this.left(), folderBots(this.orca)])
+    const moves = await this.moveRows(live, relays)
     const bots = new Map<string, BotRow>()
     if (focus.kind === 'bot') bots.set(focus.bot.id, focus.bot)
     for (const { bot } of folders.values()) bots.set(bot.id, bot)
@@ -402,7 +411,7 @@ class Relays {
       selected: focus.kind === 'bot' ? focus.bot.id : null,
       ...(focus.kind === 'unknown' ? { reason: focus.reason } : {}),
       bots: [...bots.values()].sort((a, b) => a.name.localeCompare(b.name)),
-      relays, setup, ...(left.length ? { left } : {})
+      relays, setup, ...(left.length ? { left } : {}), ...(moves.length ? { moves } : {})
     }
   }
 
@@ -413,7 +422,38 @@ class Relays {
     const linked = Object.keys(await record<RemoteLink>(this.orca, REMOTE)).filter((id) => !here.has(id))
     if (live.some((i) => i.bots)) here.add(SHARED)
     const keys = [...(here.delete(SHARED) ? [SHARED] : []), ...here, ...linked]
-    return (await Promise.all(keys.map((key) => this.row(key, live, managed[key])))).filter((row) => row !== null)
+    const rows = (await Promise.all(keys.map((key) => this.row(key, live, managed[key])))).filter((row) => row !== null)
+    for (const { botId, port, state, error } of Object.values(await this.moves())) {
+      if ((state !== 'moving' && state !== 'undoing') || rows.some((r) => r.key === botId)) continue
+      const link: LinkInfo = { url: `http://127.0.0.1:${port}`, kind: 'local', mode: null, running: false, moving: true, ...(error ? { moveError: error } : {}) }
+      rows.push({ key: botId, shared: false, bots: [botId], link, relay: null, error: null, program: { binary: null, binaryVersion: null } })
+    }
+    return rows
+  }
+
+  moves(): Promise<Record<string, Moved>> {
+    return record<Moved>(this.orca, MOVES)
+  }
+
+  /** The relays on their way into the shared one, and those that moved there. */
+  private async moveRows(live: Instance[], relays: RelayRow[]): Promise<MoveRow[]> {
+    const known = relays.find((r) => r.shared)?.relay?.moves
+    const kept = await this.moves()
+    const about = (config: string, m: Moved, move: RelayMove | undefined): MoveRow => ({
+      config, botId: m.botId, bot: m.bot, state: m.state, port: m.port, own: !!m.managed, ...(m.error ? { error: m.error } : {}),
+      ...(move?.oldPort ? { oldAddress: true } : {}), ...(move?.undoBlocked ? { undoBlocked: move.undoBlocked } : {})
+    })
+    const rows = await Promise.all(Object.entries(kept).map(async ([config, m]) => {
+      const move = moveOf(deps.sys, known, config)
+      // Undone somewhere else, or its bot is gone.
+      if (m.state === 'moved' && known && !move) return []
+      const ready = m.state === 'waiting' && !live.some((i) => samePath(i.configFile, config)) && (await deps.sys.portFree(m.port))
+      return [{ ...about(config, m, move), ...(ready ? { ready } : {}) }]
+    }))
+    // Moved by the command line, or in another profile of Orca.
+    const others = await Promise.all((known ?? []).filter((move) => !move.unfinished && !Object.keys(kept).some((config) => samePath(config, move.config)))
+      .map(async (move) => about(move.config, { botId: move.bot, bot: (await this.named(move.bot)).name, state: 'moved', port: move.oldPort ?? 0 }, move)))
+    return [...rows.flat(), ...others]
   }
 
   private async row(key: string, live: Instance[], mine: Managed | undefined): Promise<RelayRow | null> {
@@ -435,11 +475,12 @@ class Relays {
       const link: LinkInfo = {
         url: `http://127.0.0.1:${mine!.port}`, kind: 'local', mode: mine!.mode, running: false, stopped: !!mine!.stopped,
         ...(!binary ? { programMissing: true } : updateAvailable || !found ? { upgradeNeeded: true } : {}),
-        ...(mine!.serviceLeft ? { serviceLeft: true } : {}), ...updating
+        ...(mine!.serviceLeft ? { serviceLeft: true } : {}), ...(mine!.moveError ? { moveError: mine!.moveError } : {}), ...updating
       }
       return { ...base, link, relay: null, error: null }
     }
     const link: LinkInfo = {
+      ...(ours && mine.moveError ? { moveError: mine.moveError } : {}),
       url: reach.url, kind: reach.kind, mode: ours ? mine.mode : null, running: true,
       canUpgrade: ours && !!releaseTarget(deps.sys.platform, deps.sys.arch) &&
         (mine.mode === 'orca' ? !!this.supervisor.binaryFor(key, reach.instance?.pid ?? 0) : key === SHARED && !!binary && !mine.needsServiceInstall),
@@ -633,6 +674,7 @@ class Relays {
       }
     }
     await this.refreshStatus()
+    await this.settleMoves()
   }
 
   /**
@@ -676,7 +718,8 @@ class Relays {
       })
       await this.saveManaged(botId, null)
       this.stopFollowing(botId)
-      return notice
+      // The data of a bot that moved in stayed in the folder of its old relay.
+      return bots ? [notice, ...await dropMoved(this.moveTools())].filter(Boolean).join(' ') || null : notice
     } finally {
       for (const id of whose) this.removing.delete(id)
     }
@@ -688,13 +731,13 @@ class Relays {
     this.toolsChecked.delete(botId)
   }
 
-  /** Puts a bot into the relay for several, which is made first when this computer has none. */
-  async addToShared(bot: Bot, home: string, mode: Managed['mode']): Promise<void> {
+  /** The running relay for several, which is made first when this computer has none. */
+  async sharedRelay(mode: Managed['mode']): Promise<Reach> {
     const { sys } = deps
     if (!(await instances(sys)).some((i) => i.bots)) {
       const managed = await this.managed()
       let m = managed[SHARED]
-      if (m?.stopped && !m.fresh) throw new RelayError('The shared relay is stopped. Start it on the Relay tab, then add the bot.', 'conflict')
+      if (m?.stopped && !m.fresh) throw new RelayError('The shared relay is stopped. Start it on the Relay tab, then try again.', 'conflict')
       if (!m) {
         const binary = await this.binary()
         const info = await binaryInfo(sys, binary)
@@ -715,11 +758,165 @@ class Relays {
       const { fresh: _made, ...running } = pending
       await this.saveManaged(SHARED, { ...running, stopped: false, needsServiceInstall: false })
     }
-    const { url, token } = await this.running(SHARED)
+    return this.running(SHARED)
+  }
+
+  /** Puts a bot into the relay for several. */
+  async addToShared(bot: Bot, home: string, mode: Managed['mode']): Promise<void> {
+    const { sys } = deps
+    const { url, token } = await this.sharedRelay(mode)
     const outbox = outboxOf(sys, home)
     await sys.makeDir(outbox)
     await addBot(sys.fetch, url, token, { id: bot.id, name: bot.name, sendDirs: [outbox] })
     this.giveTool(bot.id)
+  }
+
+  /** What a move needs of this worker. */
+  private moveTools(): MoveTools {
+    const { sys } = deps
+    const shared = () => this.running(SHARED)
+    return {
+      sys, waitMs: deps.moveWaitMs,
+      moves: () => this.moves(),
+      save: (config, entry) => setRecord(this.orca, MOVES, config, entry),
+      managed: () => this.managed(),
+      saveManaged: (botId, m) => this.saveManaged(botId, m),
+      start: async (botId, m) => {
+        await this.start(botId, m)
+        await this.waitForManaged(botId, m)
+      },
+      stop: (botId, m) => (m.mode === 'orca' ? this.supervisor.stop(botId, 5000) : this.stop(botId, m)),
+      uninstall: async (m) => uninstallService(sys, await this.binary(m), m),
+      running: (m) => this.runningAs(m),
+      relayMoves: async () => {
+        const reach = await this.reach(SHARED)
+        return reach ? (await connectors(sys.fetch, reach.url, reach.token)).moves ?? null : null
+      },
+      bring: async (config, botId) => {
+        const { url, token } = await shared()
+        return moveHere(sys.fetch, url, token, { config, bot: await this.movingBot(botId) })
+      },
+      back: async (id) => {
+        const { url, token } = await shared()
+        return moveBack(sys.fetch, url, token, id)
+      },
+      giveTool: (botId) => {
+        this.stopFollowing(botId)
+        this.toolsChecked.delete(botId)
+        this.giveTool(botId)
+      },
+      changed: () => this.notify()
+    }
+  }
+
+  private async movingBot(botId: string): Promise<{ id: string; name: string; sendDirs: string[] }> {
+    const { bot, home } = await this.botHere(botId)
+    return { id: bot.id, name: bot.name, sendDirs: home ? [outboxOf(deps.sys, home)] : [] }
+  }
+
+  /** The relay of one bot with this settings file: one the panel set up, one that waits to move, or
+   *  one that its owner runs. Refused when it cannot move. */
+  async toMove(config: string): Promise<{ entry: Moved; live?: Instance }> {
+    const live = (await instances(deps.sys)).find((i) => !i.bots && samePath(i.configFile, config))
+    const kept = (await this.moves())[config]
+    if (kept?.state === 'moving' || kept?.state === 'undoing') throw new RelayError('A move of this relay did not finish. Press Go back first.', 'conflict')
+    if (kept?.state === 'waiting') return { entry: kept, live }
+    const own = Object.entries(await this.managed()).find(([key, m]) => key !== SHARED && samePath(m.configFile, config))
+    if (own) {
+      const [botId, m] = own
+      if (m.removal) throw new RelayError('Removing this relay did not finish. Remove it again, or press Start to keep it.', 'conflict')
+      const { bot } = await this.botHere(botId)
+      await verifyManagedRelay(deps.sys, await this.binary(m), botId, m)
+      return { entry: { botId, bot: bot.name, state: 'moving', port: m.port, managed: { ...m, botName: bot.name } }, live }
+    }
+    if (!live?.orcaBotId) throw new RelayError(live ? 'Link this relay to its bot first.' : 'That relay is not running any more.', 'conflict')
+    const { bot } = await this.botHere(live.orcaBotId)
+    const { settings, connectors: list } = await connectors(deps.sys.fetch, live.url, live.token)
+    if (settings.envManaged.length || list.some((c) => c.envManaged)) {
+      throw new RelayError('Settings of this relay come from RELAY_* variables, which the panel cannot move. Stop it, then run orca-relay import --shared where those variables are set.', 'conflict')
+    }
+    return { entry: { botId: bot.id, bot: bot.name, state: 'waiting', port: Number(new URL(live.url).port) }, live }
+  }
+
+  /** What a move would change, or why it cannot be. Nothing is changed. */
+  async checkMove(config: string, entry: Moved): Promise<{ notes: string[]; creates?: Managed['mode'] }> {
+    const reach = await this.reach(SHARED)
+    if (!reach) {
+      const shared = (await this.managed())[SHARED]
+      if (shared && !shared.fresh) throw new RelayError('The shared relay does not run. Start it on the Relay tab, then try again.', 'conflict')
+      return { notes: [], creates: entry.managed?.mode ?? 'service' }
+    }
+    const { moves } = await connectors(deps.sys.fetch, reach.url, reach.token)
+    if (!moves) throw new RelayError('Update the shared relay first: its version cannot take in another relay.', 'conflict')
+    return { notes: await moveHere(deps.sys.fetch, reach.url, reach.token, { config, bot: await this.movingBot(entry.botId), check: true }) }
+  }
+
+  /** Notes that a relay its owner runs is to move. It is only seen while it runs. */
+  async prepareMove(config: string): Promise<void> {
+    const { entry } = await this.toMove(config)
+    if (entry.managed) return
+    await this.checkMove(config, entry)
+    const { error: _last, ...rest } = entry
+    await setRecord<Moved>(this.orca, MOVES, config, { ...rest, state: 'waiting' })
+    this.notify()
+  }
+
+  async cancelMove(config: string): Promise<void> {
+    if ((await this.moves())[config]?.state === 'waiting') await setRecord(this.orca, MOVES, config, null)
+    this.notify()
+  }
+
+  async move(config: string): Promise<void> {
+    const { entry, live } = await this.toMove(config)
+    if (!entry.managed && live) throw new RelayError(`Stop ${entry.bot}’s relay first, and whatever starts it.`, 'conflict')
+    if (!entry.managed && !(await deps.sys.portFree(entry.port))) throw new RelayError(`Another program uses port ${entry.port} of this relay.`, 'conflict')
+    await this.recover()
+    await this.sharedRelay(entry.managed?.mode ?? 'service')
+    await this.checkMove(config, entry)
+    this.cancelModel(entry.botId)
+    await this.toolSettled(entry.botId)
+    await moveIn(this.moveTools(), config, entry).finally(() => this.notify())
+    this.orca.log(`moved the relay of bot ${entry.botId} into the shared one`)
+  }
+
+  /** Whose move this is; one made elsewhere is known by the relay only. */
+  async moveEntry(config: string): Promise<Moved> {
+    const kept = (await this.moves())[config]
+    if (kept && kept.state !== 'waiting') return kept
+    const move = moveOf(deps.sys, await this.moveTools().relayMoves(), config)
+    if (!move) throw new RelayError('This move is not there any more.', 'conflict')
+    return { botId: move.bot, bot: (await this.named(move.bot)).name, state: 'moved', port: move.oldPort ?? 0 }
+  }
+
+  async undoMove(config: string): Promise<string[]> {
+    const entry = await this.moveEntry(config)
+    await this.toolSettled(entry.botId)
+    try {
+      if (entry.state === 'moved') return await moveOut(this.moveTools(), config, entry)
+      await settleMove({ ...this.moveTools(), waitMs: 5000 }, config, entry)
+      return []
+    } finally {
+      this.notify()
+    }
+  }
+
+  async closeOldAddress(config: string): Promise<void> {
+    const { url, token } = await this.running(SHARED)
+    const move = moveOf(deps.sys, (await connectors(deps.sys.fetch, url, token)).moves, config)
+    if (move) await closeOldAddress(deps.sys.fetch, url, token, move.id)
+    this.notify()
+  }
+
+  /** Finishes the moves Orca was closed in the middle of, or takes them back. */
+  async settleMoves(): Promise<void> {
+    for (const [config, { botId, state }] of Object.entries(await this.moves())) {
+      if (state !== 'moving' && state !== 'undoing') continue
+      await oneAtATime(botId, () => oneAtATime(SHARED, async () => {
+        const now = (await this.moves())[config]
+        if (now && now.state === state) await settleMove(this.moveTools(), config, now)
+      })).catch((err) => this.orca.log(`the move of bot ${botId} is not settled: ${message(err)}`))
+      this.notify()
+    }
   }
 
   /** Takes a bot out of the relay for several. `botGone`: Orca does not have it any more. */
@@ -731,7 +928,7 @@ class Relays {
     this.removing.add(botId)
     try {
       await this.toolSettled(botId)
-      return await removeSharedBot({
+      const notice = await removeSharedBot({
         sys: deps.sys, botId, hook: hooks.find((h) => h.id === botId) ?? null, keepWebhook, ...expected, botGone,
         ownConfig: instance.configFile,
         siblings: hooks.filter((h) => h.id !== botId),
@@ -740,6 +937,7 @@ class Relays {
         webhooksOf: (relay) => this.webhooksOf(relay),
         drop: () => removeBot(deps.sys.fetch, reach.url, reach.token, botId)
       })
+      return [notice, ...await dropMoved(this.moveTools(), botId)].filter(Boolean).join(' ') || null
     } finally {
       this.removing.delete(botId)
     }
@@ -1446,7 +1644,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return release ? { version: release.version, running: running.version } : null
   })
   /** The answer of an update, or what the panel shows meanwhile when it takes too long for one. */
-  const inTime = (key: string, work: Promise<View>): Promise<View> => {
+  const inTime = <T extends View>(key: string, work: Promise<T>): Promise<T | View> => {
     if (key !== SHARED) return work
     let timer: ReturnType<typeof setTimeout>
     const late = new Promise<View>((resolve, reject) => { timer = setTimeout(() => relays.view().then(resolve, reject), deps.answerMs) })
@@ -1489,6 +1687,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const key = await relays.keyOf(botId)
       if (key === SHARED || (await relays.reach(key)) || (await relays.managed())[bot.id]) {
         throw new RelayError('This bot already has a relay.', 'conflict')
+      }
+      if (Object.values(await relays.moves()).some((m) => m.botId === bot.id && (m.state === 'moving' || m.state === 'undoing'))) {
+        throw new RelayError('A move of this bot’s relay did not finish. Press Go back on the Relay tab first.', 'conflict')
       }
       if (mode !== 'orca' && mode !== 'service') throw new RelayError('Unknown way to run the relay.', 'invalid_params')
       await relays.recover()
@@ -1663,6 +1864,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     await relays.saveManaged(bot.id, { ...m, botName: bot.name, stopped: false, needsServiceInstall: false })
     relays.notify()
     return relays.view()
+  }).then((view) => {
+    if (botId === SHARED) void relays.settleMoves()
+    return view
   }))
 
   handle('relay.stop', ({ relay: botId }) => oneRelayEdit(botId, async () => {
@@ -1805,6 +2009,40 @@ export default function activate(orca: OrcaWorkerApi): void {
       relays.notify()
     }
   }))
+
+  handle('relay.checkMove', async ({ config }) => relays.checkMove(config, (await relays.toMove(config)).entry))
+  handle('relay.prepareMove', async ({ config }) => {
+    await relays.prepareMove(config)
+    return relays.view()
+  })
+  handle('relay.cancelMove', async ({ config }) => {
+    await relays.cancelMove(config)
+    return relays.view()
+  })
+  /** One move at a time, and no other change to its bot or to the shared relay meanwhile. */
+  const moving = <T>(botId: string, work: () => Promise<T>) => oneRelayEdit(botId, () => {
+    const turn = creation.then(() => oneAtATime(SHARED, work))
+    creation = turn.then(() => undefined, () => undefined)
+    return turn
+  })
+  handle('relay.move', async ({ config }) => {
+    const { entry } = await relays.toMove(config)
+    return inTime(SHARED, moving(entry.botId, async () => {
+      await relays.move(config)
+      return relays.view()
+    }))
+  })
+  handle('relay.undoMove', async ({ config }) => {
+    const { botId } = await relays.moveEntry(config)
+    return inTime(SHARED, moving(botId, async () => {
+      const notes = await relays.undoMove(config)
+      return { ...(await relays.view()), ...(notes.length ? { notice: notes.join(' ') } : {}) }
+    }))
+  })
+  handle('relay.closeOldAddress', async ({ config }) => {
+    await relays.closeOldAddress(config)
+    return relays.view()
+  })
 
   handle('relay.removeLeft', ({ botId }) => oneRelayEdit(botId, async () => {
     const notice = await relays.removeLeft(botId)

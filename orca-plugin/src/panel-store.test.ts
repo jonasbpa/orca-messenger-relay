@@ -801,3 +801,52 @@ test('stopping or removing the shared relay is confirmed for every bot in it', a
   assert.deepEqual(asked.at(-1), ['relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: ['wh_A1b2C3d4E5f6G7h8'] }])
   assert.equal(s.state.toast?.text, 'The shared relay was removed.')
 })
+
+test('a relay of one bot moves after its check, and what stands against it is said first', async () => {
+  const config = '/config/nova/relay.toml'
+  const before: View = { ...linked([]), relays: [{ ...rowOf(bot, []), configFile: config }] }
+  const moved = { config, botId: bot.id, bot: 'Nova', state: 'moved' as const, port: 7781, own: true, oldAddress: true }
+  const after: View = { ...several([]), moves: [moved] }
+  let view = before
+  let no: string | null = 'Update the shared relay first.'
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.checkMove': () => {
+      if (no) throw new Error(no)
+      return { notes: ['Groups are off.'], creates: 'service' }
+    },
+    'relay.move': () => (view = after),
+    'relay.undoMove': () => ({ ...(view = before), notice: 'Start it again.' }),
+    'relay.closeOldAddress': () => (view = { ...after, moves: [{ ...moved, oldAddress: undefined }] })
+  })
+  await s.refresh()
+  await s.askMove(config, 'Nova', true)
+  assert.equal(s.state.confirmMove?.error, no)
+  assert.equal(await s.move(), false)
+  no = null
+  await s.askMove(config, 'Nova', true)
+  assert.deepEqual([s.state.confirmMove?.notes, s.state.confirmMove?.creates], [['Groups are off.'], 'service'])
+  assert.ok(await s.move())
+  assert.deepEqual([s.state.confirmMove, s.state.toast?.text, s.moveRow(config)?.state], [null, 'Nova is in the shared relay now.', 'moved'])
+  s.set({ confirmUndo: config })
+  assert.ok(await s.undoMove())
+  assert.deepEqual([s.state.confirmUndo, s.state.toast?.text, s.state.toast?.stays], [null, 'Start it again.', true])
+  assert.deepEqual(asked.filter(([name]) => name !== 'relay.view').map(([name, input]) => [name, input]),
+    [['relay.checkMove', { config }], ['relay.checkMove', { config }], ['relay.move', { config }], ['relay.undoMove', { config }]])
+})
+
+test('a move that takes longer than a request may says so, and a closed confirmation stays closed', async () => {
+  const config = '/config/nova/relay.toml'
+  const view: View = { ...linked([]), moves: [{ config, botId: bot.id, bot: 'Nova', state: 'moving', port: 7781, own: true }] }
+  let answer = (_: unknown) => {}
+  const { s } = store({ 'relay.view': () => view, 'relay.checkMove': () => new Promise((r) => { answer = r }), 'relay.move': () => view })
+  await s.refresh()
+  const check = s.askMove(config, 'Nova', true)
+  s.set({ confirmMove: null })
+  answer({ notes: [] })
+  await check
+  assert.equal(s.state.confirmMove, null)
+  s.set({ confirmMove: { config, bot: 'Nova', own: true, notes: [] } })
+  assert.ok(await s.move())
+  assert.match(s.state.toast!.text, /still coming back/)
+})

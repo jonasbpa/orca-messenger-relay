@@ -4,7 +4,7 @@ import { BotsTab, ConfirmRemoveBot, ConfirmWebhookDelete } from './bots'
 import { ConfirmOneBot, pending } from './channel'
 import { ConnectionsTab } from './connections'
 import { health, localBuild, TABS, type TabId } from './logic'
-import { ConfirmLocalRelayBuild, ConfirmProgram, ConfirmRelayUpgrade, ConfirmRemove, ConfirmRemoveLeft, ConfirmStop, RelayTab, relayTone } from './relay'
+import { ConfirmLocalRelayBuild, ConfirmMove, ConfirmProgram, ConfirmRelayUpgrade, ConfirmRemove, ConfirmRemoveLeft, ConfirmStop, ConfirmUndoMove, RelayTab, relayTone } from './relay'
 import { Dot, ErrorState, Icon, IconButton, Loading, Pill, useStore, type Tone } from './ui'
 
 const WORST: Tone[] = ['bad', 'warn', 'ok', 'off']
@@ -48,7 +48,7 @@ function flagOf(s: ReturnType<typeof useStore>, id: TabId): Tone | null {
   }
   const down = worst(s.relays.map((r) => relayTone(r).tone))
   if (down && down !== 'ok') return down
-  return s.state.view?.left?.length || s.relays.some((r) => r.relay?.problems.length) ? 'warn' : null
+  return s.state.view?.left?.length || s.state.view?.moves?.some((m) => m.state === 'waiting' || m.error) || s.relays.some((r) => r.relay?.problems.length) ? 'warn' : null
 }
 
 /** The tab bar: a dot when something on a tab needs a look, a number for requests that wait. */
@@ -138,6 +138,8 @@ export function App() {
       <ConfirmRemoveLeft />
       <ConfirmRemoveBot />
       <ConfirmStop />
+      <ConfirmMove />
+      <ConfirmUndoMove />
       <ConfirmProgram />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />

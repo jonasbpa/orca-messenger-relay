@@ -46,7 +46,7 @@ async function copyThere(sys: Sys, from: string, to: string): Promise<void> {
 }
 
 /** Waits until the process is gone: only then are its databases whole, and its program free. */
-async function ended(sys: Sys, pid: number | undefined): Promise<void> {
+export async function ended(sys: Sys, pid: number | undefined): Promise<void> {
   if (!pid) return
   for (let waited = 0; waited < 60000; waited += 250) {
     if (!sys.alive(pid)) return

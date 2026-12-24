@@ -250,7 +250,7 @@ export async function deleteAutomation(sys: Sys, botId: string, hookId: string, 
 }
 
 /** Waits a moment for a port the relay is just letting go of. */
-async function portReleased(sys: Sys, port: number): Promise<boolean> {
+export async function portReleased(sys: Sys, port: number): Promise<boolean> {
   for (let waited = 0; waited < 5000; waited += 250) {
     if (await sys.portFree(port)) return true
     await sys.sleep(250)

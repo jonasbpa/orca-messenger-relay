@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RemovalWebhook, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
+import type { BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, MoveRow, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RemovalWebhook, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkChannel,
@@ -128,6 +128,10 @@ export type State = {
   removeError: string | null
   /** The confirmation to delete the downloaded programs is open. */
   confirmProgram: boolean
+  /** The move into the shared relay being confirmed; `notes` null: still being checked. */
+  confirmMove: { config: string; bot: string; own: boolean; notes: string[] | null; creates?: RelayMode; error?: string } | null
+  /** The move whose undo is being confirmed, by its settings file. */
+  confirmUndo: string | null
   keepWebhook: boolean
   removeHookId?: string | null
   /** Every webhook a removal of the shared relay names; undefined: it cannot name them all. */
@@ -197,6 +201,8 @@ export function initial(): State {
     confirmLeft: null,
     removeError: null,
     confirmProgram: false,
+    confirmMove: null,
+    confirmUndo: null,
     keepWebhook: false,
     removeWebhooks: null,
     lookingUp: false,
@@ -496,6 +502,67 @@ export class Store {
   /** An update that takes longer than Orca lets a request take goes on in the worker. */
   private stillUpdating(key: string): void {
     if (this.row(key)?.link.updating) this.toast('info', 'The update is still being checked. This tab shows how it ends.')
+  }
+
+  // --- Moving a relay of one bot into the shared one --------------------------------------------
+
+  moveRow(config: string | null | undefined): MoveRow | undefined {
+    return this.state.view?.moves?.find((m) => m.config === config)
+  }
+
+  /** Opens the confirmation, and asks meanwhile whether and how it can move. */
+  async askMove(config: string, bot: string, own: boolean): Promise<void> {
+    const asked = { config, bot, own, notes: null }
+    this.set({ confirmMove: asked })
+    const answer = await this.bridge.request('relay.checkMove', { config }, EDIT).then(
+      (a) => a as { notes: string[]; creates?: RelayMode }, (err) => ({ notes: [], error: message(err) }))
+    if (this.state.confirmMove === asked) this.set({ confirmMove: { ...asked, ...answer } })
+  }
+
+  async move(): Promise<boolean> {
+    const asked = this.state.confirmMove
+    if (!asked?.notes || asked.error) return false
+    this.set({ confirmMove: null })
+    const ok = await this.act('move', () => this.bridge.request('relay.move', { config: asked.config }, SLOW), `${asked.bot} is in the shared relay now.`)
+    if (!ok) await this.refresh()
+    else this.stillMoving(asked.config)
+    return ok
+  }
+
+  prepareMove(config: string): Promise<boolean> {
+    return this.act('prepareMove', () => this.bridge.request('relay.prepareMove', { config }, EDIT), '')
+  }
+
+  cancelMove(config: string): Promise<boolean> {
+    return this.act('cancelMove', () => this.bridge.request('relay.cancelMove', { config }, EDIT), '')
+  }
+
+  /** Takes a move back: a finished one after the confirmation, one that stopped halfway at once. */
+  async undoMove(config = this.state.confirmUndo): Promise<boolean> {
+    const move = this.moveRow(config)
+    this.set({ confirmUndo: null })
+    if (!config || !move) return false
+    let notice: string | undefined
+    const ok = await this.act(`undoMove:${config}`, async () => {
+      const next = await this.bridge.request('relay.undoMove', { config }, SLOW) as View & { notice?: string }
+      notice = next.notice
+      return next
+    }, `${move.bot} has its own relay again.`)
+    if (!ok) await this.refresh()
+    else if (!this.stillMoving(config) && notice) this.set({ toast: { tone: 'info', text: notice, at: Date.now(), stays: true } })
+    return ok
+  }
+
+  closeOldAddress(config: string): Promise<boolean> {
+    return this.act(`closeOld:${config}`, () => this.bridge.request('relay.closeOldAddress', { config }, EDIT), 'The old address is closed.')
+  }
+
+  /** A move that takes longer than Orca lets a request take goes on in the worker. */
+  private stillMoving(config: string): boolean {
+    const state = this.moveRow(config)?.state
+    if (state !== 'moving' && state !== 'undoing') return false
+    this.toast('info', 'The connections are still coming back. This tab shows how it ends.')
+    return true
   }
 
   create(): Promise<boolean> {

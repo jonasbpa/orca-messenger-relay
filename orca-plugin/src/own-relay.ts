@@ -17,6 +17,9 @@ export const keepApi = (worker: TestWorker, orca: OrcaWorkerApi | undefined) => 
   if (orca) apis.set(worker, orca)
 }
 
+/** The storage of a mounted worker. */
+export const storageOf = (worker: SelectedWorker) => apis.get(worker.whole)!.storage
+
 /** Writes the relay.toml, notes the relay in the plugin's storage and starts it. */
 export async function ownRelay(worker: SelectedWorker, sys: Sys, bin: string, bot: Bot, home: string, mode: RelayMode, port = 7781): Promise<SelectedView> {
   const { join } = pathsOf(sys)
@@ -27,7 +30,7 @@ export async function ownRelay(worker: SelectedWorker, sys: Sys, bin: string, bo
     '--orca-bot-id', bot.id, '--listen', `127.0.0.1:${port}`, '--send-dir', outboxOf(sys, home)]
   const made = await sys.run(bin, args, 30000, sys.env)
   if (made.code !== 0) throw new Error(made.stderr)
-  const { storage } = apis.get(worker.whole)!
+  const storage = storageOf(worker)
   const m: Managed = { instance, configFile, port, mode, botName: bot.name, stopped: true, needsServiceInstall: mode === 'service' }
   await storage.set('managed', { ...await storage.get('managed') as object | undefined, [bot.id]: m } as never)
   return worker.request('relay.start', { relay: bot.id }, { timeoutMs: 60000 } as never)

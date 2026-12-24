@@ -492,6 +492,9 @@ export function WhoAnswers({ c, locked }: { c: Connection; locked: boolean }) {
       <Card title="Who answers" icon="bot">
         <strong>{name}</strong>
         <p class="muted small">This connection is in the relay of {name} alone. To let other bots answer here, move {name} to the shared relay first.</p>
+        {s.row(c.relay)?.link.kind === 'local' ? (
+          <button type="button" class="link-like" onClick={() => s.openRelay(c.relay)}>Relay <Icon name="chevron" size={14} /></button>
+        ) : null}
       </Card>
     )
   }
