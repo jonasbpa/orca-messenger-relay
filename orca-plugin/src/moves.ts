@@ -246,8 +246,11 @@ const tables = (v: TomlTable[string] | undefined) => (Array.isArray(v) ? v.filte
  * The way on when the relay's notes of a move cannot be read, nor their copies. Which relay a login
  * belongs to then only shows in the files: a bot that is in the settings of the shared relay with the
  * data of its old one stays there, any other gets its own relay back, and the logins follow. Nothing
- * is deleted: the notes, and logins that no connection has, go to a folder of their own. Every step
- * may have been done already, and the notes go last, so that a step that fails can be tried again.
+ * is deleted: the notes, and logins that no connection has, go to a folder of their own. A folder says
+ * only by its name whose login it holds, and a removed connection leaves its own behind: when more
+ * than one fits, or more than one move is unfinished, every login stays where it is, the owner is told
+ * where, and no relay is started. Every step may have been done already, and the notes go last, so
+ * that a step that fails can be tried again.
  */
 export async function setAside(t: MoveTools): Promise<string> {
   const { sys } = t
@@ -280,10 +283,11 @@ export async function setAside(t: MoveTools): Promise<string> {
   const logins = join(dataDir, 'connectors')
   const strays = (await sys.list(logins)).filter((name) => !known.has(name.toLowerCase()))
 
-  const half: { config: string; entry: Moved; stays: boolean }[] = []
-  for (const [config, entry] of Object.entries(await t.moves())) {
-    // One whose record can be read goes on by that.
-    if ((entry.state !== 'moving' && entry.state !== 'undoing') || records.some((r) => same(r.config, config))) continue
+  // One whose record can be read goes on by that.
+  const unknown = Object.entries(await t.moves()).filter(([config, { state }]) =>
+    (state === 'moving' || state === 'undoing') && !records.some((r) => same(r.config, config)))
+  const half: { config: string; entry: Moved; stays: boolean; unsure?: string }[] = []
+  for (const [config, entry] of unknown) {
     const kept = `${config}.moved`
     const text = await read(config) ?? await read(kept) ?? ''
     let state: unknown
@@ -294,44 +298,49 @@ export async function setAside(t: MoveTools): Promise<string> {
     }
     const folder = entry.managed ? relayFolders(sys, entry.managed.instance).dataDir : typeof state === 'string' ? state : null
     const theirs = folder && join(folder, 'connectors')
-    /** The connection of the old relay behind a name here: the relay adds a number to one that is taken. */
-    const before = (name: string) => [name, name.replace(/-\d+$/, '')].find((id) => text.includes(`"${id}"`) || text.includes(`'${id}'`) || text.includes(`[${id}]`))
+    /** The connections of the old relay a name here can stand for: the relay adds a number to one that is taken. */
+    const before = (name: string) => [...new Set([name, name.replace(/-\d+$/, '')])].filter((id) => text.includes(`"${id}"`) || text.includes(`'${id}'`) || text.includes(`[${id}]`))
     const ofBot = connections.filter((c) => c.bots.includes(entry.botId))
-    const lost = strays.filter(before)
+    const lost = strays.filter((name) => before(name).length)
     const oldLogins = theirs ? await sys.list(theirs) : []
     const stays = tables(doc.bot).some((b) => b.id === entry.botId && typeof b.state_dir === 'string' && folder !== null && same(b.state_dir, folder)) ||
-      (ofBot.some((c) => c.on) && !oldLogins.length && !lost.length)
-    if (theirs && stays) {
-      for (const c of ofBot) {
-        const old = before(c.id)
-        if (old && oldLogins.includes(old) && !(await there(join(logins, c.id)))) await shift(join(theirs, old), join(logins, c.id))
-      }
-    } else if (theirs) {
-      for (const name of [...lost, ...ofBot.filter((c) => !c.on).map((c) => c.id)]) {
-        const old = before(name)
-        if (!old || !(await there(join(logins, name))) || (await there(join(theirs, old)))) continue
-        await shift(join(logins, name), join(theirs, old))
+      (unknown.length === 1 && ofBot.some((c) => c.on) && !oldLogins.length && !lost.length)
+    const fits: { from: string; to: string }[] = []
+    for (const name of theirs ? (stays ? ofBot : [...lost.map((id) => ({ id })), ...ofBot.filter((c) => !c.on)]).map((c) => c.id) : []) {
+      for (const old of before(name)) {
+        const [here, back] = [join(logins, name), join(theirs!, old)]
+        const [from, to] = stays ? [back, here] : [here, back]
+        if ((await there(from)) && !(await there(to))) fits.push({ from, to })
       }
     }
+    const certain = unknown.length === 1 && [fits.map((f) => f.from), fits.map((f) => f.to)].every((list) => new Set(list).size === list.length)
+    if (certain) for (const { from, to } of fits) await shift(from, to)
     // Only the relay that has the bot has settings to start with.
     const [from, to] = stays ? [config, kept] : [kept, config]
     if ((await sys.exists(from)) && !(await sys.exists(to))) await shift(from, to)
-    half.push({ config, entry, stays })
+    const found = [...new Set(fits.map((f) => f.from))].join(', ')
+    half.push({ config, entry, stays, ...(certain ? {} : { unsure: `It is not certain which login is ${entry.bot}’s, so none was moved.${found ? ` It can be in ${found}.` : ''}` }) })
   }
 
   const folder = join(asideFolder(sys), randomUUID())
-  for (const name of strays) if (await there(join(logins, name))) await shift(join(logins, name), join(folder, 'connectors', name))
+  if (!half.some((h) => h.unsure)) for (const name of strays) if (await there(join(logins, name))) await shift(join(logins, name), join(folder, 'connectors', name))
   const notices = [`What could not be read is in ${folder} now. Nothing was deleted.`]
   // Before the notes go: without them, and still under way, its old relay would be started.
-  for (const { config, entry } of half.filter((h) => h.stays)) {
-    await arrived(t, config, entry)
-    notices.push(`${entry.bot} is in the shared relay. Turn on its connections there if they are off.`)
+  for (const { config, entry, stays, unsure } of half) {
+    if (stays) {
+      await arrived(t, config, entry)
+      notices.push(`${entry.bot} is in the shared relay. Turn on its connections there if they are off.${unsure ? ` ${unsure}` : ''}`)
+    } else if (unsure) {
+      const why = `${unsure} Its own relay stays stopped: put the login back into its data folder, under connectors, then press Start. Removing the shared relay deletes the logins that are still there.`
+      await ownAgain(t, config, entry.managed ? { ...entry, state: 'moving', managed: { ...entry.managed, stopped: true } } : entry, why)
+      notices.push(why)
+    }
   }
   for (const file of unreadable) {
     if (await sys.exists(`${file}.copy`)) await shift(`${file}.copy`, join(folder, `${basename(file)}.copy`))
     await shift(file, join(folder, basename(file)))
   }
-  for (const { config, entry } of half.filter((h) => !h.stays)) {
+  for (const { config, entry } of half.filter((h) => !h.stays && !h.unsure)) {
     // One that does not start leaves the others theirs.
     notices.push(await wentBack(t, config, entry).then(() => `${entry.bot} has its own relay again, with the settings from before the move.`, text))
   }

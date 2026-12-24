@@ -273,6 +273,7 @@ export function ConfirmSetAside() {
           <li>Nothing is deleted. The notes, and logins that belong to no connection, move to a folder of their own.</li>
           <li>A finished move stays as it is, but cannot be undone any more.</li>
           {half.map((m) => <li key={m.config}>{m.bot}’s move did not finish. {m.bot} stays in the shared relay if it is in its settings, and has its own relay again if not.</li>)}
+          {half.length ? <li>If it is not certain which login is whose, all logins stay where they are, and a relay that needs one stays stopped.</li> : null}
         </ul>
         <div class="row end">
           <Button variant="ghost" onClick={() => s.set({ confirmAside: null })}>Cancel</Button>

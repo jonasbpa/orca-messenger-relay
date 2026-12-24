@@ -267,6 +267,36 @@ test('setting the notes aside leaves a bot in the shared relay when that has it,
   assert.deepEqual([sys.files.has(CONFIG), sys.files.has(NOTE), world.steps, world.runs, world.moves[CONFIG].state], [false, false, [], false, 'moved'])
 })
 
+test('a login another bot left behind is never given to the bot of an unreadable move', async () => {
+  const { sys, world, t } = scene({ entry: { ...nova, state: 'undoing' } })
+  sys.files.set(NOTE, '')
+  sys.files.set(`${CONFIG}.moved`, '[[connector]]\nid = "whatsapp"\n')
+  sys.files.set(SHARED_CONFIG, 'version = 2\n')
+  const logins = [[`${SHARED_DATA}/connectors/whatsapp/login`, 'of Atlas'], [`${SHARED_DATA}/connectors/whatsapp-2/login`, 'of Nova']]
+  for (const [file, text] of logins) sys.files.set(file, text)
+  const said = await setAside(t)
+  for (const name of ['whatsapp', 'whatsapp-2']) assert.ok(said.includes(`${SHARED_DATA}/connectors/${name}`), said)
+  assert.deepEqual([...sys.files].filter(([f]) => f.includes('/connectors/')), logins)
+  assert.deepEqual([world.steps, world.moves, world.managed.nova.stopped, sys.files.has(CONFIG), sys.files.has(NOTE)], [[], {}, true, true, false])
+  assert.match(world.managed.nova.moveError!, /not certain which login/)
+})
+
+test('two unreadable moves never swap their logins', async () => {
+  const { sys, world, t } = scene({ entry: { ...nova, state: 'undoing' } })
+  const junoConfig = CONFIG.replace('nova', 'juno')
+  world.moves[junoConfig] = { ...nova, botId: 'juno', bot: 'Juno', state: 'undoing', port: 7782, managed: { ...own, instance: 'bot-juno', configFile: junoConfig, port: 7782 } }
+  sys.files.set(NOTE, '')
+  sys.files.set(NOTE.replace('m1', 'm2'), '')
+  for (const config of [CONFIG, junoConfig]) sys.files.set(`${config}.moved`, '[[connector]]\nid = "whatsapp"\n')
+  sys.files.set(SHARED_CONFIG, 'version = 2\n')
+  // One is back already, so only one folder is left: whose it is cannot be told.
+  const logins = [[`${SHARED_DATA}/connectors/whatsapp-2/login`, 'of Juno']]
+  for (const [file, text] of logins) sys.files.set(file, text)
+  assert.match(await setAside(t), /which login is Nova’s.*which login is Juno’s/)
+  assert.deepEqual([...sys.files].filter(([f]) => f.includes('/connectors/')), logins)
+  assert.deepEqual([world.steps, world.moves, world.managed.nova.stopped, world.managed.juno.stopped], [[], {}, true, true])
+})
+
 test('nothing is set aside while the settings of the shared relay cannot be read', async () => {
   const { sys, t } = scene({ entry: nova })
   sys.files.set(NOTE, '')
