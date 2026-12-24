@@ -58,6 +58,8 @@ export type Sys = {
   start(program: string, args: string[], logFile?: string, env?: Record<string, string | undefined>): Child
   /** Whether a TCP port on 127.0.0.1 is free. */
   portFree(port: number): Promise<boolean>
+  /** Whether a process still runs. */
+  alive(pid: number): boolean
   /** Checks an older discovery record against the operating system's listening socket. */
   ownsListener(url: URL, pid: number): Promise<boolean>
   /** Downloads to a temporary file and returns its path and SHA-256 (hex). */
@@ -385,6 +387,14 @@ export function realSys(): Sys {
         server.once('error', () => resolve(false))
         server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)))
       }),
+    alive: (pid) => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'EPERM'
+      }
+    },
     ownsListener: legacyListener,
     download: async (url) => {
       const limit = 256 * 1024 ** 2

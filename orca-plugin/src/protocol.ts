@@ -315,6 +315,8 @@ export type LeftRelay = {
   /** What failed. */
   error?: string
   mode: RelayMode
+  /** The bot is in the relay for several: only the bot goes, not the relay. */
+  shared?: boolean
   /** Stopping this one sends the messages that wait to its webhook: how many (null: not known). */
   sends?: number | null
 }
@@ -470,7 +472,13 @@ declare module 'orca' {
     /** Removes the relay the panel set up for the selected bot: webhook automation (unless kept),
      *  service, tool, data and settings. `expectedHookId` is the webhook the confirmation named
      *  (null: none, absent: not known). `notice` says why a webhook was left. */
-    'relay.removeRelay': { input: RelayInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View & { notice?: string } }
+    'relay.removeRelay': {
+      input: RelayInput & { keepWebhook?: boolean; expectedHookId?: string | null; expectedHookIds?: string[] }
+      output: View & { notice?: string }
+    }
+    /** Takes a bot out of the relay for several: webhook automation (unless kept), tool, settings and
+     *  data. The connections stay, with nobody who answers there. */
+    'relay.removeBot': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View & { notice?: string } }
     /** Removes, on this computer only, a relay in `left`: no bot has to be selected. */
     'relay.removeLeft': { input: BotInput; output: View & { notice?: string } }
     /** Sends a test message through the path messages take now. */

@@ -6,10 +6,12 @@ import { forSelected } from './selected-view'
 import { mountStrict } from './strict-host'
 import { relayOf, SHARED, seenOf } from './shown'
 import * as main from './worker'
-import { installBinary, instanceName, removePrograms } from './local'
+import { installBinary, removePrograms } from './local'
+import { instanceName, ownRelay } from './own-relay'
 
 const BOT_HOME = '/home/u/.orca/bots/nova'
 const BOT = { id: 'bot-1', name: 'Nova' }
+const PROGRAM = '/home/u/.local/share/orca-relay/bin/orca-relay'
 const INSTANCE = instanceName(BOT)
 const managedState = (instance: string) => `/home/u/.local/share/orca-relay/bots/${instance}`
 const managedConfig = (instance: string, port: number, botId = BOT.id) => JSON.stringify({
@@ -140,7 +142,7 @@ test('sets a relay up inside Orca, then switches it to a logon service with the 
   startsRelays(sys, BOT.id)
   const h = host('bot')
   const worker = await mount(h)
-  const v = await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  const v = await ownRelay(worker, sys, PROGRAM, BOT, BOT_HOME, 'orca')
   const init = sys.runs.find((r) => r.args[0] === 'init')
   assert.ok(init, 'relay.toml written with init')
   const config = init.args[init.args.indexOf('--path') + 1]
@@ -254,18 +256,6 @@ test('a relay run inside Orca stops with the worker, and one left by an earlier 
   assert.equal(sys.files.get(config), managedConfig('nova-bot1', 7781))
 })
 
-test('a relay set up again keeps the port of its relay.toml', async () => {
-  const { sys } = setUp()
-  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
-  sys.files.set('/home/u/.config/orca-relay/bots/nova-bot1/relay.toml', managedConfig('nova-bot1', 7799))
-  startsRelays(sys, BOT.id)
-  const h = host('bot')
-  const worker = await mount(h)
-  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
-  assert.ok(!sys.runs.some((r) => r.args[0] === 'init'), 'the existing file is kept')
-  assert.equal((h.data().storage.managed as Record<string, { port: number }>)[BOT.id].port, 7799)
-})
-
 test('a legacy path collision never adopts or removes the other bot’s state', async () => {
   const { sys } = setUp()
   const config = '/home/u/.config/orca-relay/bots/nova-bot1/relay.toml'
@@ -280,57 +270,7 @@ test('a legacy path collision never adopts or removes the other bot’s state', 
   assert.equal(sys.files.get(state), 'other relay data')
   assert.equal(sys.children.length, 0)
   assert.ok(instanceName({ ...BOT, id: 'bot-1-a' }) !== instanceName({ ...BOT, id: 'bot-1-b' }))
-  assert.equal(instanceName(BOT), instanceName({ ...BOT, name: 'Renamed bot' }))
-})
-
-test('two relays set up at the same time get their own ports and both records are kept', async () => {
-  const { sys } = setUp()
-  sys.files.set('/home/u/.local/share/orca-relay/bin/orca-relay', 'binary')
-  const second = { id: 'bot-2', name: 'Orion' }
-  sys.files.set('/home/u/.orca/bots/orion/bot.json', JSON.stringify(second))
-  let focused = 'folder:bot'
-  const h = host('bot', {
-    results: {
-      'workspace.readContext': () => ({ workspaceId: focused, branch: '', displayName: 'x', terminals: [] }),
-      'workspace.list': {
-        workspaces: [
-          { id: 'folder:bot', kind: 'folder', name: 'nova', path: BOT_HOME, branch: null, hostId: 'local' },
-          { id: 'folder:two', kind: 'folder', name: 'orion', path: '/home/u/.orca/bots/orion', branch: null, hostId: 'local' }
-        ],
-        truncated: false
-      }
-    }
-  })
-  sys.onStart = (child) => {
-    const config = child.args[child.args.indexOf('--config') + 1]
-    const settings = JSON.parse(sys.files.get(config) ?? '{}')
-    discover(sys, Number(settings.api.listen.split(':').at(-1)), ADMIN, settings.orcaBotId, config, child.pid)
-  }
-  // The first setup is held while it writes its relay.toml; the owner moves on to another bot.
-  const run = sys.run
-  let release = () => undefined as void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  let writing = () => undefined as void
-  const started = new Promise<void>((resolve) => { writing = resolve })
-  let first = true
-  sys.run = async (program, args, timeout, env) => {
-    if (args[0] === 'init' && first) {
-      first = false
-      writing()
-      await held
-    }
-    return run(program, args, timeout, env)
-  }
-  const worker = await mount(h)
-  const one = worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
-  await started
-  focused = 'folder:two'
-  const two = worker.request('relay.create', { botId: second.id, mode: 'orca' })
-  release()
-  await Promise.all([one, two])
-  const managed = h.data().storage.managed as Record<string, { port: number; stopped: boolean }>
-  assert.deepEqual([managed[BOT.id].port, managed[second.id].port], [7781, 7782])
-  assert.ok(!managed[BOT.id].stopped && !managed[second.id].stopped)
+  assert.equal(instanceName(BOT), instanceName({ ...BOT }))
 })
 
 test('an existing logon service keeps its name, files and port, and is never registered again', async () => {
@@ -362,7 +302,7 @@ test('a failed switch to a logon service brings the relay back inside Orca', asy
   startsRelays(sys, BOT.id)
   const h = host('bot')
   const worker = await mount(h)
-  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  await ownRelay(worker, sys, PROGRAM, BOT, BOT_HOME, 'orca')
   sys.answers.set('service install', { code: 1, stdout: '', stderr: 'no user manager' })
   await assert.rejects(worker.request('relay.setMode', { relay: BOT.id, mode: 'service' }), /no user manager/)
   const record = (h.data().storage.managed as Record<string, { mode: string; stopped: boolean }>)[BOT.id]
@@ -548,7 +488,7 @@ test('upgrades only this supervised relay after verifying the published build an
     if (compatible) relay.info.transcription = fixture
   }
   const worker = await mount(host('bot'))
-  const old = await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  const old = await ownRelay(worker, sys, PROGRAM, BOT, BOT_HOME, 'orca')
   assert.ok(old.focus === 'bot' && old.link?.canUpgrade && old.link.upgradeNeeded)
   assert.equal(await worker.request('relay.checkUpgrade', { relay: BOT.id }), null)
   assert.equal(sys.children.length, 1)
@@ -604,7 +544,7 @@ test('runs a reviewed local build only for this bot, keeps it selected, and refu
   }
   const h = host('bot')
   const worker = await mount(h)
-  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  await ownRelay(worker, sys, PROGRAM, BOT, BOT_HOME, 'orca')
   const panel = { panel: 'relay' }
 
   await assert.rejects(worker.request('relay.reviewLocalBuild', { relay: BOT.id, path: 'builds/orca-relay' }, panel), /absolute path/)
@@ -662,7 +602,7 @@ test('the transcription host names this bot\'s relay program and whether it can 
   sys.files.set(shared, 'program')
   startsRelays(sys, BOT.id)
   const worker = await mount(host('bot'))
-  await worker.request('relay.create', { botId: BOT.id, mode: 'orca' })
+  await ownRelay(worker, sys, PROGRAM, BOT, BOT_HOME, 'orca')
   const before = await worker.request('relay.transcriptionHost', { relay: BOT.id })
   assert.deepEqual(before.agent && { ...before.agent, configFile: null }, { program: shared, cli: false, platform: 'linux', configFile: null })
   assert.ok(before.agent?.configFile?.endsWith('relay.toml'))

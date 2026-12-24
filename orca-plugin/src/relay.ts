@@ -167,6 +167,26 @@ export async function saveBot(fetchImpl: Fetch, base: string, token: string, bot
   return restarting(await call(fetchImpl, base, token, `/v1/bots/${encodeURIComponent(botId)}`, put(edit)))
 }
 
+/** Puts a bot into a relay for several. Nothing else there starts again. */
+export async function addBot(fetchImpl: Fetch, base: string, token: string, bot: { id: string; name: string; sendDirs: string[] }): Promise<void> {
+  await call(fetchImpl, base, token, '/v1/bots', { ...put(bot), method: 'POST' })
+}
+
+/**
+ * Takes a bot out of a relay for several, with its data and the messages that wait. Answers the
+ * data folder when the relay did not make it: whoever did deletes it.
+ */
+export async function removeBot(fetchImpl: Fetch, base: string, token: string, botId: string): Promise<string | null> {
+  try {
+    const { folder } = await call(fetchImpl, base, token, `/v1/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }) as { folder?: unknown }
+    return typeof folder === 'string' ? folder : null
+  } catch (err) {
+    // An earlier attempt whose answer was lost.
+    if (err instanceof RelayError && err.httpStatus === 404) return null
+    throw err
+  }
+}
+
 /** Turns on a bot or a connection that waits after repeated crashes. */
 export async function turnOn(fetchImpl: Fetch, base: string, token: string, kind: 'bots' | 'connectors', id: string): Promise<boolean> {
   return restarting(await call(fetchImpl, base, token, `/v1/held/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' }))

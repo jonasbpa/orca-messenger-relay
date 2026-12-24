@@ -2,9 +2,11 @@
 // (found, or downloaded from the project's releases and checked), and the relays the plugin
 // set up itself, run either as a logon service or inside Orca by the worker.
 import { createHash, randomUUID } from 'node:crypto'
-import type { Bot, RelayMode } from './protocol'
+import type { RelayMode } from './protocol'
 import { olderVersion, RelayError } from './relay'
 import { removeFolder } from './removal'
+import { SHARED } from './shown'
+import { webhooksOfConfig } from './webhooks'
 import { numericLoopback, pathsOf, relayPaths, type Child, type Sys } from './system'
 
 const REPO = 'jonasbpa/orca-messenger-relay'
@@ -32,7 +34,10 @@ function botsOf(value: unknown): { id: string; name: string }[] {
     typeof b?.id === 'string' && b.id ? [{ id: b.id, name: typeof b.name === 'string' && b.name ? b.name : b.id }] : [])
 }
 
-/** A relay the plugin set up for a bot. */
+/** The program of a relay the plugin set up. */
+export type Program = Pick<Managed, 'binary' | 'binarySha256' | 'binaryVersion'>
+
+/** A relay the plugin set up: for one bot, or the one for several. */
 export type Managed = {
   instance: string
   configFile: string
@@ -54,6 +59,13 @@ export type Managed = {
   cleanupError?: string
   /** The logon service is not registered, or with a program that is gone: Start registers it. */
   needsServiceInstall?: boolean
+  /** The relay for several: just written, and not running yet. Setting a bot up goes on with it. */
+  fresh?: boolean
+  /** The relay for several: bots deleted in Orca whose removal did not finish, and why. */
+  cleanup?: Record<string, string>
+  /** The relay for several: an update that is under way, or that Orca was closed in the middle of.
+   *  `backup`: the folder with the databases as they were, when the update changes them. */
+  updating?: { from: Program; to: Program; backup?: string }
 }
 
 const exe = (sys: Pick<Sys, 'platform'>, name: string) => (sys.platform === 'win32' ? `${name}.exe` : name)
@@ -149,13 +161,14 @@ export async function binaryVersion(sys: Sys, bin: string): Promise<string | nul
   return (await binaryInfo(sys, bin))?.version ?? null
 }
 
-export async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean; transcriptionCli: boolean; mcpExactBot: boolean } | null> {
+export async function binaryInfo(sys: Sys, bin: string): Promise<{ version: string; transcriptionSetup: boolean; transcriptionCli: boolean; mcpExactBot: boolean; severalBots: boolean; databaseVersion: number | null } | null> {
   const r = await sys.run(bin, ['paths'], 10000, managedEnv(sys))
   if (r.code !== 0) return null
   try {
-    const v = JSON.parse(r.stdout) as { version?: unknown; features?: { transcriptionSetup?: unknown; transcriptionCli?: unknown; mcpExactBot?: unknown } }
+    const v = JSON.parse(r.stdout) as { version?: unknown; databaseVersion?: unknown; features?: { transcriptionSetup?: unknown; transcriptionCli?: unknown; mcpExactBot?: unknown; severalBots?: unknown } }
     return typeof v.version === 'string'
-      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true, transcriptionCli: v.features?.transcriptionCli === true, mcpExactBot: v.features?.mcpExactBot === true }
+      ? { version: v.version, transcriptionSetup: v.features?.transcriptionSetup === true, transcriptionCli: v.features?.transcriptionCli === true, mcpExactBot: v.features?.mcpExactBot === true,
+          severalBots: v.features?.severalBots === true, databaseVersion: typeof v.databaseVersion === 'number' ? v.databaseVersion : null }
       : null
   } catch {
     return null
@@ -489,21 +502,6 @@ async function editUserPath(sys: Sys, dir: string | null): Promise<void> {
   if (r.code !== 0 && dir === null) throw new RelayError('Could not change the user PATH.')
 }
 
-/** A service instance name for a bot: lowercase letters, digits and -. */
-function legacyInstanceName(bot: Bot): string {
-  const base = bot.name
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 24)
-  return `${base || 'bot'}-${bot.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 6) || 'x'}`
-}
-
-export function instanceName(bot: Bot): string {
-  return `bot-${createHash('sha256').update(bot.id).digest('hex').slice(0, 32)}`
-}
-
 /** Managed relays use only their own configuration. */
 function managedEnv(sys: Sys) {
   return Object.fromEntries(Object.entries(sys.env).filter(([key]) => !/^RELAY_/i.test(key)))
@@ -527,11 +525,24 @@ async function relay(sys: Sys, bin: string, args: string[], what: string): Promi
 
 const withConfig = (m: Managed) => ['--config', m.configFile, '--no-env-file']
 
-async function configOwner(sys: Sys, bin: string, configFile: string) {
+/** What a program says of a settings file (`orca-relay config check`), without starting it. */
+export type CheckedConfig = {
+  orcaBotId?: string
+  stateDir?: string
+  database?: string
+  api?: { listen?: string }
+  webhook?: { url?: string | null }
+  /** A file for several bots. */
+  bots?: { id: string; database?: string }[]
+  problems?: { section: string; id: string; message: string; off: boolean }[]
+}
+
+/** Null: the program cannot use the file. */
+export async function readConfig(sys: Sys, bin: string, configFile: string): Promise<CheckedConfig | null> {
   const r = await sys.run(bin, ['--config', configFile, '--no-env-file', 'config', 'check'], 10000, managedEnv(sys))
   if (r.code !== 0) return null
   try {
-    return JSON.parse(r.stdout) as { orcaBotId?: string; stateDir?: string; api?: { listen?: string }; webhook?: { url?: string | null } }
+    return JSON.parse(r.stdout) as CheckedConfig
   } catch {
     return null
   }
@@ -566,75 +577,107 @@ async function managedFolders(sys: Sys, m: Managed, hasConfig = true): Promise<{
 }
 
 /**
- * That a relay about to be removed is this bot's. Its relay.toml says so (`text`; null: it is
+ * That a relay about to be removed is this bot's, or the one for several. Its relay.toml says so (`text`; null: it is
  * gone, and then no relay can be using the folder), also when the program is gone or cannot load
  * the file. Answers what the program says of the file, or null when it cannot say.
  */
-export async function managedRelayOwner(sys: Sys, bin: string | null, botId: string, m: Managed, text: string | null): ReturnType<typeof configOwner> {
+export async function managedRelayOwner(sys: Sys, bin: string | null, botId: string, m: Managed, text: string | null): Promise<CheckedConfig | null> {
   const { state } = await managedFolders(sys, m, text !== null)
   if (text === null) return null
-  const loaded = bin ? await configOwner(sys, bin, m.configFile) : null
-  const config = loaded ?? {
+  const loaded = bin ? await readConfig(sys, bin, m.configFile) : null
+  const config: CheckedConfig = loaded ?? {
+    ...(webhooksOfConfig(text)?.every((h) => h.id) && /^\s*version\s*=\s*2\s*$/m.test(text) ? { bots: [] } : {}),
     orcaBotId: /^\s*orca_bot_id\s*=\s*["']([^"'\\]+)["']/m.exec(text.split(/^\s*\[/m)[0])?.[1], stateDir: state
   }
-  if (config.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
+  if (!belongs(config, botId) || typeof config.stateDir !== 'string' ||
       comparablePath(sys, config.stateDir) !== comparablePath(sys, state)) {
-    throw new RelayError('Could not verify that this managed relay belongs to the selected bot.', 'conflict')
+    throw new RelayError(notOurs(botId), 'conflict')
   }
   return loaded
 }
 
+const notOurs = (key: string) => key === SHARED ? 'The settings file of the shared relay cannot be used as it is: see its log, or correct it.'
+  : 'Could not verify that this managed relay belongs to the selected bot.'
+
+/** Whether these are the settings of this bot's relay, or of the one for several (`SHARED`). */
+const belongs = (config: CheckedConfig, key: string) => (key === SHARED ? Array.isArray(config.bots) : config.orcaBotId === key)
+
 /** Legacy records keep their original config, state, port, and service registration. */
 export async function verifyManagedRelay(sys: Sys, bin: string, botId: string, m: Managed): Promise<void> {
   const { state: expectedState } = await managedFolders(sys, m)
-  const config = await configOwner(sys, bin, m.configFile)
-  if (config?.orcaBotId !== botId || typeof config.stateDir !== 'string' ||
+  const config = await readConfig(sys, bin, m.configFile)
+  if (!config || !belongs(config, botId) || typeof config.stateDir !== 'string' ||
       comparablePath(sys, config.stateDir) !== comparablePath(sys, expectedState) ||
       config.api?.listen !== `127.0.0.1:${m.port}`) {
-    throw new RelayError('Could not verify that this managed relay belongs to the selected bot.', 'conflict')
+    throw new RelayError(notOurs(botId), 'conflict')
   }
 }
 
 /** The one folder, besides received files, that a bot sends files from (in its home folder). */
 export const outboxOf = (sys: Sys, botHome: string) => pathsOf(sys).join(botHome, 'outbox')
 
-/**
- * Writes a new relay.toml for a bot: its own port, state folder and tokens, and only its outbox
- * folder to send files from. A relay.toml that is already there is used as it is.
- */
-export async function createRelay(sys: Sys, bin: string, bot: Bot, botHome: string, mode: RelayMode, taken: number[]): Promise<Managed> {
+/** The service name, and the folder, of the relay for several bots. */
+const SHARED_INSTANCE = 'shared'
+
+/** Where the relay for several bots has its settings and its data. */
+export function sharedFolders(sys: Sys): { configFile: string; dataDir: string } {
   const { join } = pathsOf(sys)
   const paths = relayPaths(sys)
-  const instance = instanceName(bot)
-  const configFile = join(paths.configDir, 'bots', instance, 'relay.toml')
-  const stateDir = join(paths.dataDir, 'bots', instance)
-  for (const name of [instance, legacyInstanceName(bot)]) {
-    const file = join(paths.configDir, 'bots', name, 'relay.toml')
-    if (!(await sys.exists(file))) continue
-    const owner = await configOwner(sys, bin, file)
-    if (name !== instance && owner?.orcaBotId !== bot.id) continue
-    const match = /^127\.0\.0\.1:(\d+)$/.exec(owner?.api?.listen ?? '')
-    const saved = { instance: name, configFile: file, port: Number(match?.[1]), mode }
-    await verifyManagedRelay(sys, bin, bot.id, saved)
-    if (taken.includes(saved.port)) throw new RelayError('The saved relay port is already in use.', 'conflict')
+  return { configFile: join(paths.configDir, 'bots', SHARED_INSTANCE, 'relay.toml'), dataDir: join(paths.dataDir, 'bots', SHARED_INSTANCE) }
+}
+
+/**
+ * What the plugin knows of the relay for several bots. It is next to that relay's data, not in the
+ * plugin's storage: every Orca profile of this user has the same one.
+ */
+const recordFile = (sys: Sys) => pathsOf(sys).join(sharedFolders(sys).dataDir, 'panel.json')
+
+export async function readShared(sys: Sys): Promise<Managed | null> {
+  try {
+    const m = JSON.parse(await sys.readText(recordFile(sys))) as Partial<Managed> | null
+    if (!m || (m.mode !== 'orca' && m.mode !== 'service') || !Number.isInteger(m.port)) return null
+    // Where it is was never a choice, so the file does not get to say it.
+    return { ...m, instance: SHARED_INSTANCE, configFile: sharedFolders(sys).configFile } as Managed
+  } catch {
+    return null
+  }
+}
+
+export async function writeShared(sys: Sys, m: Managed | null): Promise<void> {
+  const file = recordFile(sys)
+  if (!m) return sys.remove(file)
+  const { instance: _always, configFile: _the, ...record } = m
+  await sys.makeDir(pathsOf(sys).dirname(file))
+  await sys.writeText(`${file}.new`, JSON.stringify(record))
+  await sys.rename(`${file}.new`, file)
+}
+
+/** The bots in the settings of the relay for several, for while it does not run. */
+export async function sharedBots(sys: Sys): Promise<{ id: string; name: string }[]> {
+  const hooks = webhooksOfConfig(await sys.readText(sharedFolders(sys).configFile).catch(() => '')) ?? []
+  return hooks.flatMap(({ id, bot }) => (id ? [{ id, name: bot ?? id }] : []))
+}
+
+/**
+ * Writes the relay.toml of the relay for several bots, still without any. One that is already there
+ * is used as it is.
+ */
+export async function createShared(sys: Sys, bin: string, mode: RelayMode, taken: number[]): Promise<Managed> {
+  const { configFile, dataDir } = sharedFolders(sys)
+  const m = { instance: SHARED_INSTANCE, configFile, mode }
+  if (await sys.exists(configFile)) {
+    const port = Number(/^127\.0\.0\.1:(\d+)$/.exec((await readConfig(sys, bin, configFile))?.api?.listen ?? '')?.[1])
+    if (taken.includes(port)) throw new RelayError(`Another relay uses port ${port} of the shared relay.`, 'conflict')
+    const saved = { ...m, port }
+    await verifyManagedRelay(sys, bin, SHARED, saved)
     return saved
   }
   const port = await freePort(sys, taken)
-  if (!(await sys.exists(configFile))) {
-    const outbox = outboxOf(sys, botHome)
-    await sys.makeDir(join(configFile, '..'))
-    await sys.makeDir(outbox)
-    await relay(
-      sys,
-      bin,
-      ['init', '--path', configFile, '--state-dir', stateDir, '--bot-name', bot.name, '--orca-bot-id', bot.id, '--listen', `127.0.0.1:${port}`,
-        '--send-dir', outbox],
-      'Writing relay.toml'
-    )
-  }
-  const managed = { instance, configFile, port, mode }
-  await verifyManagedRelay(sys, bin, bot.id, managed)
-  return managed
+  await sys.makeDir(pathsOf(sys).dirname(configFile))
+  await relay(sys, bin, ['init', '--shared', '--path', configFile, '--state-dir', dataDir, '--listen', `127.0.0.1:${port}`], 'Writing relay.toml')
+  const made = { ...m, port }
+  await verifyManagedRelay(sys, bin, SHARED, made)
+  return made
 }
 
 export async function installService(sys: Sys, bin: string, m: Managed): Promise<void> {

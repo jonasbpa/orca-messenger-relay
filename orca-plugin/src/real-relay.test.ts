@@ -13,6 +13,7 @@ import type { Connector, RelayInfo } from './protocol'
 import { forSelected, selectedView } from './selected-view'
 import { mountStrict } from './strict-host'
 import { realSys, relayPaths, type Sys } from './system'
+import { ownRelay } from './own-relay'
 import * as main from './worker'
 import { Store } from './panel/store'
 
@@ -83,13 +84,16 @@ async function scene(bots?: () => unknown) {
       'statusBar.update': { ok: true }
     }
   } as Parameters<typeof mockHost>[0])
-  return { root, sys, env, cli, botHome, rows, host, worker: forSelected(await mountStrict(main, { host })) }
+  const worker = forSelected(await mountStrict(main, { host }))
+  /** The relay of one bot, as earlier panels made it. */
+  const make = () => ownRelay(worker, sys, join(binDir, exe), { id: 'e2e-bot', name: 'Nova' }, botHome, 'orca', FIRST_PORT)
+  return { root, sys, env, cli, botHome, rows, host, worker, make }
 }
 
 optIn('sets up, edits and stops a real relay inside Orca', { skip }, async () => {
-  const { root, sys, env, cli, worker } = await scene()
+  const { root, sys, env, cli, worker, make } = await scene()
   try {
-    const v = await worker.request('relay.create', { botId: 'e2e-bot', mode: 'orca' }, { timeoutMs: 60000 } as never)
+    const v = await make()
     assert.ok(v.focus === 'bot' && v.link?.kind === 'local' && v.link.mode === 'orca' && 'relay' in v, JSON.stringify(v))
     assert.equal(v.relay?.botName, 'Nova')
     assert.ok(Number(new URL(v.link.url).port) >= FIRST_PORT, v.link.url)
@@ -161,7 +165,7 @@ const alive = (pid: number) => {
 
 optIn('the running relay of a deleted bot goes with its connector and files, and sends nothing', { skip }, async () => {
   let bots = [{ id: 'e2e-bot' }, { id: 'e2e-other' }]
-  const { root, sys, env, cli, botHome, rows, host, worker } = await scene(() => bots)
+  const { root, sys, env, cli, botHome, rows, host, worker, make } = await scene(() => bots)
   let calls = 0
   const webhook = createServer((_req, res) => {
     calls++
@@ -176,7 +180,7 @@ optIn('the running relay of a deleted bot goes with its connector and files, and
   try {
     const bot = { botId: 'e2e-bot' }
     const own = { relay: 'e2e-bot' }
-    await worker.request('relay.create', { ...bot, mode: 'orca' }, { timeoutMs: 60000 } as never)
+    await make()
     await worker.request('relay.saveSettings', { ...bot, quietMs: 30000, webhookUrl: `http://127.0.0.1:${(webhook.address() as { port: number }).port}/invented` })
     // The template connector, changed to outlive the relay that started it.
     const folder = join(root, 'connector')
@@ -238,13 +242,13 @@ optIn('the running relay of a deleted bot goes with its connector and files, and
 })
 
 optIn('the panel removes a running relay with no channel left, through Orca’s own checks', { skip }, async () => {
-  const { root, sys, host, worker } = await scene()
+  const { root, sys, host, worker, make } = await scene()
   try {
     const request = worker.whole.request as (name: string, input?: unknown) => Promise<unknown>
     const panel = new Store({ request: (name, input) => request(name, input) })
     // Both invented, and nothing is sent to them. The second is not a webhook of Orca's.
     for (const webhookUrl of ['https://connector.orca.dev/hooks/wh_A1b2C3d4E5f6G7h8/invented', 'https://hooks.example.invalid/x']) {
-      await request('relay.create', { botId: 'e2e-bot', mode: 'orca' })
+      await make()
       await request('relay.saveSettings', { botId: 'e2e-bot', webhookUrl })
       await panel.refresh()
       const v = panel.state.view && selectedView(panel.state.view)
@@ -262,13 +266,13 @@ optIn('the panel removes a running relay with no channel left, through Orca’s 
 })
 
 optIn('a running relay goes while an open chat runs its own program as the tool', { skip }, async () => {
-  const { root, sys, host, worker } = await scene()
+  const { root, sys, host, worker, make } = await scene()
   const { configDir, dataDir } = relayPaths(sys)
   let tool: ReturnType<typeof spawn> | undefined
   try {
     const bot = { botId: 'e2e-bot' }
     const own = { relay: 'e2e-bot' }
-    await worker.request('relay.create', { ...bot, mode: 'orca' }, { timeoutMs: 60000 } as never)
+    await make()
     // As an update leaves it: the relay's own program in its data folder, run by the chat's agent.
     const exe = process.platform === 'win32' ? 'orca-relay.exe' : 'orca-relay'
     const folder = join(dataDir, 'bots', (await readdir(join(dataDir, 'bots')))[0], 'programs', '0.0.0-invented')

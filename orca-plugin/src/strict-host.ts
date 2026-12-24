@@ -5,6 +5,7 @@
 import { host } from 'orca'
 import { mockHost, mount, mountWorker, type MountWorkerOptions, type TestWorker, type WorkerModule } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { keepApi } from './own-relay'
 
 type Answer = (input: unknown) => unknown
 type Call = { name: string; input?: unknown; timeoutMs?: number }
@@ -60,10 +61,11 @@ export async function throughOrca(name: string, input: unknown, options: { timeo
 
 /** `mountWorker`, with every request and every answer checked as Orca does. */
 export async function mountStrict(module: WorkerModule, options?: MountWorkerOptions): Promise<TestWorker> {
+  let api: OrcaWorkerApi | undefined
   const worker = await mountWorker({
     ...module,
     default: (orca: OrcaWorkerApi) => module.default?.({
-      ...orca,
+      ...(api = orca),
       panels: {
         ...orca.panels,
         handle: (name: string, handler: (input: unknown, context: unknown) => unknown) =>
@@ -76,7 +78,9 @@ export async function mountStrict(module: WorkerModule, options?: MountWorkerOpt
     } as OrcaWorkerApi)
   }, options)
   const request = worker.request.bind(worker) as (name: string, input: unknown, caller?: unknown) => Promise<unknown>
-  return Object.assign(Object.create(worker) as TestWorker, {
+  const strict = Object.assign(Object.create(worker) as TestWorker, {
     request: (name: string, input?: unknown, caller?: unknown) => throughOrca(name, input, undefined, (given) => request(name, given, caller))
   })
+  keepApi(strict, api)
+  return strict
 }

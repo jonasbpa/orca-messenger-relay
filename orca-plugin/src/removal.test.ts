@@ -3,7 +3,7 @@
 import { afterEach, assert, mockHost, test } from 'orca/testing'
 import { ADMIN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys } from './fake-sys'
-import { instanceName } from './local'
+import { instanceName } from './own-relay'
 import { forSelected } from './selected-view'
 import { mountStrict } from './strict-host'
 import * as main from './worker'

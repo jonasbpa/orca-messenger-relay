@@ -148,7 +148,7 @@ export function botNameOfConfig(toml: string): string | null {
 
 export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
 /** One webhook a relay delivers to; `bot` names whose it is in a relay for several. */
-export type UsedWebhook = BoundWebhook & { bot?: string }
+export type UsedWebhook = BoundWebhook & { bot?: string; id?: string }
 
 /** Whether this is a settings file of another format than `relay.toml` has today, such as one for
  *  several bots: where that keeps a webhook is not known here. */
@@ -197,7 +197,7 @@ export function webhooksOfConfig(toml: string): UsedWebhook[] | null {
       const url = isTable(webhook) ? webhook.url : undefined
       if ((webhook !== undefined && !isTable(webhook)) || (url !== undefined && typeof url !== 'string')) return null
       const name = typeof b.name === 'string' ? b.name : typeof b.id === 'string' ? b.id : undefined
-      return { configured: url !== undefined, orcaHookId: url === undefined ? null : orcaHookId(url), ...(name ? { bot: name } : {}) }
+      return { configured: url !== undefined, orcaHookId: url === undefined ? null : orcaHookId(url), ...(name ? { bot: name } : {}), ...(typeof b.id === 'string' ? { id: b.id } : {}) }
     })
     return hooks.every((h) => h !== null) ? hooks as UsedWebhook[] : null
   } catch {
