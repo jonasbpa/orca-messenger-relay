@@ -17,7 +17,7 @@ The template, the manifest, `conformance --folder` and **Choose folder** in the 
    ```
 
    The suite starts your program in conformance mode: no network, made-up message IDs, and `test.simulateInbound` running sample messages of your messenger through your real mapping code (`src/fake.js` in both examples).
-6. **Add it in Orca.** In the Messenger Relay panel of a relay on this computer, open **Custom** and press **Choose folder**. Nothing has run yet: the panel shows the name, the exact command and what is missing. Install the dependencies if it has any, tick that you trust it and press **Check and connect**. The panel runs the same checks, connects, and shows your login (a QR code or a code), settings, people and groups.
+6. **Add it in Orca.** In the Messenger Relay panel of a relay on this computer, press **Add** on the **Connections** tab, pick **Your own** and press **Choose folder**. Nothing has run yet: the panel shows the name, the exact command and what is missing. Install the dependencies if it has any, tick that you trust it and press **Check and connect**. The panel runs the same checks, connects, and shows your login (a QR code or a code), settings, people and groups.
 
 While you work on it, turn the connector off and on to load your changes. When a watched file changes, the panel asks you to look at the connector again before it runs.
 

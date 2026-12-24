@@ -159,6 +159,11 @@ The API listens on `127.0.0.1:7780` by default and needs `Authorization: Bearer 
 | `DELETE /v1/connectors/{id}/invites/{invite}` | admin token only | `{ ok }`: revokes an open invite by the `id` `GET /v1/connectors` lists |
 | `PUT /v1/connectors/{id}/requests` | admin token only; `{ kind, id, ignored?, forget? }` | `{ ok }`: ignores a request (`ignored: false` takes it back) or forgets it |
 | `PUT /v1/bots/{id}` | admin token only; a relay with [several bots](#several-bots) | `{ ok, restarting: false }`: one bot's settings, with the fields of `PUT /v1/settings`; only that bot starts again |
+| `POST /v1/bots` | admin token only; a relay with several bots; `{ id, name?, sendDirs? }` | `{ ok, restarting: false }`: adds a bot. The relay makes its data folder, and nothing else starts again |
+| `DELETE /v1/bots/{id}` | admin token only; a relay with several bots | `{ ok, restarting: false, folder? }`: takes a bot out with its data and waiting messages. The connections stay, with nobody who answers there. `folder` is its data folder when the relay did not make it and so left it |
+| `POST /v1/moves` | session token only; a relay with several bots; `{ config, bot?: { id, name?, sendDirs? }, check? }` | [moves a relay of one bot](#moving-a-relay-into-the-shared-one) here |
+| `DELETE /v1/moves/{id}` | session token only | `{ ok, config, notes }`: takes that move back |
+| `DELETE /v1/moves/{id}/old-address` | session token only | `{ ok }`: stops answering at the address of the old relay |
 | `DELETE /v1/held/{bots or connectors}/{id}` | admin token only; a relay with several bots | `{ ok }`: turns on a part that waits [after repeated crashes](#when-a-part-fails) |
 | `GET /v1/outbox` | admin token only | `{ ok, items: [{ id, channel, chatId, at, payload }] }`: batches waiting for a webhook (see [The outbox](#the-outbox)) |
 | `POST /v1/outbox/{id}/done` | admin token only | `{ ok }`; `404` when no batch has that ID |
@@ -300,7 +305,7 @@ Delivery is at least once, not exactly once: a relay that stops after the webhoo
 
 While it runs, `orca-relay run` writes `relay-<port>.json` into `instances` of the user data folder (`orca-relay paths` prints it; `ORCA_RELAY_DISCOVERY_DIR` moves it; `--no-discovery` writes none) with `version`, `pid`, `url`, `token`, `botName`, `orcaBotId`, `configFile`, `stateDir` and `startedAt`. `token` is made at each start and opens every endpoint; the file is private to the user (as `relay.toml` is) and removed when the relay stops. The Orca plugin and `orca-relay mcp` find relays there, so nothing is typed.
 
-A relay with [several bots](#several-bots) writes `shared.json` instead, with `bots` (`id`, `name` and `token`, the key of that bot) in place of `botName` and `orcaBotId`. Programs up to 0.4.0 do not read it. It is written again when the bots change; keys stay the same until the relay stops.
+A relay with [several bots](#several-bots) writes `shared.json` instead, with `bots` (`id`, `name` and `token`, the key of that bot) in place of `botName` and `orcaBotId`. Programs up to 0.4.0 do not read it. It is written again when the bots change; keys stay the same until the relay stops. For a bot that [moved here](#moving-a-relay-into-the-shared-one) there is also a `relay-<old port>.json` with that bot's key and `movedTo: "shared.json"`, for programs that were started before the move.
 
 The relay writes the change into `relay.toml` in place (comments and layout stay), checks the file as it does at start, and answers `{ ok: true, restarting }`. A connector edit is applied while the relay runs (`restarting: false`): only the connector it touches starts again, commands for it wait meanwhile, and the others keep their connection. For a relay-wide setting (`restarting: true`) it stops as on Ctrl+C (open batches are sent first) and starts again in the same process with the file, so the service manager sees no exit. Should the file not load at that point (because of a `RELAY_*` variable), the relay keeps running with the settings it had and logs why. A bad value, or a change the relay would refuse at start (two enabled connectors for one channel, a Telegram connector without a token), is a `400`; a connector set by `RELAY_*` variables, a relay without a `relay.toml` or a restart already under way is a `409`. Error messages never repeat a submitted value.
 
@@ -376,6 +381,19 @@ This keeps bots from acting as each other by mistake. It does not protect them f
 
 None of them restarts the relay, and a connection starts again only when what its connector is told changed. An edit that would switch off a part of the file is a `400`.
 
+### Moving a relay into the shared one
+
+The Orca plugin does this in its Relay tab, and `orca-relay import --shared` does it for a relay whose settings come from `RELAY_*` variables or an `.env` file. Both use `POST /v1/moves` with the session token of `shared.json`. `config` is the `relay.toml` of the relay that moves, which has to be stopped, and `bot` names its bot when the file does not (`sendDirs` counts when the file has none). With `check: true` nothing changes and the relay may still run: the answer has `bot`, `connections` (their new IDs) and `notes` (what will be different), or says why it cannot move.
+
+- The bot's data folder stays where it is and is opened from there. The settings are copied. The login of a connection moves with its folder and is never copied, because two programs with one login break it.
+- The relay then waits up to a minute for each connection to come back with the same account. When one does not, everything goes back and the call fails. A move that was interrupted goes back at the next start.
+- The old `relay.toml` is kept as `relay.toml.moved` for the way back. It holds the tokens of the old relay.
+- The relay also answers at the old address, for that bot only, with its old API token.
+- For a bot that is here already, only the connections of the second relay move. Messages must not wait in it.
+- A relay that other computers reach (another address than loopback, `public_url`, TLS), one with a newer database, or one whose account is here already does not move.
+
+`GET /v1/connectors` lists the moves for the session token as `moves`: `{ id, bot, config, connections, unfinished, oldPort, undoBlocked }`. `DELETE /v1/moves/{id}` takes one back: people, groups and other settings changed since then go into the old `relay.toml`, and the old relay can be started again, with this version or a newer one. `undoBlocked` says why that is not possible now, for example because another bot answers on one of the connections.
+
 ### When a part fails
 
 - A mistake in one `[[bot]]` or `[[connection]]` switches off that part and is listed in `problems`. Only a file that cannot be read, or a wrong `[api]`, stops the start. A group of a bot that is off stays that bot's.
@@ -435,6 +453,8 @@ orca-relay fetch <attachment url> --out downloads
 orca-relay status | doctor | config check | pair <connector> | health
 orca-relay turn-on [bot|connection <id>]         # what is held after repeated crashes (several bots)
 orca-relay init [--listen 127.0.0.1:7781] [--orca-bot-id <id>] [--send-dir <folder>] | token | paths
+orca-relay init --shared --path <relay.toml> --state-dir <folder>    # settings for several bots, still without any
+orca-relay import --shared [--env <.env>] [--bot <orca bot id>] [--bot-name <name>]   # a stopped relay into the running shared one
 orca-relay service [--instance <name>] install|uninstall|start|stop|restart|status   # named: one service per relay
 orca-relay run --exit-with-stdin              # stops when standard input closes (a parent such as the Orca plugin)
 orca-relay mcp [--bot <id or name>]          # MCP server on stdio: relay_send, relay_react, relay_history (for that bot's relay)
@@ -443,7 +463,7 @@ orca-relay transcription [--bot <id>] set --ffmpeg <path> --whisper <path> --mod
 orca-relay conformance --builtin telegram | -- <connector command>
 ```
 
-They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the relay linked to the bot of `--bot`, and only that one; else the bot of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. In a relay with several bots the paths are set for the relay, the rest for the bot, and nothing restarts but the bots. `orca-relay paths` reports `features.transcriptionCli` when the command is there. On Windows, `scripts\relay-send.ps1` and `scripts\relay-history.ps1` call the same API from PowerShell.
+They print the relay's JSON answer and exit 1 on failure. `orca-relay transcription` reaches a relay on this computer through its discovery file (the relay linked to the bot of `--bot`, and only that one; else the bot of the `bot.json` in the current folder, else the only relay running) and needs no token; `set` sends `PUT /v1/settings` with `transcription`, waits for the relay to restart and prints the new status, and exits 1 when `--enable` was asked and transcription is still not ready. In a relay with several bots the paths are set for the relay, the rest for the bot, and nothing restarts but the bots. `orca-relay paths` reports `features.transcriptionCli` when the command is there, and `databaseVersion`: an older program does not open a database of a newer version. On Windows, `scripts\relay-send.ps1` and `scripts\relay-history.ps1` call the same API from PowerShell.
 
 ## Configuration
 

@@ -87,7 +87,7 @@ Use a **secondary number** (WhatsApp may ban numbers it sees automated; this is 
 | --- | --- | --- |
 | `whatsmeow` (external) | The Go connector shipped in the release archives, on [whatsmeow](https://github.com/tulir/whatsmeow) | Recommended on every system |
 | `whatsapp-rust` (built in) | Inside `orca-relay`, on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) | Experimental on Windows and macOS until verified there |
-| `baileys` (external) | Example Node connector on [Baileys](https://github.com/WhiskeySockets/Baileys), source in the releases | If you prefer Node. In the Orca panel, choose its folder under **Custom** |
+| `baileys` (external) | Example Node connector on [Baileys](https://github.com/WhiskeySockets/Baileys), source in the releases | If you prefer Node. In the Orca panel, choose its folder under **Connections › Add › Your own** |
 
 ```toml
 [[connector]]
@@ -105,7 +105,7 @@ Start the relay, then in another terminal run `orca-relay pair whatsapp`. It pri
 
 ## 3. Create the bot's webhook automation in Orca
 
-With the Orca plugin, the **Settings** tab of the Messenger Relay panel does this section: **Copy prompt** gives a prompt to paste into the bot's chat (the bot makes the webhook there, and its card in the chat has **Copy URL**), **Webhook URL** takes the URL, and **Signing secret** the secret Orca makes (on the card, **Key and signing secret** › **Add…** › **Orca makes one** › **Generate secret** › **Copy secret**); the panel then only says **Secret set**. The webhook is required: until it is set the relay keeps the messages it receives. By hand:
+With the Orca plugin, the **Bots** tab of the Messenger Relay panel does this section: **Copy prompt** gives a prompt to paste into the bot's chat (the bot makes the webhook there, and its card in the chat has **Copy URL**), **Webhook URL** takes the URL, and **Signing secret** the secret Orca makes (on the card, **Key and signing secret** › **Add…** › **Orca makes one** › **Generate secret** › **Copy secret**); the panel then only says **Secret set**. The webhook is required: until it is set the relay keeps the messages it receives. By hand:
 
 1. Check the bot can start on webhooks:
 
@@ -251,7 +251,7 @@ docker exec orca-relay orca-relay status
 
 ### Local voice transcription
 
-The Messenger Relay panel offers optional transcription in Settings. On the relay machine, install [FFmpeg](https://ffmpeg.org/download.html) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases). For a local relay, the panel recommends a model for the host and **Download and turn on** fetches it (SHA-256 checked) and turns transcription on; other models, paths and the language are under **Advanced**. **Copy prompt for an agent** copies instructions with the same recommendation for an agent (such as the bot itself) to install the programs, download the model and finish with `orca-relay transcription set ... --enable` (see [the command line](reference.md#the-command-line)).
+The Messenger Relay panel offers optional transcription: the programs in its **Relay** tab, on or off for each bot in **Bots**. On the relay machine, install [FFmpeg](https://ffmpeg.org/download.html) and [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases). For a local relay, the panel recommends a model for the host and **Download and turn on** fetches it (SHA-256 checked) and turns transcription on; other models, paths and the language are under **Advanced**. **Copy prompt for an agent** copies instructions with the same recommendation for an agent (such as the bot itself) to install the programs, download the model and finish with `orca-relay transcription set ... --enable` (see [the command line](reference.md#the-command-line)).
 
 For a remote relay or container, set the paths as seen by that relay's process:
 

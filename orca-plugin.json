@@ -14,13 +14,13 @@
   "icon": "orca-plugin/media/icon.png",
   "cover": {
     "path": "orca-plugin/media/cover.png",
-    "alt": "Messenger Relay's panel beside its name: a bot named Nova with WhatsApp and Telegram connected"
+    "alt": "Messenger Relay's panel beside its name: WhatsApp and Telegram connections with the bots that answer on them"
   },
   "screenshots": [
     {
       "path": "orca-plugin/media/channels-light.png",
-      "alt": "The Home, WhatsApp and Telegram tabs of the panel for an example bot, with both channels connected and one request waiting, light theme",
-      "caption": "Channels, requests and who can talk",
+      "alt": "The connections of three example bots, a WhatsApp account two of them answer on with one request waiting, and a bot's page with its webhook, light theme",
+      "caption": "Every connection, and which bot answers",
       "theme": "light"
     },
     {
@@ -31,8 +31,8 @@
     },
     {
       "path": "orca-plugin/media/channels-dark.png",
-      "alt": "The Home, WhatsApp and Telegram tabs of the panel for an example bot, with both channels connected and one request waiting, dark theme",
-      "caption": "Channels, requests and who can talk",
+      "alt": "The connections of three example bots, a WhatsApp account two of them answer on with one request waiting, and a bot's page with its webhook, dark theme",
+      "caption": "Every connection, and which bot answers",
       "theme": "dark"
     },
     {
