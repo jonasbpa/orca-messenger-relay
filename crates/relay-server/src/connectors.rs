@@ -266,6 +266,9 @@ impl Core {
                 .map_err(|e| EditError::Conflict(format!("the edited bots could not start: {e}")))?;
         }
         self.reconcile(next.connectors);
+        if self.trial.over() {
+            self.take_kept();
+        }
         Ok(())
     }
 

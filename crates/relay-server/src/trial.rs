@@ -32,6 +32,9 @@ enum State {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Kept {
     pub connection: String,
+    /// Whose chat a message was sent in. It stays that bot's, whoever has the chat later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
     pub event: What,
 }
 
@@ -61,7 +64,7 @@ impl Trial {
     }
 
     /// From now on messages are taken, first those that were kept. `take` answers whether it
-    /// could; the rest stays for the next start.
+    /// could; the rest stays until a bot or connection is turned on, or the next start.
     pub fn pass(&self, relay_dir: &Path, take: impl Fn(&Kept) -> bool) {
         let _file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
         let path = relay_dir.join(KEPT);

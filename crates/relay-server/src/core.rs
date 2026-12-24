@@ -597,7 +597,7 @@ impl Core {
     fn from_people(self: &Arc<Self>, handle: &Arc<Handle>, event: Event) {
         match event {
             Event::Inbound { message, reply } => {
-                let _ = reply.send(self.accept(handle, message));
+                let _ = reply.send(self.accept(handle, message, None));
             }
             Event::Stranger { stranger, reply } => {
                 let (core, handle) = (self.clone(), handle.clone());
@@ -622,7 +622,11 @@ impl Core {
             Event::Answer { answer, .. } => What::Answer(answer.clone()),
             _ => return,
         };
-        let kept = Kept { connection: handle.config.id.clone(), event: what };
+        let bot = match &what {
+            What::Inbound(m) => handle.answers_in(&m.chat, m.group.is_some()).map(String::from),
+            _ => None,
+        };
+        let kept = Kept { connection: handle.config.id.clone(), bot, event: what };
         match self.trial.keep(&self.config.state_dir, &kept) {
             Ok(true) => match event {
                 Event::Inbound { reply, .. } => {
@@ -644,7 +648,8 @@ impl Core {
     }
 
     /// Takes in what arrived while an update was checked, by this program or the one before it.
-    /// From then on messages are taken as they come.
+    /// From then on messages are taken as they come. What is for a bot or a connection that is off
+    /// stays, so this runs again after every edit.
     pub(crate) fn take_kept(self: &Arc<Self>) {
         use crate::trial::What;
         self.trial.pass(&self.config.state_dir, |kept| {
@@ -655,11 +660,11 @@ impl Core {
             match &kept.event {
                 What::Inbound(message) => {
                     let group = message.group.is_some();
-                    let slot = handle.answers_in(&message.chat, group).and_then(|bot| self.bots.get(bot));
-                    if slot.is_some_and(|s| s.running().is_none()) {
+                    let bot = kept.bot.as_deref().or_else(|| handle.answers_in(&message.chat, group));
+                    if bot.and_then(|id| self.bots.get(id)).is_some_and(|s| s.running().is_none()) {
                         return false;
                     }
-                    if let Err(e) = self.accept(&handle, (**message).clone()) {
+                    if let Err(e) = self.accept(&handle, (**message).clone(), bot) {
                         warn!("connector {}: a kept message was not taken: {}", kept.connection, e.message);
                     }
                 }
@@ -685,11 +690,13 @@ impl Core {
 
     /// An inbound message from a connector: checked, then taken by the bot of its chat, which
     /// stores it and queues it for the chat's batch. Runs on the connection's event loop, so
-    /// messages join their batches in arrival order.
+    /// messages join their batches in arrival order. `bot`: whose message it is, when that was
+    /// settled before the chat may have gone to another one.
     fn accept(
         self: &Arc<Self>,
         handle: &Arc<Handle>,
         mut message: Inbound,
+        bot: Option<&str>,
     ) -> Result<InboundResult, ConnectorError> {
         let channel = &handle.config.channel;
         if handle.allowed.contains(&message.sender) {
@@ -719,9 +726,10 @@ impl Core {
         if let Ok(mut s) = handle.state.write() {
             s.last_inbound = Some(relay_core::time::now_ms());
         }
+        let whose = bot.or_else(|| handle.answers_in(&message.chat, group));
         let slot = match &handle.config.route {
             None => self.bots.only(),
-            Some(_) => match handle.answers_in(&message.chat, group).and_then(|id| self.bots.get(id)) {
+            Some(_) => match whose.and_then(|id| self.bots.get(id)) {
                 Some(slot) => slot,
                 None => {
                     debug!("connector {}: a message in a chat without a bot", handle.config.id);
