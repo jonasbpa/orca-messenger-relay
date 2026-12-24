@@ -6,11 +6,14 @@ import { removeRelayTool } from './bot-tools'
 import { clearDiscovery, comparablePath, findBinary, instances, managedRelayOwner, stopRunning, stopService, uninstallService, unansweringRelay, type Instance, type Managed } from './local'
 import { RelayError } from './relay'
 import { pathsOf, relayPaths, type Sys } from './system'
-import { botNameOfConfig, boundAutomation, mayUseWebhook, namedWebhooks, removeAutomation, webhookOfConfig, type BoundWebhook } from './webhooks'
+import { botNameOfConfig, boundAutomation, listWebhooks, mayUseWebhook, namedWebhooks, removeAutomation, webhooksOfConfig, type BoundWebhook, type UsedWebhook } from './webhooks'
 
 export type Removal = {
   sys: Sys
+  /** The bot whose relay it is, or `SHARED` for the one of several bots. */
   botId: string
+  /** The bots of the relay for several, each with a tool and maybe a webhook of its own. */
+  bots?: { id: string; name: string }[]
   managed: Managed
   /** The only two folders that are deleted (one and the same on macOS). */
   configDir: string
@@ -21,10 +24,14 @@ export type Removal = {
   botGone?: boolean
   /** The webhook the confirmation named; null: it said there is none; undefined: it could not say. */
   expectedHookId?: string | null
+  /** The same for the relay for several: every webhook the confirmation named. */
+  expectedHookIds?: string[]
+  /** Webhooks the owner chose to delete where the relay's saved URL names none. */
+  alsoDelete?: string[]
   /** The relay's program, when it can still run. */
   program(): Promise<string | null>
-  /** The webhook a running relay says it delivers to, or null when it does not say. */
-  webhookOf(relay: Instance): Promise<BoundWebhook | null>
+  /** The webhooks a running relay says it delivers to, one per bot, or null when it does not say. */
+  webhooksOf(relay: Instance): Promise<UsedWebhook[] | null>
   /** The settings files of the other relays the panel set up. */
   otherConfigs: OtherConfig[]
   /** What to do about a missing orca-relay program. */
@@ -32,6 +39,10 @@ export type Removal = {
   /** Stops the relay when it runs inside Orca. */
   stopChild(): Promise<void>
   save(managed: Managed): Promise<void>
+  /** Refuses while a move needs what is in these folders. */
+  nothingMoves(): Promise<void>
+  /** The relay for several: the record in its data folder. It goes last, by the caller. */
+  record?: string
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err)).trim().replace(/[.!]?$/, '.')
@@ -90,8 +101,9 @@ export async function clearMovedPrograms(sys: Sys): Promise<void> {
 }
 
 /** Deletes a folder; a program that is just ending can hold it for a moment (Windows), and one that
- *  runs on is moved out of it. `close` says what the owner can close when something else stays in use. */
-export async function removeFolder(sys: Sys, folder: string, close = 'Close what uses it, such as an open chat of this bot, then try again.'): Promise<void> {
+ *  runs on is moved out of it (`relay`: the relay's folder, when this is only a part of it). `close` says
+ *  what the owner can close when something else stays in use. */
+export async function removeFolder(sys: Sys, folder: string, close = 'Close what uses it, such as an open chat of this bot, then try again.', relay = folder): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       await sys.remove(folder)
@@ -101,10 +113,10 @@ export async function removeFolder(sys: Sys, folder: string, close = 'Close what
       if (!code || !['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY'].includes(code)) throw err
       if (attempt < 10) {
         await sys.sleep(500)
-        if (attempt >= 3) await moveProgramsAside(sys, folder)
+        if (attempt >= 3) await moveProgramsAside(sys, relay)
         continue
       }
-      const name = path && path !== folder ? pathsOf(sys).basename(path) : 'the folder'
+      const name = path && path !== folder ? pathsOf(sys).basename(path) : relay === folder ? 'the folder' : pathsOf(sys).basename(folder)
       throw new RelayError(`${name} is in use or protected (${code}). ${close}`, 'conflict')
     }
   }
@@ -123,6 +135,24 @@ async function unidentified(sys: Sys, botId: string): Promise<string> {
     : `${start} Orca could not list this bot’s webhooks either (${message(error).slice(0, -1)}): look there for one, such as “Messenger inbox”.`
 }
 
+/** The one webhook a bot has in Orca, when it has one only and that can be deleted. */
+export async function onlyWebhook(sys: Sys, botId: string): Promise<{ id: string; name: string } | null> {
+  const { hooks: [hook, ...more] } = await listWebhooks(sys, botId)
+  return hook?.id && hook.deletable && !more.length ? { id: hook.id, name: hook.automation ?? hook.id } : null
+}
+
+/** What happens to the webhook of a relay whose saved URL names none: the bot's only one goes when
+ *  the owner chose that in the confirmation, by its name. Anything else is left, and said. */
+async function unnamedWebhook(use: WebhookUse, alsoDelete: string[] = []): Promise<{ hookId: string | null; automation: string | null; notice: string | null }> {
+  if (alsoDelete.length) {
+    const { available, error } = await listWebhooks(use.sys, use.botId)
+    if (!available) throw new Error(error ?? 'Orca did not list this bot’s webhooks.')
+    const only = await onlyWebhook(use.sys, use.botId)
+    if (only && alsoDelete.includes(only.id)) return { hookId: only.id, ...(await webhookToDelete(use, only.id)) }
+  }
+  return { hookId: null, automation: null, notice: await unidentified(use.sys, use.botId) }
+}
+
 /** The settings file of another relay the panel set up, and its bot. */
 export type OtherConfig = { file: string; botId: string; bot?: string }
 
@@ -132,12 +162,14 @@ export type WebhookUse = {
   botId: string
   /** The settings file of the relay asked about. */
   ownConfig: string | null
+  /** The webhooks of the other bots in the same relay. */
+  siblings?: UsedWebhook[]
   /** The other relays running now. */
   others: Instance[]
   /** The settings files of the other relays the panel set up. */
   otherConfigs: OtherConfig[]
-  /** The webhook a running relay says it delivers to, or null when it does not say. */
-  webhookOf(relay: Instance): Promise<BoundWebhook | null>
+  /** The webhooks a running relay says it delivers to, one per bot, or null when it does not say. */
+  webhooksOf(relay: Instance): Promise<UsedWebhook[] | null>
 }
 
 /** Another relay on this computer that delivers to the webhook, or (not `sure`) may: it cannot say. */
@@ -155,14 +187,18 @@ async function usedElsewhere(use: WebhookUse, hookId: string): Promise<{ relay: 
       // ENOTDIR: a stray file where a relay's folder would be, such as Finder's .DS_Store.
       return ['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '') ? null : { relay: relay(), sure: false }
     }
-    const hook = webhookOfConfig(text)
-    return (hook ? hook.orcaHookId === hookId : mayUseWebhook(text, hookId)) ? { relay: relay(text), sure: !!hook } : null
+    const hooks = webhooksOfConfig(text)
+    const used = hooks?.find((h) => h.orcaHookId === hookId)
+    return used || (hooks ? text.includes(hookId) : mayUseWebhook(text, hookId)) ? { relay: relayOf(used?.bot) ?? relay(text), sure: !!used } : null
   }
+  const sibling = use.siblings?.find((h) => h.orcaHookId === hookId)
+  if (sibling) return { relay: `${sibling.bot?.slice(0, 60) ?? 'Another bot'}, in the same relay`, sure: true }
   let maybe: { relay: string; sure: boolean } | null = null
   for (const other of use.others) {
-    const hook = await use.webhookOf(other)
-    const relay = relayOf(other.botName) ?? `The relay at ${other.url}`
-    const found = hook ? (hook.orcaHookId === hookId ? { relay, sure: true } : null)
+    const hooks = await use.webhooksOf(other)
+    const used = hooks?.find((h) => h.orcaHookId === hookId)
+    const relay = relayOf(used?.bot ?? other.botName) ?? `The relay at ${other.url}`
+    const found = hooks ? (used ? { relay, sure: true } : null)
       : other.configFile ? await named(other.configFile, other.botName) : { relay, sure: false }
     if (found?.sure) return found
     maybe ??= found
@@ -219,7 +255,7 @@ export async function deleteAutomation(sys: Sys, botId: string, hookId: string, 
 }
 
 /** Waits a moment for a port the relay is just letting go of. */
-async function portReleased(sys: Sys, port: number): Promise<boolean> {
+export async function portReleased(sys: Sys, port: number): Promise<boolean> {
   for (let waited = 0; waited < 5000; waited += 250) {
     if (await sys.portFree(port)) return true
     await sys.sleep(250)
@@ -243,7 +279,8 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   const config = await managedRelayOwner(sys, bin, botId, m, text)
   const running = await instances(sys)
   const live = running.find((i) => i.configFile !== null && comparablePath(sys, i.configFile) === comparablePath(sys, m.configFile))
-  if (live && live.orcaBotId !== botId) throw new RelayError('This relay is now linked to another bot.', 'conflict')
+  const { bots } = r
+  if (live && (bots ? !live.bots : live.orcaBotId !== botId)) throw new RelayError('This relay is now linked to another bot.', 'conflict')
   // A switch of how it runs that failed can leave a service with a relay run inside Orca.
   const service = m.mode === 'service' || !!m.serviceLeft
   if (service && !bin && !m.removal?.serviceRemoved) {
@@ -251,14 +288,15 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
       `${r.installHint} Then remove the relay again. Nothing was removed.`, 'conflict')
   }
 
-  let notice: string | null = null
-  let automation: string | null = null
-  let hookId: string | null = null
+  await r.nothingMoves()
 
-  const left = ['webhook automation', 'logon service', 'relay tool', 'data', 'settings'].filter((part) =>
-    !(part === 'webhook automation' && keepWebhook) && !(part === 'logon service' && !service) && !(part === 'relay tool' && r.botGone))
+  let notice: string | null = null
+  const automations: { bot: string; hookId: string; automation: string }[] = []
+
+  const left = [bots ? 'webhook automations' : 'webhook automation', 'logon service', bots ? 'relay tools' : 'relay tool', 'data', 'settings'].filter((part) =>
+    !(part.startsWith('webhook') && keepWebhook) && !(part === 'logon service' && !service) && !(part.startsWith('relay tool') && r.botGone))
   const done = (part: string) => {
-    const at = left.indexOf(part)
+    const at = left.findIndex((name) => name.startsWith(part))
     if (at >= 0) left.splice(at, 1)
   }
   const failed = (what: string, err: unknown) => {
@@ -266,34 +304,49 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
     return new RelayError(`Could not ${what}: ${message(err)} Still there: ${list}. Remove relay again to finish.${notice ? ` ${notice}` : ''}`, 'conflict')
   }
 
-  if (!keepWebhook) {
-    let hook = (live && (await r.webhookOf(live))) || (text === null ? null : webhookOfConfig(text))
-    // The program reads the same file: it must not know of a webhook this did not find.
-    if (hook && !hook.configured && config?.webhook?.url) hook = null
-    hookId = hook?.orcaHookId ?? null
-    if (hook?.configured && (r.expectedHookId === null || (r.expectedHookId && hookId && r.expectedHookId !== hookId))) {
-      throw new RelayError('The relay’s webhook changed since you opened this confirmation. Nothing was removed. Check it and confirm again.', 'conflict')
-    }
-    if (!hook) {
+  const settledBefore = m.removal?.webhook
+  if (!keepWebhook && bots && text === null && settledBefore) {
+    // An earlier attempt settled them all, before the settings went.
+    notice = 'notice' in settledBefore ? settledBefore.notice : null
+    done('webhook automation')
+  } else if (!keepWebhook) {
+    const said = live && await r.webhooksOf(live)
+    const written = text === null ? null : webhooksOfConfig(text)
+    const notices: string[] = []
+    for (const bot of bots ?? [{ id: botId, name: '' }]) {
+      const mine = (hooks: UsedWebhook[] | null | undefined) => (bots ? hooks?.find((h) => h.id === bot.id) : hooks?.[0]) ?? null
+      let hook: BoundWebhook | null = mine(said) ?? mine(written)
+      // The program reads the same file: it must not know of a webhook this did not find.
+      if (hook && !hook.configured && !bots && config?.webhook?.url) hook = null
+      const hookId = hook?.orcaHookId ?? null
+      const expected = bots ? !r.expectedHookIds || !hookId || r.expectedHookIds.includes(hookId)
+        : r.expectedHookId !== null && (!r.expectedHookId || !hookId || r.expectedHookId === hookId)
+      if (hook?.configured && !expected) {
+        throw new RelayError('The relay’s webhook changed since you opened this confirmation. Nothing was removed. Check it and confirm again.', 'conflict')
+      }
+      let kept: string | null = null
       // An earlier attempt may have settled it, before the settings went.
-      const settled = m.removal?.webhook
-      notice = !settled ? await unidentified(sys, botId) : 'notice' in settled ? settled.notice : null
-    } else if (hook.configured && !hookId) {
-      // Set, but not in the form Orca gives: that alone does not say whose it is.
-      notice = await unidentified(sys, botId)
-    } else if (hookId) {
-      const use = { sys, botId, ownConfig: m.configFile, others: running.filter((i) => i !== live), otherConfigs: r.otherConfigs, webhookOf: r.webhookOf }
-      ;({ automation, notice } = await webhookToDelete(use, hookId).catch((err) => {
-        throw failed('check the webhook automation in Orca', `${message(err)} To remove the relay without it, select Keep webhook, and delete the webhook in Orca later`)
-      }))
+      const settled = hook ? undefined : m.removal?.webhook
+      if (settled && ('deleted' in settled || !r.alsoDelete?.length)) kept = 'notice' in settled ? settled.notice : null
+      else if (!hook || hook.configured) {
+        const use = { sys, botId: bot.id, ownConfig: m.configFile, others: running.filter((i) => i !== live), otherConfigs: r.otherConfigs, webhooksOf: r.webhooksOf }
+        // One set in no form Orca gives does not say whose it is.
+        const found = await (hookId ? webhookToDelete(use, hookId).then((f) => ({ hookId, ...f })) : unnamedWebhook(use, r.alsoDelete)).catch((err) => {
+          throw failed('check the webhook automation in Orca', `${message(err)} To remove the relay without it, select Keep webhook${bots ? 's' : ''}, and delete the webhook${bots ? 's' : ''} in Orca later`)
+        })
+        if (found.automation && found.hookId) automations.push({ bot: bot.id, hookId: found.hookId, automation: found.automation })
+        kept = found.notice
+      }
+      if (kept) notices.push(bots ? `${bot.name}: ${kept}` : kept)
     }
-    if (!automation) done('webhook automation')
+    notice = notices.join(' ') || null
+    if (!automations.length) done('webhook automation')
   }
 
   // From here on Orca must not start it again by itself.
-  m = { ...m, stopped: true }
+  m = { ...m, stopped: true, removal: { ...m.removal, ...(bots ? { bots } : {}) } }
   // Settled already: nothing to delete, or a reason not to.
-  if (!keepWebhook && !automation) m.removal = { ...m.removal, webhook: notice ? { notice } : { deleted: true } }
+  if (!keepWebhook && !automations.length) m.removal = { ...m.removal, webhook: notice ? { notice } : { deleted: true } }
   await r.save(m)
   try {
     let refused: { err: unknown } | null = null
@@ -319,10 +372,15 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
     throw failed('stop the relay', err)
   }
 
-  if (automation && hookId) {
-    await deleteAutomation(sys, botId, hookId, automation).catch((err) => { throw failed('delete the webhook automation', err) })
+  // While it stopped, another Orca profile or the command line may have begun a move.
+  await r.nothingMoves()
+
+  if (automations.length) {
+    for (const { bot, hookId, automation } of automations) {
+      await deleteAutomation(sys, bot, hookId, automation).catch((err) => { throw failed('delete the webhook automation', err) })
+    }
     done('webhook automation')
-    m = { ...m, removal: { ...m.removal, webhook: { deleted: true } } }
+    m = { ...m, removal: { ...m.removal, webhook: notice ? { notice } : { deleted: true } } }
     await r.save(m)
   }
 
@@ -352,29 +410,104 @@ export async function removeManagedRelay(r: Removal): Promise<string | null> {
   let toolError: unknown = null
   if (!r.botGone) {
     try {
-      await removeRelayTool(sys, botId)
+      for (const { id } of bots ?? [{ id: botId }]) await removeRelayTool(sys, id)
       done('relay tool')
     } catch (err) {
       toolError = err
     }
   }
-  try {
-    await removeFolder(sys, dataDir)
-    done('data')
-    if (oneFolder) done('settings')
-  } catch (err) {
-    throw failed('delete the relay’s data', err)
-  }
-  if (!oneFolder) {
+  const deleteSettings = async () => {
     try {
-      await removeFolder(sys, configDir)
+      // The file first: whatever else stays, its bots cannot come back.
+      await removeFolder(sys, m.configFile)
+      if (!oneFolder) await removeFolder(sys, configDir)
       done('settings')
     } catch (err) {
       throw failed('delete the relay’s settings', err)
     }
   }
-  if (toolError) throw failed('take the relay tool from the bot', toolError)
+  const deleteData = async () => {
+    try {
+      if (r.record) {
+        const { join, basename } = pathsOf(sys)
+        for (const name of await sys.list(dataDir)) {
+          if (name !== basename(r.record)) await removeFolder(sys, join(dataDir, name), undefined, dataDir)
+        }
+      } else {
+        await removeFolder(sys, dataDir)
+        if (oneFolder) done('settings')
+      }
+      done('data')
+    } catch (err) {
+      throw failed('delete the relay’s data', err)
+    }
+  }
+  if (r.record) {
+    await deleteSettings()
+    await deleteData()
+  } else {
+    await deleteData()
+    if (!oneFolder) await deleteSettings()
+  }
+  if (toolError) {
+    if (bots) return `${notice ? `${notice} ` : ''}Could not take the relay tool from every bot: ${message(toolError)} Remove the tool orca-relay in Orca from the bots that still have it.`
+    throw failed('take the relay tool from the bot', toolError)
+  }
   return notice
+}
+
+/**
+ * Takes a bot out of the relay for several, by the same rules: everything that can refuse first,
+ * then steps that can be repeated. The relay, its connections and its other bots stay as they are.
+ * Answers what the owner should know about what was left.
+ */
+export async function removeSharedBot(r: WebhookUse & {
+  /** The bot's webhook as the relay says; null: the relay cannot say. */
+  hook: BoundWebhook | null
+  keepWebhook: boolean
+  expectedHookId?: string | null
+  alsoDelete?: string[]
+  /** Orca does not have the bot any more: see `Removal`. */
+  botGone: boolean
+  /** Drops the bot in the relay: the folder of its data when the relay left it. */
+  drop(): Promise<string | null>
+}): Promise<string | null> {
+  const { sys, botId, hook } = r
+  const notices: string[] = []
+  let automation: string | null = null
+  let hookId = hook?.orcaHookId ?? null
+  if (!r.botGone && !r.keepWebhook) {
+    if (hook?.configured && (r.expectedHookId === null || (r.expectedHookId && hookId && r.expectedHookId !== hookId))) {
+      throw new RelayError('The bot’s webhook changed since you opened this confirmation. Nothing was removed. Check it and confirm again.', 'conflict')
+    }
+    if (!hook || hook.configured) {
+      const found = await (hookId ? webhookToDelete(r, hookId).then((f) => ({ hookId, ...f })) : unnamedWebhook(r, r.alsoDelete)).catch((err) => {
+        throw new RelayError(`Could not check the webhook automation in Orca: ${message(err)} Nothing was removed. To go on without it, select Keep webhook, and delete the webhook in Orca later.`, 'conflict')
+      })
+      ;({ automation, hookId } = found)
+      if (found.notice) notices.push(found.notice)
+    }
+  }
+  if (automation && hookId) {
+    await deleteAutomation(sys, botId, hookId, automation).catch((err) => {
+      throw new RelayError(`Could not delete the webhook automation: ${message(err)} The bot is still in the relay. Remove it again to finish.`, 'conflict')
+    })
+  }
+  if (!r.botGone) {
+    // The bot works without its tool gone, so the rest does not wait for it.
+    await removeRelayTool(sys, botId).catch((err) =>
+      notices.push(`Could not take the relay tool from the bot: ${message(err)} Remove its tool orca-relay in Orca.`))
+  }
+  const folder = await r.drop().catch((err) => {
+    throw new RelayError(`Could not take the bot out of the relay: ${message(err)}${automation ? ' Its webhook automation is already deleted.' : ''} Remove it again to finish.`, 'conflict')
+  })
+  if (folder) {
+    const { join, dirname, basename } = pathsOf(sys)
+    const ours = comparablePath(sys, dirname(folder)) === comparablePath(sys, join(relayPaths(sys).dataDir, 'bots')) && /^[a-z0-9-]{1,40}$/.test(basename(folder))
+    if (!ours) notices.push(`Its data folder is not one the panel made, so it was left: ${folder}`)
+    else await removeFolder(sys, folder).catch((err) => notices.push(`Its data could not be deleted: ${message(err)} It is in ${folder}.`))
+  }
+  return notices.join(' ') || null
 }
 
 /** The relay's own program, else the shared one: the first may be gone with half of the data. */

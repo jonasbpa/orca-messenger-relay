@@ -3,7 +3,8 @@
 import { afterEach, assert, mockHost, test } from 'orca/testing'
 import { ADMIN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys } from './fake-sys'
-import { instanceName } from './local'
+import { instanceName } from './own-relay'
+import { forSelected } from './selected-view'
 import { mountStrict } from './strict-host'
 import * as main from './worker'
 import { Store } from './panel/store'
@@ -139,11 +140,11 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
       'statusBar.update': { ok: true }
     }
   })
-  const worker = await mountStrict(main, { host })
+  const worker = forSelected(await mountStrict(main, { host }))
   stop = () => worker.deactivate()
   const records = () => host.data().storage.managed as Record<string, Record<string, unknown>>
   const left = () => records()[BOT.id]
-  const run = (over: { keepWebhook?: boolean; expectedHookId?: string | null } = {}) => worker.request('relay.removeRelay', { botId: BOT.id, ...over })
+  const run = (over: { keepWebhook?: boolean; expectedHookId?: string | null; alsoDelete?: string[] } = {}) => worker.request('relay.removeRelay', { relay: BOT.id, ...over })
   /** Everything of this relay is gone, and nothing else. */
   const gone = () => {
     assert.equal(left(), undefined)
@@ -436,6 +437,61 @@ test('a webhook that cannot be identified is never passed over in silence', asyn
   assert.ok(theirs.bound())
 })
 
+test('a webhook of Orca’s is known by its ID, wherever Orca’s service says it is', async () => {
+  // Orca’s own rule: the ID stands after `hooks` at the end of the path. The key follows it, or
+  // goes in a header. A relay of an earlier version knows one host only, and says there is no ID.
+  for (const hookUrl of [`https://hooks.example.invalid/hooks/${HOOK}/orcawh_invented-Key_1`, `https://example.invalid/v1/hooks/${HOOK}/orcawh_invented`, `https://hooks.example.invalid/hooks/${HOOK}`]) {
+    for (const running of [true, false]) {
+      const s = await scene({ hookUrl, running })
+      s.relay.info.webhook.orcaHookId = null
+      const { webhooks } = await s.worker.request('relay.removalWebhooks', { relay: BOT.id })
+      assert.deepEqual(webhooks, [{ botId: BOT.id, bot: BOT.name, state: 'known', hookId: HOOK, name: 'Messenger inbox' }])
+      const view = await s.run({ expectedHookId: HOOK })
+      assert.equal(view.notice, undefined)
+      assert.ok(!s.bound(), hookUrl)
+      s.gone()
+      await stop?.()
+    }
+  }
+})
+
+test('the webhook of another relay is seen too when that one cannot name it', async () => {
+  const s = await scene()
+  const other = '/home/u/.config/orca-relay/bots/other/relay.toml'
+  s.sys.files.set(other, toml('bot-2', `https://hooks.example.invalid/hooks/${HOOK}/key`))
+  discover(s.sys, 7791, ADMIN, 'bot-2', other)
+  const theirs = fakeRelay(relayInfo([]))
+  theirs.info.webhook = { ...theirs.info.webhook, configured: true, orcaHookId: null }
+  s.sys.http.set('http://127.0.0.1:7791', theirs.fetch)
+  assert.match((await s.run()).notice ?? '', /uses the same webhook/)
+  assert.ok(s.bound())
+})
+
+test('the only webhook of a bot is offered by name when the saved address names none, and goes only when chosen', async () => {
+  const hookUrl = 'https://example.invalid/forwarded'
+  const ask = async (s: Awaited<ReturnType<typeof scene>>) => (await s.worker.request('relay.removalWebhooks', { relay: BOT.id })).webhooks
+  const two = await scene({ hookUrl })
+  assert.deepEqual(await ask(two), [{ botId: BOT.id, bot: BOT.name, state: 'unknown' }])
+  assert.match((await two.run({ alsoDelete: [HOOK] })).notice ?? '', /“Messenger inbox”, “Other inbox”/)
+  assert.ok(two.bound(), 'with two, neither is guessed')
+  await stop?.()
+  for (const chosen of [false, true]) {
+    const s = await scene({ hookUrl })
+    s.orca.hooks = s.orca.hooks.slice(0, 1)
+    assert.deepEqual(await ask(s), [{ botId: BOT.id, bot: BOT.name, state: 'only', hookId: HOOK, name: 'Messenger inbox' }])
+    const { notice } = await s.run(chosen ? { alsoDelete: [HOOK] } : {})
+    assert.equal(s.bound(), !chosen)
+    if (chosen) assert.equal(notice, undefined)
+    else assert.match(notice ?? '', /“Messenger inbox”/)
+    await stop?.()
+  }
+  // The choice was made, so Orca being away is not passed over.
+  const away = await scene({ hookUrl })
+  away.orca.offline = true
+  await assert.rejects(away.run({ alsoDelete: [HOOK] }), /Could not check the webhook automation/)
+  assert.ok(away.left())
+})
+
 test('an unknown webhook with Orca’s webhook service away still names what may be left', async () => {
   const hookUrl = 'https://example.invalid/hook'
   const away = await scene({ hookUrl })
@@ -511,7 +567,7 @@ test('a missing program is found before anything is removed, with where to put i
     const s = await scene({ record })
     s.sys.files.delete(SHARED)
     const before = JSON.stringify(s.left())
-    await assert.rejects(s.run({ expectedHookId: HOOK }), /program is missing.*Press Install orca-relay in the Service tab.*Nothing was removed/)
+    await assert.rejects(s.run({ expectedHookId: HOOK }), /program is missing.*Press Install orca-relay in the Relay tab.*Nothing was removed/)
     assert.ok(s.bound() && s.state.service && s.sys.files.has(CONFIG) && s.sys.files.has('/disc/relay-7790.json'))
     assert.equal(JSON.stringify(s.left()), before)
     s.sys.files.set(SHARED, 'program')
@@ -565,7 +621,7 @@ const clearHook = (s: Scene) => s.worker.request('relay.deleteWebhook', { botId:
 const cleared = (s: Scene) => s.relay.calls.filter((c) => c.method === 'PUT').map((c) => c.body)
 
 test('a settings file of a format not known here may use the webhook, so it stays', async () => {
-  for (const shared of ['version = 2\n', '[[bot]]\nid = "other-bot"\n', '[[connection]]\nchannel = "telegram"\n']) {
+  for (const shared of ['version = 3\n', `version = 2\n# ${HOOK}\n`, '[[bot]]\nid = "other-bot"\n', '[[connection]]\nchannel = "telegram"\n']) {
     const s = await scene()
     s.sys.files.set('/home/u/.config/orca-relay/bots/shared/relay.toml', shared)
     assert.match((await s.run({ expectedHookId: HOOK })).notice ?? '', /^The relay in the folder shared on this computer may use the same webhook/)
@@ -653,8 +709,8 @@ async function switching(mode: 'orca' | 'service') {
     if (service === 'uninstall' && fails.uninstall) return no('access is denied')
     return run(program, args, ...rest)
   }
-  if (mode === 'orca') await s.worker.request('relay.start', { botId: BOT.id })
-  const to = (next: 'orca' | 'service') => s.worker.request('relay.setMode', { botId: BOT.id, mode: next })
+  if (mode === 'orca') await s.worker.request('relay.start', { relay: BOT.id })
+  const to = (next: 'orca' | 'service') => s.worker.request('relay.setMode', { relay: BOT.id, mode: next })
   const link = async () => {
     const v = await s.worker.request('relay.view')
     return v.focus === 'bot' ? v.link : null
@@ -733,7 +789,7 @@ test('a relay that runs on after its logon service was removed is not shown as s
     if (then === 'start') {
       // The computer restarted: nothing runs it.
       s.sys.files.delete('/disc/relay-7790.json')
-      await s.worker.request('relay.start', { botId: BOT.id })
+      await s.worker.request('relay.start', { relay: BOT.id })
     } else {
       await s.to(then === 'inside Orca' ? 'orca' : 'service')
     }
@@ -752,7 +808,7 @@ test('a switch into Orca that fails, as going back does, says it is stopped and 
   const now = await s.link()
   assert.ok(now?.mode === 'service' && !now.running && now.stopped)
   Object.assign(s.fails, { child: false, start: false })
-  await s.worker.request('relay.start', { botId: BOT.id })
+  await s.worker.request('relay.start', { relay: BOT.id })
   assert.ok((await s.link())?.running)
 })
 
@@ -775,7 +831,7 @@ function release(s: Scene) {
     name, digest: `sha256:${digest}`, browser_download_url: `https://github.com/jonasbpa/orca-messenger-relay/releases/download/v0.3.0/${name}`
   }] })))
   discover(s.sys, 7999, ADMIN, 'other-bot', '/home/u/.config/orca-relay/bots/other/relay.toml', 77)
-  return () => s.worker.request('relay.install', { botId: BOT.id })
+  return () => s.worker.request('relay.install', { relay: BOT.id })
 }
 
 test('a relay whose program is missing gets it back with Install, and works or can be removed', async () => {
@@ -795,7 +851,7 @@ test('a relay whose program is missing gets it back with Install, and works or c
         if (args.at(-1) === 'start') discover(s.sys, 7790, ADMIN, BOT.id, CONFIG)
         return run(program, args, ...rest)
       }
-      const started = await s.worker.request('relay.start', { botId: BOT.id })
+      const started = await s.worker.request('relay.start', { relay: BOT.id })
       assert.ok(started.focus === 'bot' && started.link?.running)
     } else {
       s.sys.files.delete('/disc/relay-7999.json')
@@ -810,7 +866,7 @@ test('a relay pinned to a program that is gone runs the installed one from then 
   const s = await scene({ running: false, record: { binary: `${DATA}/programs/0.3.0-x/orca-relay`, binaryVersion: '0.3.0', binarySha256: 'cd'.repeat(32) } })
   const before = await s.worker.request('relay.view')
   assert.ok(before.focus === 'bot' && before.link?.programMissing && before.setup.binary === null)
-  await assert.rejects(s.worker.request('relay.start', { botId: BOT.id }), /press Install orca-relay/)
+  await assert.rejects(s.worker.request('relay.start', { relay: BOT.id }), /press Install orca-relay/)
   const v = await release(s)()
   assert.ok(v.focus === 'bot' && v.setup.binary === SHARED)
   assert.ok(!('binary' in s.left()) && !('binarySha256' in s.left()))
@@ -854,7 +910,7 @@ test('a logon service of a program that was missing is registered again with the
       return run(program, args, ...rest)
     }
     await release(s)()
-    const v = await s.worker.request('relay.start', { botId: BOT.id })
+    const v = await s.worker.request('relay.start', { relay: BOT.id })
     assert.ok(v.focus === 'bot' && v.link?.running && !v.link.serviceMissing)
     assert.equal(registered, `${RELEASE}/orca-relay`)
     assert.ok(!s.left().needsServiceInstall)
@@ -866,7 +922,7 @@ test('a logon service of a program that was missing is registered again with the
 
 /** The panel's own state over this worker, with Orca's checks between the two. */
 async function panelOf(s: Awaited<ReturnType<typeof scene>>): Promise<Store> {
-  const request = s.worker.request as (name: string, input?: unknown) => Promise<unknown>
+  const request = s.worker.whole.request.bind(s.worker.whole) as (name: string, input?: unknown) => Promise<unknown>
   const panel = new Store({ request: (name, input) => request(name, input) })
   await panel.refresh()
   return panel
@@ -882,7 +938,7 @@ test('the panel removes a relay through Orca’s checks: running or stopped, wit
             const s = await scene({ mode, running, ...(hookUrl === undefined ? {} : { hookUrl }) })
             if (!channels) s.relay.info.connectors = []
             const panel = await panelOf(s)
-            panel.askRemove()
+            panel.askRemove(panel.relay!)
             panel.set({ keepWebhook: keep })
             const what = JSON.stringify({ mode, running, channels, hookUrl, keep })
             assert.ok(await panel.removeRelay(), `${what}: ${panel.state.removeError}`)
@@ -901,7 +957,7 @@ test('with Orca’s webhook service out of reach the panel says so, changes noth
   s.orca.offline = true
   const before = JSON.stringify([s.left(), [...s.sys.files]])
   const panel = await panelOf(s)
-  panel.askRemove()
+  panel.askRemove(panel.relay!)
   assert.ok(!(await panel.removeRelay()))
   assert.match(panel.state.removeError ?? '', /Orca cannot reach its webhook service right now\. .*select Keep webhook/)
   assert.ok(!/webhooks_unavailable/.test(panel.state.removeError ?? ''))

@@ -51,39 +51,34 @@ pub async fn doctor(global: &Global) -> anyhow::Result<bool> {
             }
         },
     }
-    if c.api.token.is_none() {
+    if let Some(central) = &c.central {
+        for p in &central.problems {
+            all = false;
+            let off = if p.off { "off: " } else { "" };
+            line(false, &format!("{} {}", p.section, p.id), &format!("{off}{}", p.message));
+        }
+        if central.bots.is_empty() {
+            all = false;
+            line(false, "bots", "none: add a [[bot]]");
+        }
+    } else if c.api.token.is_none() {
         all = false;
         line(false, "API token", "RELAY_API_TOKEN is not set: the bot cannot send");
     } else {
         line(true, "API token", "set");
     }
 
-    // Webhook: reachable without triggering a run (HEAD, never POST).
-    match &c.webhook.url {
-        None => {
-            all = false;
-            line(false, "webhook", "RELAY_WEBHOOK_URL is not set: inbound messages are dropped");
-        }
-        Some(url) => match http.head(url).send().await {
-            Ok(r) => line(true, "webhook", &format!("reachable (HEAD answered {})", r.status().as_u16())),
-            Err(e) => {
-                all = false;
-                let why = if e.is_timeout() {
-                    "timeout"
-                } else if e.is_connect() {
-                    "cannot connect"
-                } else {
-                    "error"
-                };
-                line(false, "webhook", &format!("not reachable from this machine ({why})"));
+    for bot in c.bots() {
+        let of =
+            |what: &str| if c.central.is_some() { format!("bot {}: {what}", bot.id) } else { what.into() };
+        all &= webhook(&http, &of("webhook"), bot.webhook.url.as_deref(), c.central.is_some()).await;
+        let t = Transcriber::new(bot.transcription.clone(), bot.inbox_dir.clone());
+        match t.unavailable() {
+            None => line(true, &of("transcription"), "ffmpeg, whisper.cpp and the model were found"),
+            Some(p) => {
+                line(true, &of("transcription"), &format!("off: {p} (voice notes go without a transcript)"))
             }
-        },
-    }
-
-    let t = Transcriber::new(c.transcription.clone(), c.inbox_dir.clone());
-    match t.unavailable() {
-        None => line(true, "transcription", "ffmpeg, whisper.cpp and the model were found"),
-        Some(p) => line(true, "transcription", &format!("off: {p} (voice notes go without a transcript)")),
+        }
     }
 
     if c.connectors.iter().all(|x| !x.enabled) {
@@ -111,4 +106,34 @@ pub async fn doctor(global: &Global) -> anyhow::Result<bool> {
         }
     }
     Ok(all)
+}
+
+/// Whether a webhook can be reached, without triggering a run (HEAD, never POST).
+async fn webhook(http: &reqwest::Client, what: &str, url: Option<&str>, several: bool) -> bool {
+    let Some(url) = url else {
+        let missing = if several {
+            "no url under [bot.webhook]: its messages wait"
+        } else {
+            "RELAY_WEBHOOK_URL is not set: inbound messages are dropped"
+        };
+        line(false, what, missing);
+        return false;
+    };
+    match http.head(url).send().await {
+        Ok(r) => {
+            line(true, what, &format!("reachable (HEAD answered {})", r.status().as_u16()));
+            true
+        }
+        Err(e) => {
+            let why = if e.is_timeout() {
+                "timeout"
+            } else if e.is_connect() {
+                "cannot connect"
+            } else {
+                "error"
+            };
+            line(false, what, &format!("not reachable from this machine ({why})"));
+            false
+        }
+    }
 }

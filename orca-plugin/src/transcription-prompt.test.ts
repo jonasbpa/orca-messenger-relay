@@ -3,7 +3,7 @@ import { modelUrl, WHISPER_MODELS } from './transcription-models'
 import { transcriptionAgentPrompt, type AgentPromptInput } from './transcription-prompt'
 
 const base: AgentPromptInput = {
-  botName: 'Nemo',
+  botName: 'Nova',
   botId: 'bot-1',
   platform: 'win32',
   program: 'C:\\Users\\u\\AppData\\Local\\orca-relay\\bin\\orca-relay.exe',
@@ -17,7 +17,7 @@ const base: AgentPromptInput = {
 test('the agent prompt carries the recommendation, a checked download and the relay command', () => {
   const p = transcriptionAgentPrompt(base)
   const turbo = WHISPER_MODELS.find((m) => m.id === 'large-v3-turbo')!
-  assert.match(p, /^Nemo, this is me, your owner\./)
+  assert.match(p, /^Nova, this is me, your owner\./)
   assert.match(p, /Whisper model: Large v3 Turbo \(1\.51 GiB\)\. Fits this host\./)
   assert.ok(p.includes(modelUrl('large-v3-turbo')))
   assert.ok(p.includes(turbo.sha256) && p.includes(String(turbo.bytes)))

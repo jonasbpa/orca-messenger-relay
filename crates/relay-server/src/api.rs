@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tracing::warn;
 
+use crate::bot::Bot;
+use crate::bots::BotSlot;
 use crate::core::{Core, VERSION};
 use crate::files::{resolve, safe_name};
 use crate::send::SendError;
@@ -73,18 +75,19 @@ enum Scope {
     Config,
 }
 
-/// Constant-time check of `Authorization: Bearer <token>`. No token configured, no access.
-fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
+/// Constant-time check of `Authorization: Bearer <token>`.
+fn bearer(headers: &HeaderMap, token: &str) -> bool {
     let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
-    let matches = |token: &Option<String>| {
-        token.as_ref().is_some_and(|t| {
-            let expected = format!("Bearer {t}");
-            got.len() == expected.len() && bool::from(got.ct_eq(expected.as_bytes()))
-        })
-    };
+    let expected = format!("Bearer {token}");
+    got.len() == expected.len() && bool::from(got.ct_eq(expected.as_bytes()))
+}
+
+/// Whether the request may use an endpoint. No token configured, no access.
+fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
+    let matches = |token: &Option<String>| token.as_ref().is_some_and(|t| bearer(headers, t));
     let api = &core.config.api;
     // The session token of the discovery file opens everything (it is as private as relay.toml).
-    if matches(&Some(core.session_token.clone())) {
+    if session(core, headers) {
         return true;
     }
     match scope {
@@ -97,21 +100,79 @@ fn authorized(core: &Core, headers: &HeaderMap, scope: Scope) -> bool {
 /// Whether the request carries the session token of the discovery file: a program of the
 /// relay's own user on its own machine.
 fn session(core: &Core, headers: &HeaderMap) -> bool {
-    let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or_default();
-    let expected = format!("Bearer {}", core.session_token);
-    got.len() == expected.len() && bool::from(got.ct_eq(expected.as_bytes()))
+    bearer(headers, &core.session_token)
 }
 
 fn guard(core: &Core, headers: &HeaderMap, scope: Scope) -> Result<(), ApiError> {
-    if authorized(core, headers, scope) {
-        Ok(())
-    } else {
-        Err(ApiError(StatusCode::FORBIDDEN, "Forbidden resource".into()))
-    }
+    if authorized(core, headers, scope) { Ok(()) } else { Err(forbidden()) }
 }
 
-pub fn router(core: Arc<Core>) -> Router {
-    let mut app = Router::new().route("/healthz", get(healthz));
+/// Names the bot an owner's key speaks for, in a relay with several bots.
+const BOT_HEADER: &str = "x-relay-bot";
+
+fn forbidden() -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, "Forbidden resource".into())
+}
+
+fn named_bot(headers: &HeaderMap) -> Option<&str> {
+    headers.get(BOT_HEADER)?.to_str().ok().map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// A slot's bot, or why it does not run (only for its own key or the owner's).
+fn running(slot: &BotSlot) -> Result<Arc<Bot>, ApiError> {
+    slot.running().cloned().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this bot is off in the relay; see its Messenger Relay panel".into(),
+        )
+    })
+}
+
+/// The bot a send, history or file call is for. With several bots the key alone decides it:
+/// each opens one bot, and nothing in the request can name another. The owner's keys open no
+/// bot by themselves, so a tool that holds one cannot act as a bot by mistake: they name it in
+/// `x-relay-bot`.
+fn caller(core: &Core, headers: &HeaderMap) -> Result<Arc<Bot>, ApiError> {
+    if !core.central() {
+        guard(core, headers, Scope::Send)?;
+        return running(&core.bots.only());
+    }
+    let mut own = None;
+    for slot in core.bots.all() {
+        let token = slot.config.as_ref().and_then(|c| c.token.as_ref());
+        // Every key is compared, whichever matches.
+        if bearer(headers, &slot.key) | token.is_some_and(|t| bearer(headers, t)) {
+            own = Some(slot);
+        }
+    }
+    if let Some(slot) = own {
+        if named_bot(headers).is_some_and(|id| id != slot.id) {
+            return Err(forbidden());
+        }
+        return running(&slot);
+    }
+    guard(core, headers, Scope::Config)?;
+    addressed(core, headers)
+}
+
+/// The bot an owner's call is about: the only one, or the one `x-relay-bot` names.
+fn addressed(core: &Core, headers: &HeaderMap) -> Result<Arc<Bot>, ApiError> {
+    if !core.central() {
+        return running(&core.bots.only());
+    }
+    let id = named_bot(headers).ok_or_else(|| {
+        ApiError(StatusCode::FORBIDDEN, format!("this relay serves several bots: name one in the {BOT_HEADER} header, or use that bot's own key"))
+    })?;
+    let slot = core
+        .bots
+        .get(id)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "this relay does not have that bot".into()))?;
+    running(&slot)
+}
+
+/// The calls of a bot, on every address.
+fn bot_calls() -> Router<AppState> {
+    let mut app = Router::new().route("/healthz", get(healthz)).route("/v1/files/{id}", get(file));
     for prefix in ["/v1", "/internal"] {
         app = app
             .route(&format!("{prefix}/send"), post(send).layer(DefaultBodyLimit::max(UPLOAD_LIMIT)))
@@ -121,7 +182,51 @@ pub fn router(core: Arc<Core>) -> Router {
             .route(&format!("{prefix}/delete"), post(delete))
             .route(&format!("{prefix}/history"), get(history));
     }
-    app.route("/v1/status", get(status))
+    app
+}
+
+/// The old address of a bot that moved here (`moves.rs`). Its old API token and the bot's own key
+/// open that bot's calls, and nothing else is answered.
+pub(crate) fn door(core: Arc<Core>, bot: String, token: Option<String>) -> Router {
+    let who = Arc::new(OldAddress { core: core.clone(), bot, token });
+    bot_calls()
+        .route("/v1/status", get(bot_status))
+        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
+        .with_state(core)
+        .layer(axum::middleware::from_fn_with_state(who, only_its_bot))
+}
+
+struct OldAddress {
+    core: Arc<Core>,
+    bot: String,
+    /// The API token of the relay that was there.
+    token: Option<String>,
+}
+
+async fn only_its_bot(
+    State(who): State<Arc<OldAddress>>,
+    mut req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let OldAddress { core, bot, token } = &*who;
+    if req.uri().path() == "/healthz" {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let slot = core.bots.get(bot);
+    let opens = |key: &str| bearer(headers, key);
+    let known = slot.as_ref().is_some_and(|s| opens(&s.key)) | token.as_ref().is_some_and(|t| opens(t));
+    // From here on the call is the bot's own, as on the relay's address.
+    let own = slot.filter(|_| known).and_then(|s| format!("Bearer {}", s.key).parse().ok());
+    let Some(own) = own else { return forbidden().into_response() };
+    req.headers_mut().insert(header::AUTHORIZATION, own);
+    req.headers_mut().remove(BOT_HEADER);
+    next.run(req).await
+}
+
+pub fn router(core: Arc<Core>) -> Router {
+    bot_calls()
+        .route("/v1/status", get(status))
         .route("/v1/shutdown", post(shutdown))
         .route("/v1/connectors", get(connectors))
         .route("/v1/connectors/{id}", axum::routing::put(edit_connector).delete(remove_connector))
@@ -129,15 +234,20 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/v1/custom/jobs", post(start_job))
         .route("/v1/custom/jobs/{id}", get(show_job).delete(cancel_job))
         .route("/v1/settings", axum::routing::put(edit_settings))
+        .route("/v1/bots", post(add_bot))
+        .route("/v1/bots/{id}", axum::routing::put(edit_bot).delete(remove_bot))
         .route("/v1/events", get(events))
         .route("/v1/connectors/{id}/pairing", get(pairing))
         .route("/v1/connectors/{id}/invites", post(new_invite))
         .route("/v1/connectors/{id}/invites/{invite}", axum::routing::delete(drop_invite))
         .route("/v1/connectors/{id}/requests", axum::routing::put(mark_request))
+        .route("/v1/held/{kind}/{id}", axum::routing::delete(release))
         .route("/v1/outbox", get(outbox))
         .route("/v1/outbox/{id}/done", post(outbox_done))
         .route("/v1/test", post(test_message))
-        .route("/v1/files/{id}", get(file))
+        .route("/v1/moves", post(move_here))
+        .route("/v1/moves/{id}", axum::routing::delete(move_back))
+        .route("/v1/moves/{id}/old-address", axum::routing::delete(close_old_address))
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
         .with_state(core)
 }
@@ -220,7 +330,7 @@ fn new_upload_dir(root: &std::path::Path) -> std::io::Result<std::path::PathBuf>
 /// The JSON body of a send, from `application/json` or from the `request` field of a
 /// `multipart/form-data` upload. File fields are saved and added to `files`; a field named
 /// `sticker` becomes the sticker.
-async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiError> {
+async fn send_body(bot: &Bot, req: Request) -> Result<(Value, UploadDir), ApiError> {
     let multipart = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -232,7 +342,7 @@ async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiE
     }
     let mut form = Multipart::from_request(req, &()).await.map_err(|_| bad("invalid multipart body"))?;
     let store_error = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the upload".into());
-    let dir = new_upload_dir(&core.uploads_dir).map_err(|_| store_error())?;
+    let dir = new_upload_dir(&bot.uploads_dir).map_err(|_| store_error())?;
     let guard = UploadDir(Some(dir.clone()));
     let mut body: Option<Value> = None;
     let mut uploaded: Vec<String> = Vec::new();
@@ -279,18 +389,18 @@ async fn send_body(core: &Core, req: Request) -> Result<(Value, UploadDir), ApiE
 }
 
 async fn send(State(core): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
-    guard(&core, req.headers(), Scope::Send)?;
+    let bot = caller(&core, req.headers())?;
     // The upload folder lives until the send is done. Then the files that went out stay (the
     // history points at them) and the others go, whatever the answer.
-    let (body, mut uploads) = send_body(&core, req).await?;
-    let parsed = parse_send(&body, &core.config.all_label).map_err(bad)?;
+    let (body, mut uploads) = send_body(&bot, req).await?;
+    let parsed = parse_send(&body, &bot.config.all_label).map_err(bad)?;
     let channel = parsed.target.channel.clone();
     let files = parsed.files.len();
     let mut delivered = Vec::new();
-    let result = core.send_tracked(parsed, &mut delivered).await;
+    let result = bot.send_tracked(parsed, &mut delivered).await;
     uploads.keep_only(&delivered);
     let ids = result?;
-    core.audit.write("relay-send", json!({"channel": channel, "files": files}));
+    bot.audit.write("relay-send", json!({"channel": channel, "files": files}));
     let mut out = json!({"ok": true});
     if let Some(first) = ids.first() {
         out["messageId"] = json!(first);
@@ -304,9 +414,9 @@ async fn react(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    guard(&core, &headers, Scope::Send)?;
+    let bot = caller(&core, &headers)?;
     let req = parse_react(&parse_json(&body)?).map_err(bad)?;
-    core.react(req).await?;
+    bot.react(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -315,9 +425,9 @@ async fn typing(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    guard(&core, &headers, Scope::Send)?;
+    let bot = caller(&core, &headers)?;
     let req = parse_typing(&parse_json(&body)?).map_err(bad)?;
-    core.typing(req).await?;
+    bot.typing(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -326,9 +436,9 @@ async fn edit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    guard(&core, &headers, Scope::Send)?;
+    let bot = caller(&core, &headers)?;
     let req = parse_edit(&parse_json(&body)?).map_err(bad)?;
-    core.edit(req).await?;
+    bot.edit(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -337,9 +447,9 @@ async fn delete(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    guard(&core, &headers, Scope::Send)?;
+    let bot = caller(&core, &headers)?;
     let req = parse_delete(&parse_json(&body)?).map_err(bad)?;
-    core.delete(req).await?;
+    bot.delete(req).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -349,17 +459,17 @@ async fn history(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
-    guard(&core, &headers, Scope::Send)?;
+    let bot = caller(&core, &headers)?;
     let q = parse_history(&query).map_err(bad)?;
     let before = q.before.as_deref().map(parse_before);
-    let records = core
+    let records = bot
         .store
         .list(&q.target.channel, &q.target.chat_id, q.limit, before.as_ref())
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let messages: Vec<HistoryEntry> = records
         .into_iter()
         .map(|mut r| {
-            r.from = core.config.label(&r.from);
+            r.from = bot.config.webhook.label(&r.from);
             HistoryEntry::from(r)
         })
         .collect();
@@ -374,43 +484,96 @@ async fn shutdown(State(core): State<AppState>, headers: HeaderMap) -> Result<Js
     Ok(Json(json!({"ok": true})))
 }
 
-async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
-    guard(&core, &headers, Scope::Admin)?;
-    let connectors: Vec<Value> = core
-        .handles()
-        .iter()
-        .map(|h| {
-            let s = h.snapshot();
-            json!({
-                "id": h.config.id,
-                "channel": h.config.channel,
-                "kind": h.config.kind,
-                "connector": s.info,
-                "started": s.started,
-                "state": s.status.state,
-                "detail": s.status.detail,
-                "pairing": s.pairing.is_some(),
-                "lastInbound": s.last_inbound.map(relay_core::time::iso_ms),
-                "capabilities": s.caps,
-            })
-        })
-        .collect();
-    let (buffered, history) = core.store.counts().unwrap_or((0, 0));
-    let last = core.last_webhook.lock().ok().and_then(|l| *l);
-    Ok(Json(json!({
-        "ok": true,
-        "version": VERSION,
-        "connectors": connectors,
-        "webhook": {
-            "configured": core.config.webhook.url.is_some(),
-            "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
-            "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
-            "credentialsRejected": core.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
-        },
+fn connector_status(h: &crate::core::Handle, channel: &str) -> Value {
+    let s = h.snapshot();
+    json!({
+        "id": h.config.id,
+        "channel": channel,
+        "kind": h.config.kind,
+        "connector": s.info,
+        "started": s.started,
+        "state": s.status.state,
+        "detail": s.status.detail,
+        "pairing": s.pairing.is_some(),
+        "lastInbound": s.last_inbound.map(relay_core::time::iso_ms),
+        "capabilities": s.caps,
+    })
+}
+
+fn status_of(bot: &Bot) -> Value {
+    let (buffered, history) = bot.store.counts().unwrap_or((0, 0));
+    let mut webhook = webhook_view(bot);
+    webhook.as_object_mut().map(|w| w.remove("orcaHookId"));
+    json!({
+        "webhook": webhook,
         "pending": {"buffered": buffered},
         "history": {"messages": history},
-        "transcription": {"ready": core.transcriber.unavailable().is_none(), "problem": core.transcriber.unavailable()},
-    })))
+        "transcription": {"ready": bot.transcriber.unavailable().is_none(), "problem": bot.transcriber.unavailable()},
+    })
+}
+
+/// `/v1/status` on the old address of a bot: what a relay of its own would say.
+async fn bot_status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let bot = caller(&core, &headers)?;
+    let handles = core.handles();
+    let mine = handles.iter().filter(|h| h.serves(&bot.config.id));
+    let connectors: Vec<Value> = mine.map(|h| connector_status(h, &h.name_for(&bot.config))).collect();
+    let mut out = json!({"ok": true, "version": VERSION, "connectors": connectors});
+    add(&mut out, status_of(&bot));
+    Ok(Json(out))
+}
+
+async fn status(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Admin)?;
+    let connectors: Vec<Value> =
+        core.handles().iter().map(|h| connector_status(h, &h.config.channel)).collect();
+    let mut out = json!({"ok": true, "version": VERSION, "connectors": connectors});
+    if core.central() {
+        let slots = core.bots.all();
+        let bots = slots.iter().map(|slot| {
+            let mut v = slot.running().map_or_else(|| json!({}), |b| status_of(b));
+            v["id"] = json!(slot.id);
+            v["name"] = json!(slot.name);
+            v["running"] = json!(slot.running().is_some());
+            v
+        });
+        out["bots"] = bots.collect();
+    } else if let Some(bot) = core.bots.only().running() {
+        add(&mut out, status_of(bot));
+    }
+    Ok(Json(out))
+}
+
+/// Puts the keys of one JSON object into another.
+fn add(out: &mut Value, more: Value) {
+    if let (Some(out), Value::Object(more)) = (out.as_object_mut(), more) {
+        out.extend(more);
+    }
+}
+
+/// How the calls of a bot's webhook go. Its URL is never shown.
+fn webhook_view(bot: &Bot) -> Value {
+    let last = bot.last_webhook.lock().ok().and_then(|l| *l);
+    let rejected = last.is_some_and(|(_, r)| r == crate::forward::Delivery::CredentialsRejected);
+    json!({
+        "configured": bot.config.webhook.url.is_some(),
+        "orcaHookId": bot.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
+        "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
+        "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
+        "credentialsRejected": bot.outbox.has_credential_failures() || rejected,
+    })
+}
+
+/// What `GET /v1/connectors` says about a bot and its settings.
+fn bot_view(core: &Core, bot: &Bot, here: bool) -> Value {
+    let (buffered, _) = bot.store.counts().unwrap_or((0, 0));
+    json!({
+        "settings": crate::manage::describe_settings(&core.config, &bot.config),
+        "transcription": bot.transcriber.settings(here),
+        "delivery": delivery(bot),
+        "webhook": webhook_view(bot),
+        "pending": {"buffered": buffered},
+    })
 }
 
 /// The relay's connectors as configured, disabled ones included, with their state. No secret
@@ -434,6 +597,9 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
         .iter()
         .map(|c| {
             let mut v = crate::manage::describe(&core.config, c);
+            if core.central() {
+                v["held"] = json!(core.held.has(crate::recovery::Kind::Connection, &c.id));
+            }
             v["custom"] = json!(own.get(&c.id));
             if let Some(h) = core.by_id(&c.id) {
                 let s = h.snapshot();
@@ -476,29 +642,45 @@ async fn connectors(State(core): State<AppState>, headers: HeaderMap) -> Result<
             v
         })
         .collect();
-    let last = core.last_webhook.lock().ok().and_then(|l| *l);
-    let (buffered, _) = core.store.counts().unwrap_or((0, 0));
     let read_only = crate::manage::read_only(&core.config);
-    Ok(Json(json!({
+    let mut out = json!({
         "ok": true,
         "version": VERSION,
-        "botName": core.config.bot_name,
         "editable": read_only.is_none(),
         "readOnly": read_only,
         "connectors": list,
-        "settings": crate::manage::describe_settings(&core.config),
-        "transcription": core.transcriber.settings(session(&core, &headers)),
-        "build": crate::core::build_info(session(&core, &headers)),
-        "delivery": delivery(&core),
-        "webhook": {
-            "configured": core.config.webhook.url.is_some(),
-            "orcaHookId": core.config.webhook.url.as_deref().and_then(crate::manage::orca_hook_id),
-            "lastAttempt": last.map(|(ts, _)| relay_core::time::iso_ms(ts)),
-            "lastDelivered": last.map(|(_, result)| result == crate::forward::Delivery::Delivered),
-            "credentialsRejected": core.outbox.has_credential_failures() || last.is_some_and(|(_, result)| result == crate::forward::Delivery::CredentialsRejected),
-        },
-        "pending": {"buffered": buffered},
-    })))
+        "build": crate::core::build_info(here),
+    });
+    if core.central() {
+        let slots = core.bots.all();
+        let bots = slots.iter().map(|slot| {
+            let mut v = slot.running().map_or_else(|| json!({}), |b| bot_view(&core, b, here));
+            v["id"] = json!(slot.id);
+            v["name"] = json!(slot.name);
+            v["running"] = json!(slot.running().is_some());
+            v["problem"] = json!(slot.problem());
+            v["held"] = json!(core.held.has(crate::recovery::Kind::Bot, &slot.id));
+            // The name it knows each of its connections by.
+            let handles = core.handles();
+            let mine = slot.config.iter().flat_map(|c| {
+                handles
+                    .iter()
+                    .filter(|h| h.serves(&c.id))
+                    .map(|h| (h.config.id.clone(), json!(h.name_for(c))))
+            });
+            v["channels"] = Value::Object(mine.collect());
+            v
+        });
+        out["bots"] = bots.collect();
+        out["problems"] = json!(core.problems.read().map(|p| p.clone()).unwrap_or_default());
+        if here {
+            out["moves"] = crate::moves::describe(&core);
+        }
+    } else if let Some(bot) = core.bots.only().running() {
+        out["botName"] = json!(bot.config.name);
+        add(&mut out, bot_view(&core, bot, here));
+    }
+    Ok(Json(out))
 }
 
 /// Adds a connector from a preset or changes one (`enabled`, `allowed`, the Telegram token),
@@ -557,10 +739,7 @@ async fn edit_connector(
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
     }
-    crate::manage::write(&core.config, &core.connectors(), &id, &edit).map_err(|e| match e {
-        crate::manage::EditError::Invalid(m) => bad(m),
-        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
-    })?;
+    crate::manage::write(&core.config, &core.connectors(), &id, &edit).map_err(not_edited)?;
     core.audit.write("connector-edited", json!({"connector": id}));
     applied(&core)
 }
@@ -576,10 +755,7 @@ async fn remove_connector(
     if core.restart_requested() || core.stopping() {
         return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
     }
-    crate::manage::remove(&core.config, &core.connectors(), &id).map_err(|e| match e {
-        crate::manage::EditError::Invalid(m) => bad(m),
-        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
-    })?;
+    crate::manage::remove(&core.config, &core.connectors(), &id).map_err(not_edited)?;
     core.audit.write("connector-removed", json!({"connector": id}));
     applied(&core)
 }
@@ -593,6 +769,30 @@ fn applied(core: &Arc<Core>) -> Result<Json<Value>, ApiError> {
         core.request_restart();
     }
     Ok(Json(json!({"ok": true, "restarting": restarting})))
+}
+
+/// Turns on a bot (`bots`) or a connection (`connectors`) that waits after repeated crashes.
+async fn release(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath((kind, id)): UrlPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::recovery::Kind;
+    guard(&core, &headers, Scope::Config)?;
+    let _one = core.edit_lock.lock().await;
+    let released = match kind.as_str() {
+        "bots" => core.held.release(Kind::Bot, &id),
+        "connectors" => core.release(&id).await,
+        _ => false,
+    };
+    if !released {
+        return Err(ApiError(StatusCode::NOT_FOUND, "that part is not held".into()));
+    }
+    core.audit.write("part-released", json!({"kind": kind, "id": id}));
+    if kind == "bots" {
+        return applied(&core);
+    }
+    Ok(Json(json!({"ok": true, "restarting": false})))
 }
 
 /// Why a connector of the owner's own was refused.
@@ -798,7 +998,159 @@ async fn edit_settings(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    let edit: crate::manage::SettingsEdit = serde_json::from_value(parse_json(&body)?).map_err(|e| {
+    let edit = settings_edit(&core, &headers, &body)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::write_settings(&core.config, &edit).map_err(not_edited)?;
+    core.audit.write("settings-edited", json!({}));
+    if core.central() {
+        // Only the bots start again with the new programs; the connections stay.
+        return applied(&core);
+    }
+    core.request_restart();
+    Ok(Json(json!({"ok": true, "restarting": true})))
+}
+
+/// Changes one bot of a relay with several. Only that bot starts again: its connections and the
+/// other bots do not notice.
+async fn edit_bot(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let edit = settings_edit(&core, &headers, &body)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    if core.central() && core.bots.get(&id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "this relay does not have that bot".into()));
+    }
+    crate::manage::write_bot(&core.config, &id, &edit).map_err(not_edited)?;
+    core.audit.write("bot-edited", json!({"bot": id}));
+    applied(&core)
+}
+
+/// Adds a bot to a relay with several. Nothing else starts again.
+async fn add_bot(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let bot: crate::manage::NewBot =
+        serde_json::from_value(parse_json(&body)?).map_err(|_| bad("expected {id, name?, sendDirs?}"))?;
+    if bot.send_dirs.is_some() && !session(&core, &headers) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "sendDirs is set on the relay's computer".into()));
+    }
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    crate::manage::add_bot(&core.config, &bot).map_err(not_edited)?;
+    core.audit.write("bot-added", json!({"bot": bot.id.trim()}));
+    applied(&core)
+}
+
+/// Takes a bot out of a relay with several: its section, its data and the messages that wait.
+/// The connections stay, with nobody who answers there. `folder` names a data folder the relay
+/// did not make, which is left.
+async fn remove_bot(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    guard(&core, &headers, Scope::Config)?;
+    let _one = core.edit_lock.lock().await;
+    if core.restart_requested() || core.stopping() {
+        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+    }
+    if core.central() && core.bots.get(&id).is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "this relay does not have that bot".into()));
+    }
+    let folder = core.drop_bot(&id).await.map_err(not_edited)?;
+    core.audit.write("bot-removed", json!({"bot": id}));
+    let mut out = json!({"ok": true, "restarting": false});
+    if let Some(folder) = folder.filter(|_| session(&core, &headers)) {
+        out["folder"] = json!(folder);
+    }
+    Ok(Json(out))
+}
+
+/// The owner's program on this computer: a move reads and moves files here.
+fn mover(core: &Core, headers: &HeaderMap) -> Result<(), ApiError> {
+    if session(core, headers) { Ok(()) } else { Err(forbidden()) }
+}
+
+/// Runs to its end also when the caller stops waiting: half a move helps nobody.
+async fn to_the_end<F>(core: &Arc<Core>, work: F) -> Result<Json<Value>, ApiError>
+where
+    F: Future<Output = Result<Value, crate::manage::EditError>> + Send + 'static,
+{
+    let hub = core.clone();
+    let run = async move {
+        let _one = hub.edit_lock.lock().await;
+        if hub.restart_requested() || hub.stopping() {
+            return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
+        }
+        hub.reviews.forget();
+        work.await.map(Json).map_err(not_edited)
+    };
+    let failed = |_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the move ended unexpectedly".into());
+    tokio::spawn(run).await.map_err(failed)?
+}
+
+/// Takes in the relay of one bot, which has to be stopped, or only checks whether that works.
+async fn move_here(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    mover(&core, &headers)?;
+    let ask: crate::moves::Ask = serde_json::from_value(parse_json(&body)?)
+        .map_err(|_| bad("expected {config, bot?: {id, name?, sendDirs?}, check?}"))?;
+    let hub = core.clone();
+    to_the_end(&core, async move { crate::moves::bring(&hub, &ask).await }).await
+}
+
+/// Undoes a move: the bot goes back to its own relay.
+async fn move_back(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    mover(&core, &headers)?;
+    let hub = core.clone();
+    to_the_end(&core, async move { crate::moves::undo(&hub, &id).await }).await
+}
+
+async fn close_old_address(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    mover(&core, &headers)?;
+    let hub = core.clone();
+    to_the_end(&core, async move { crate::moves::drop_door(&hub, &id) }).await
+}
+
+fn not_edited(e: crate::manage::EditError) -> ApiError {
+    match e {
+        crate::manage::EditError::Invalid(m) => bad(m),
+        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
+    }
+}
+
+fn settings_edit(
+    core: &Core,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<crate::manage::SettingsEdit, ApiError> {
+    let edit: crate::manage::SettingsEdit = serde_json::from_value(parse_json(body)?).map_err(|e| {
         let e = e.to_string();
         match e.strip_prefix("unknown field ") {
             Some(rest) => bad(format!("unknown field {}", rest.split(',').next().unwrap_or(""))),
@@ -806,24 +1158,14 @@ async fn edit_settings(
         }
     })?;
     if edit.transcription.as_ref().is_some_and(crate::manage::TranscriptionEdit::changes_paths)
-        && !session(&core, &headers)
+        && !session(core, headers)
     {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "Transcription paths can only be changed on the relay host.".into(),
         ));
     }
-    let _one = core.edit_lock.lock().await;
-    if core.restart_requested() || core.stopping() {
-        return Err(ApiError(StatusCode::CONFLICT, "the relay is restarting; try again".into()));
-    }
-    crate::manage::write_settings(&core.config, &edit).map_err(|e| match e {
-        crate::manage::EditError::Invalid(m) => bad(m),
-        crate::manage::EditError::Conflict(m) => ApiError(StatusCode::CONFLICT, m),
-    })?;
-    core.audit.write("settings-edited", json!({}));
-    core.request_restart();
-    Ok(Json(json!({"ok": true, "restarting": true})))
+    Ok(edit)
 }
 
 async fn pairing(
@@ -894,7 +1236,7 @@ async fn new_invite(
     core.audit.write("relay-invite-made", json!({"connector": id}));
     let state = handle.snapshot();
     // By platform: a connector of the owner's own may serve WhatsApp under another channel.
-    let platform = state.info.as_ref().map_or(handle.config.channel.as_str(), |i| i.platform.as_str());
+    let platform = state.info.as_ref().map_or(handle.config.platform(), |i| i.platform.as_str());
     let link = match (platform, state.account()) {
         ("telegram", Some(a)) => Some(format!("https://t.me/{}?start={code}", a.trim_start_matches('@'))),
         ("whatsapp", Some(a)) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) => {
@@ -983,19 +1325,19 @@ async fn mark_request(
 
 /// How messages reach the bot now: `webhook`, `outbox` (they wait until a webhook is set) or
 /// `none` (no webhook and no Orca bot: they are dropped).
-fn delivery(core: &Core) -> Value {
-    let mode = match (&core.config.webhook.url, &core.config.orca_bot_id) {
+fn delivery(bot: &Bot) -> Value {
+    let mode = match (&bot.config.webhook.url, &bot.config.orca_bot_id) {
         (Some(_), _) => "webhook",
         (None, Some(_)) => "outbox",
         (None, None) => "none",
     };
-    json!({"mode": mode, "outbox": core.outbox.len()})
+    json!({"mode": mode, "outbox": bot.outbox.len()})
 }
 
 /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
 async fn outbox(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    Ok(Json(json!({"ok": true, "items": core.outbox.list()})))
+    Ok(Json(json!({"ok": true, "items": addressed(&core, &headers)?.outbox.list()})))
 }
 
 /// The plugin delivered a batch: the relay is done with it. An unknown id is a `404` (already
@@ -1006,7 +1348,7 @@ async fn outbox_done(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    if !core.outbox.done(&id) {
+    if !addressed(&core, &headers)?.outbox.done(&id) {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no batch {id} in the outbox")));
     }
     Ok(Json(json!({"ok": true})))
@@ -1015,7 +1357,7 @@ async fn outbox_done(
 /// A test message through the path messages take now (webhook or outbox).
 async fn test_message(State(core): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     guard(&core, &headers, Scope::Config)?;
-    match core.send_test().await {
+    match addressed(&core, &headers)?.send_test().await {
         Ok(via) => Ok(Json(json!({"ok": true, "via": via}))),
         Err(e) => Err(ApiError(StatusCode::BAD_GATEWAY, e)),
     }
@@ -1050,8 +1392,8 @@ async fn file(
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    guard(&core, &headers, Scope::Send)?;
-    let path = resolve(&core.config.inbox_dir, &id)
+    let bot = caller(&core, &headers)?;
+    let path = resolve(&bot.config.inbox_dir, &id)
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;
     let data =
         tokio::fs::read(&path).await.map_err(|_| ApiError(StatusCode::NOT_FOUND, "not found".into()))?;

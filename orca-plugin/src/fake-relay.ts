@@ -44,7 +44,7 @@ export type FakeRelay = {
   fetch: Fetch
   info: RelayInfo
   /** Every request: method, path, authorization header and JSON body. */
-  calls: { method: string; path: string; auth: string | null; body: unknown }[]
+  calls: { method: string; path: string; auth: string | null; body: unknown; bot?: string }[]
   down: boolean
   /** Behaves like a relay that only takes whole lists. */
   old?: boolean
@@ -67,7 +67,7 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
       const headers = (init.headers ?? {}) as Record<string, string>
       const auth = headers.authorization ?? null
       const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
-      relay.calls.push({ method, path: u.pathname, auth, body })
+      relay.calls.push({ method, path: u.pathname, auth, body, ...(headers['x-relay-bot'] ? { bot: headers['x-relay-bot'] } : {}) })
       const json = (status: number, value: unknown) =>
         new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } })
       if (u.pathname === '/healthz') return json(200, { ok: true })
@@ -87,7 +87,10 @@ export function fakeRelay(info: RelayInfo = relayInfo([telegram()])): FakeRelay 
       }
       const req = /^\/v1\/connectors\/([^/]+)\/requests$/.exec(u.pathname)
       if (method === 'PUT' && req) return json(200, { ok: true })
+      if (method === 'PUT' && /^\/v1\/bots\/[^/]+$/.test(u.pathname)) return json(200, { ok: true, restarting: false })
+      if (method === 'DELETE' && u.pathname.startsWith('/v1/held/')) return json(200, { ok: true, restarting: false })
       if (method === 'POST' && u.pathname === '/v1/test') {
+        if (relay.info.bots) return json(200, { ok: true, via: 'webhook' })
         if (relay.info.webhook.configured) return json(200, { ok: true, via: 'webhook' })
         relay.outbox.push({ id: `test-${relay.outbox.length}`, channel: 'relay-test', chatId: 'relay-test', payload: { channel: 'relay-test' } })
         return json(200, { ok: true, via: 'outbox' })

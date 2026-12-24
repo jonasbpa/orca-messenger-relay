@@ -348,7 +348,7 @@ async fn stop(global: &Global, n: &Names) -> anyhow::Result<bool> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        return stop_through_api(global).await;
+        return stop_through_api(global, setup::discovery_dir().as_deref()).await;
     }
     if cfg!(target_os = "macos") {
         return mac_unload(n, false);
@@ -444,22 +444,39 @@ where
 }
 
 /// `POST /v1/shutdown` with the admin token (or the API token without one), then waits until
-/// the port is free.
-async fn stop_through_api(global: &Global) -> anyhow::Result<bool> {
+/// the port is free. `discovery` is the folder of the discovery files.
+async fn stop_through_api(global: &Global, discovery: Option<&Path>) -> anyhow::Result<bool> {
     let loaded = setup::load(global).map_err(|e| anyhow::anyhow!(e))?;
     let addr = local_api(&loaded.config);
     if !answers(addr).await {
         println!("the relay is not running");
         return Ok(true);
     }
-    let token = loaded.config.api.admin_token.or(loaded.config.api.token);
+    let several = loaded.config.central.is_some();
+    let mut token = loaded.config.api.admin_token.or(loaded.config.api.token);
     let scheme = if loaded.config.api.tls_cert.is_some() { "https" } else { "http" };
     let host = if addr.is_ipv6() { format!("[{}]", addr.ip()) } else { addr.ip().to_string() };
-    let url = format!("{scheme}://{host}:{}/v1/shutdown", addr.port());
-    let http = reqwest::Client::builder()
+    let base = format!("{scheme}://{host}:{}", addr.port());
+    let url = format!("{base}/v1/shutdown");
+    let mut http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()?;
+        .timeout(Duration::from_secs(10));
+    if several {
+        // The owner's token goes to this machine only, never through a proxy.
+        http = http.no_proxy();
+    }
+    let http = http.build()?;
+    if several && token.is_none() {
+        // A relay for several bots needs no token in its file: the owner's is in its discovery
+        // file, and goes only to the relay that wrote it.
+        let owner = discovery.and_then(crate::mcp::shared).map(|s| s.owner);
+        match owner.filter(|o| crate::client::same_address(&o.url, &base)) {
+            Some(o) if crate::mcp::verify_instance(&http, &o).await => token = Some(o.token),
+            _ => anyhow::bail!(
+                "the relay on {addr} has no discovery file this program can use; set admin_token under [api] in relay.toml, or stop its process"
+            ),
+        }
+    }
     let mut req = http.post(&url);
     if let Some(t) = &token {
         req = req.bearer_auth(t);
@@ -629,10 +646,56 @@ token = \"0123456789abcdef0123456789abcdef\"
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         assert!(wait_until(Duration::from_secs(10), || answers(addr)).await);
 
-        assert!(stop_through_api(&global).await.unwrap());
+        assert!(stop_through_api(&global, None).await.unwrap());
         tokio::time::timeout(Duration::from_secs(10), relay).await.unwrap().unwrap().unwrap();
         // Nothing left to stop: still a success.
-        assert!(stop_through_api(&global).await.unwrap());
+        assert!(stop_through_api(&global, None).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relay for several bots whose file has no token: its discovery file has the owner's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_through_api_stops_a_relay_for_several_bots() {
+        let dir = std::env::temp_dir().join(format!("orca-relay-service-several-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let file = dir.join("relay.toml");
+        let text = format!(
+            "version = 2\nstate_dir = \"state\"\n[api]\nlisten = \"127.0.0.1:{port}\"\n[[bot]]\nid = \"nova\"\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        let global = Global { config: Some(file), env_file: None, no_env_file: true };
+        let config = setup::load(&global).unwrap().config;
+        let instances = dir.join("instances");
+        let options = relay_server::RunOptions {
+            factory: crate::factory(),
+            legacy_telegram: None,
+            discovery: Some(instances.clone()),
+        };
+        let relay = tokio::spawn(relay_server::run(config, options, std::future::pending()));
+        let shared = instances.join("shared.json");
+        assert!(wait_until(Duration::from_secs(10), || async { shared.exists() }).await);
+
+        // The token of a relay at another address, or of one that is gone, is not sent.
+        let real = std::fs::read_to_string(&shared).unwrap();
+        for (from, to) in [(format!(":{port}\""), ":9\""), ("\"bootId\": \"".into(), "\"bootId\": \"0")] {
+            let other = dir.join("other");
+            let _ = std::fs::remove_dir_all(&other);
+            std::fs::create_dir_all(&other).unwrap();
+            let mut text = real.replacen(&from, to, 1);
+            assert_ne!(text, real);
+            if to.ends_with('0') {
+                // Still 64 characters.
+                let end = text.find(to).unwrap() + to.len() + 63;
+                text.remove(end);
+            }
+            relay_server::private_file::create(&other.join("shared.json"), text.as_bytes()).unwrap();
+            let e = stop_through_api(&global, Some(&other)).await.unwrap_err();
+            assert!(e.to_string().contains("admin_token"), "{e}");
+        }
+        assert!(stop_through_api(&global, Some(&instances)).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(10), relay).await.unwrap().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

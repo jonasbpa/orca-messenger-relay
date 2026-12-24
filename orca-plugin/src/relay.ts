@@ -57,7 +57,8 @@ async function call(
   token: string,
   path: string,
   init: RequestInit = {},
-  problems = false
+  problems = false,
+  timeoutMs = TIMEOUT_MS
 ): Promise<unknown> {
   let res: Response
   try {
@@ -65,7 +66,7 @@ async function call(
       ...init,
       headers: { ...(init.headers as Record<string, string>), authorization: `Bearer ${token}` },
       redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS)
+      signal: AbortSignal.timeout(timeoutMs)
     })
   } catch {
     throw new RelayError(`The relay does not answer at ${base}. Is it running?`)
@@ -85,7 +86,7 @@ async function call(
   if (problems && res.ok && body?.problem) return body
   if (!res.ok || !body || body.ok === false) {
     const why = typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
-    throw new RelayError(`The relay refused: ${why}`, res.status === 409 ? 'conflict' : 'action_failed')
+    throw new RelayError(`The relay refused: ${why}`, res.status === 409 ? 'conflict' : 'action_failed', res.status)
   }
   return body
 }
@@ -108,7 +109,7 @@ export async function saveConnector(
   fetchImpl: Fetch,
   base: string,
   token: string,
-  edit: Omit<ConnectorEdit, 'botId'>
+  edit: Omit<ConnectorEdit, 'relay' | 'seen'>
 ): Promise<boolean> {
   const { id, ...body } = edit
   const path = `/v1/connectors/${encodeURIComponent(id)}`
@@ -158,17 +159,63 @@ export async function saveSettings(
   base: string,
   token: string,
   edit: Omit<SettingsEdit, 'botId'>
-): Promise<void> {
-  await call(fetchImpl, base, token, '/v1/settings', {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(edit)
-  })
+): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, '/v1/settings', put(edit)))
+}
+
+/** Saves the settings of one bot of a relay for several. Only that bot starts again. */
+export async function saveBot(fetchImpl: Fetch, base: string, token: string, botId: string, edit: Omit<SettingsEdit, 'botId'>): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, `/v1/bots/${encodeURIComponent(botId)}`, put(edit)))
+}
+
+/** Puts a bot into a relay for several. Nothing else there starts again. */
+export async function addBot(fetchImpl: Fetch, base: string, token: string, bot: { id: string; name: string; sendDirs: string[] }): Promise<void> {
+  await call(fetchImpl, base, token, '/v1/bots', { ...put(bot), method: 'POST' })
+}
+
+/**
+ * Takes a bot out of a relay for several, with its data and the messages that wait. Answers the
+ * data folder when the relay did not make it: whoever did deletes it.
+ */
+export async function removeBot(fetchImpl: Fetch, base: string, token: string, botId: string): Promise<string | null> {
+  try {
+    const { folder } = await call(fetchImpl, base, token, `/v1/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }) as { folder?: unknown }
+    return typeof folder === 'string' ? folder : null
+  } catch (err) {
+    // An earlier attempt whose answer was lost.
+    if (err instanceof RelayError && err.httpStatus === 404) return null
+    throw err
+  }
+}
+
+/** Long enough for every connection of a relay to come back, or to go back. */
+const MOVE_MS = 280000
+
+/** Moves the relay with this settings file into the one for several. `check`: only tells whether it can. */
+export async function moveHere(fetchImpl: Fetch, base: string, token: string,
+  ask: { config: string; bot: { id: string; name: string; sendDirs: string[] }; check?: true }): Promise<string[]> {
+  const { notes } = await call(fetchImpl, base, token, '/v1/moves', put(ask, 'POST'), false, ask.check ? 20000 : MOVE_MS) as { notes?: string[] }
+  return notes ?? []
+}
+
+export async function moveBack(fetchImpl: Fetch, base: string, token: string, id: string): Promise<string[]> {
+  const { notes } = await call(fetchImpl, base, token, `/v1/moves/${encodeURIComponent(id)}`, { method: 'DELETE' }, false, MOVE_MS) as { notes?: string[] }
+  return notes ?? []
+}
+
+export async function closeOldAddress(fetchImpl: Fetch, base: string, token: string, id: string): Promise<void> {
+  await call(fetchImpl, base, token, `/v1/moves/${encodeURIComponent(id)}/old-address`, { method: 'DELETE' })
+}
+
+/** Turns on a bot or a connection that waits after repeated crashes. */
+export async function turnOn(fetchImpl: Fetch, base: string, token: string, kind: 'bots' | 'connectors', id: string): Promise<boolean> {
+  return restarting(await call(fetchImpl, base, token, `/v1/held/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' }))
 }
 
 /** A test message through the path messages take now (`webhook` or `outbox`). */
-export async function sendTest(fetchImpl: Fetch, base: string, token: string): Promise<{ via: string }> {
-  const body = (await call(fetchImpl, base, token, '/v1/test', { method: 'POST' })) as { via?: unknown }
+export async function sendTest(fetchImpl: Fetch, base: string, token: string, botId?: string): Promise<{ via: string }> {
+  const headers: Record<string, string> = botId === undefined ? {} : { 'x-relay-bot': botId }
+  const body = (await call(fetchImpl, base, token, '/v1/test', { method: 'POST', headers })) as { via?: unknown }
   return { via: typeof body.via === 'string' ? body.via : 'unknown' }
 }
 

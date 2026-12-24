@@ -188,6 +188,16 @@ pub enum StoreError {
     Open { path: String, message: String },
 }
 
+impl StoreError {
+    /// Whether the file is damaged or no database at all, so trying again cannot help.
+    pub fn is_damaged(&self) -> bool {
+        matches!(self, Self::Sqlite(e) if matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+        ))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone)]
@@ -244,6 +254,52 @@ impl Store {
             [key, value],
         )?;
         Ok(())
+    }
+
+    /// Every key that starts with `prefix`, with its value.
+    pub fn kv_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare("SELECT key, value FROM kv WHERE substr(key, 1, length(?1)) = ?1")?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Replaces what is stored under some prefixes, all of it or nothing.
+    pub fn replace_kv(&self, prefixes: &[String], rows: &[(String, String)]) -> Result<()> {
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        for prefix in prefixes {
+            tx.execute("DELETE FROM kv WHERE substr(key, 1, length(?1)) = ?1", [prefix])?;
+        }
+        for (key, value) in rows {
+            tx.execute("INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)", [key, value])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a program has this database open, in whatever version: each one holds a shared lock
+    /// on the file until it closes it.
+    pub fn in_use(path: &Path) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        match conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;") {
+            Ok(()) => Ok(false),
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The version of a database file, without changing or migrating it; `None`: no file.
+    pub fn version_of(path: &Path) -> Result<Option<i64>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Some(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
     }
 
     /// Key-value state of one connector instance.
@@ -883,6 +939,21 @@ mod tests {
             ts,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn says_whether_a_program_has_a_database_open() {
+        let dir = std::env::temp_dir().join(format!("relay-store-in-use-{}", std::process::id()));
+        let file = dir.join("relay.db");
+        assert!(!Store::in_use(&file).unwrap());
+        let store = Store::open(&file).unwrap();
+        assert!(Store::in_use(&file).unwrap());
+        store.set_kv("a", "1").unwrap();
+        assert!(Store::in_use(&file).unwrap());
+        drop(store);
+        assert!(!Store::in_use(&file).unwrap());
+        assert_eq!(Store::open(&file).unwrap().get_kv("a").unwrap().as_deref(), Some("1"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

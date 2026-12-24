@@ -3,7 +3,8 @@
 import { afterEach, assert, hostError, mockHost, test } from 'orca/testing'
 import { ADMIN, fakeRelay, relayInfo, telegram } from './fake-relay'
 import { discover, fakeSys } from './fake-sys'
-import { instanceName } from './local'
+import { instanceName } from './own-relay'
+import { forSelected } from './selected-view'
 import { mountStrict } from './strict-host'
 import { descendants } from './system'
 import * as main from './worker'
@@ -112,7 +113,7 @@ async function scene({ mode = 'orca', running = false, record, others, folderKep
       }
     }
   } as Parameters<typeof mockHost>[0])
-  const worker = await mountStrict(main, { host })
+  const worker = forSelected(await mountStrict(main, { host }))
   stop = () => worker.deactivate()
   /** One look for the bots, that many minutes after the last. */
   const check = async (minutes = 5) => {
@@ -281,11 +282,11 @@ test('a selected bot of a paired computer is not read from the folder kept here 
   for (const [request, input] of [
     ['relay.start', {}], ['relay.create', { mode: 'orca' }], ['relay.setMode', { mode: 'service' }], ['relay.removeRelay', { keepWebhook: true }]
   ] as const) {
-    await assert.rejects(s.worker.request(request as never, { botId: GONE.id, ...input } as never), /Another bot is selected now/)
+    await assert.rejects(s.worker.request(request as never, { botId: GONE.id, relay: GONE.id, ...input } as never), /Orca does not have this bot on this computer/)
   }
   untouched(s)
   assert.equal(s.sys.children.length, 0, 'no second copy with the same accounts')
-  assert.deepEqual(s.calls, [], 'no tool or webhook of the bot is touched')
+  assert.ok(s.calls.every((call) => call.join(' ') === 'bot list'), 'no tool or webhook of the bot is touched')
   // The old relay is still reached without selecting its bot.
   await s.check()
   await s.check()
@@ -564,7 +565,7 @@ test('a step that fails keeps the record and says what is left; by hand it goes,
 
 test('by hand nothing goes when Orca has the bot after all, gives no answer, or never lacked it', async () => {
   const s = await scene({ folderKept: true })
-  await assert.rejects(s.worker.request('relay.removeLeft', { botId: GONE.id }), /select it/)
+  await assert.rejects(s.worker.request('relay.removeLeft', { botId: GONE.id }), /on the Relay tab/)
   await s.check()
   await s.check()
   const absent = s.orca.list

@@ -2,36 +2,20 @@
 // Connectors of the owner's own: choosing one, reviewing what it would run, and its page, built
 // from what its manifest declares. Texts from a manifest are the connector's: they never stand
 // where the panel gives its own warnings.
-import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import type { Connector, ConnectorSetting, Job, RelayInfo, Review } from '../protocol'
-import { ConnectorHead, Groups, InviteCard, Locks, Pairing, People, Problem, RemoveChannel, Requests, Said, Saves } from './channel'
-import { ago, checkChannel, commandText, connectorsOn, missingSetting, titleOf, unwatched, type Linked } from './logic'
+import type { ConnectorSetting, Job, RelayRow, RelayShown, Review } from '../protocol'
+import { ConnectorHead, Groups, InviteCard, Locks, Pairing, People, Problem, RemoveChannel, Requests, Said, Saves, WhoAnswers } from './channel'
+import { ago, checkChannel, commandText, keyOf, missingSetting, unwatched, type Connection } from './logic'
 import { Button, Card, Disclosure, Empty, ExternalLink, Facts, Field, Icon, Mark, Note, SecretField, Select, Spinner, Switch, TextInput, useStore } from './ui'
 
 const GUIDE = 'https://github.com/jonasbpa/orca-messenger-relay/blob/main/docs/connectors.md'
 
-export function Custom({ v, down, missing }: { v: Linked; down: JSX.Element; missing: ComponentChildren }) {
+/** Adding one: choosing it, then the review of what it runs. */
+export function AddCustom({ row }: { row: RelayRow }) {
   const s = useStore()
-  const relay = v.relay
-  if (!relay) return down
-  const list = connectorsOn(relay, 'custom')
   const a = s.state.adding
-  const local = v.link.kind === 'local'
-  const adding = a.review && !a.again
-  return (
-    <div class="stack-lg">
-      {list.length ? missing : null}
-      {list.map((c) => <CustomConnector key={c.id} relay={relay} c={c} local={local} />)}
-      {!local ? (
-        <Note tone="info">Connectors of your own are added on the relay's computer.</Note>
-      ) : adding ? (
-        <ReviewCard relay={relay} review={a.review!} />
-      ) : (
-        <Choose first={list.length === 0} disabled={!relay.editable} />
-      )}
-    </div>
-  )
+  if (row.link.kind !== 'local') return <Note tone="info">Connectors of your own are added on the relay's computer.</Note>
+  return <div class="stack-lg">{a.review && !a.again ? <ReviewCard relay={row.relay!} review={a.review} /> : <Choose first disabled={!row.relay?.editable} />}</div>
 }
 
 /** Picking the folder or program. Nothing in it runs. */
@@ -82,14 +66,14 @@ function Choose({ first, disabled }: { first: boolean; disabled: boolean }) {
 const Code = ({ children }: { children: string }) => <code class="mono command">{children}</code>
 
 /** What the connector is and what it would run, before the owner lets it. */
-function ReviewCard({ relay, review }: { relay: RelayInfo; review: Review }) {
+function ReviewCard({ relay, review }: { relay: RelayShown; review: Review }) {
   const s = useStore()
   const a = s.state.adding
   const m = review.manifest
   const name = m?.name ?? a.id
   const running = a.job?.state === 'running' ? a.job : null
   const connecting = s.state.busy === 'connect'
-  const channelError = a.again ? null : checkChannel(a.channel.trim(), relay.connectors)
+  const channelError = a.again ? null : checkChannel(a.channel.trim(), s.target ? s.sameNames(s.target) : relay.connectors)
   const needsInstall = !!review.install && !review.install.done
   const missing = review.needs.some((n) => !n.path)
   const open = unwatched(review)
@@ -201,12 +185,12 @@ function JobProblem({ job, message, detail }: { job: Job | null; message: string
   )
 }
 
-function CustomConnector({ relay, c, local }: { relay: RelayInfo; c: Connector; local: boolean }) {
+export function CustomConnector({ relay, c, local }: { relay: RelayShown; c: Connection; local: boolean }) {
   const s = useStore()
   const a = s.state.adding
   const locked = c.envManaged || !relay.editable
   const own = c.custom
-  const reviewing = a.again === c.id
+  const reviewing = a.again === keyOf(c)
   const changed = !!own?.problem || c.problem?.code === 'needsReview'
   return (
     <div class="stack-lg">
@@ -236,6 +220,7 @@ function CustomConnector({ relay, c, local }: { relay: RelayInfo; c: Connector; 
       />
       {c.state === 'loggedOut' ? <Note tone="danger">It was logged out. Turn it off and on again to log in.</Note> : null}
       {own?.settings.length ? <OwnSettings c={c} settings={own.settings} locked={locked || !local} local={local} /> : null}
+      <WhoAnswers c={c} locked={locked} />
       <Requests c={c} locked={locked} />
       <People c={c} locked={locked} />
       <InviteCard c={c} locked={locked} />
@@ -254,7 +239,7 @@ function CustomConnector({ relay, c, local }: { relay: RelayInfo; c: Connector; 
   )
 }
 
-function OwnSettings({ c, settings, locked, local }: { c: Connector; settings: ConnectorSetting[]; locked: boolean; local: boolean }) {
+function OwnSettings({ c, settings, locked, local }: { c: Connection; settings: ConnectorSetting[]; locked: boolean; local: boolean }) {
   return (
     <Card title="Settings" icon="settings" extra={<Saves c={c} part="settings" />}>
       <div class="stack">
@@ -266,7 +251,7 @@ function OwnSettings({ c, settings, locked, local }: { c: Connector; settings: C
 }
 
 /** One setting: a pick saves at once, typed text when the field is left or Enter is pressed. */
-function OwnSetting({ c, x, locked }: { c: Connector; x: ConnectorSetting; locked: boolean }) {
+function OwnSetting({ c, x, locked }: { c: Connection; x: ConnectorSetting; locked: boolean }) {
   const s = useStore()
   const saved = x.type === 'secret' ? '' : String(x.value ?? '')
   const [text, setText] = useState(saved)
@@ -309,7 +294,7 @@ function OwnSetting({ c, x, locked }: { c: Connector; x: ConnectorSetting; locke
   }
   const path = x.type === 'file' || x.type === 'folder'
   const choose = async () => {
-    const picked = await s.pickPath(x.type === 'folder' ? 'folder' : 'program')
+    const picked = await s.pickPath(x.type === 'folder' ? 'folder' : 'program', c.relay)
     if (!picked) return
     setText(picked)
     await save(picked)

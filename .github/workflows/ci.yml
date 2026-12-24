@@ -275,6 +275,16 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/check-linux-archive.sh "$ARCHIVE"
 
+      # For trying a pull request on a computer before its release.
+      - name: Keep the Windows archive for a few days
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orca-relay-${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
+
   image:
     name: Container image builds
     runs-on: ubuntu-24.04

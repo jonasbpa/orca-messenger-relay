@@ -1,26 +1,24 @@
-//! The relay hub: connector handles, the event loop that receives what connectors report, and
-//! the shared state the forwarder, the sender and the API use.
+//! The relay hub: connector handles, the event loop that receives what connectors report, who
+//! may talk to the bot, and the shared state the API uses. What happens to an accepted message
+//! is the bot's part (`bot.rs`).
 
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use relay_connector::{
     Capabilities, Command, CommandResult, Connector, ConnectorError, ConnectorInfo, ConnectorState, Event,
     Inbound, InboundResult, Pairing, SourcedEvent, Status,
 };
-use relay_core::debounce::{BatchTiming, DebounceOptions, Debouncer};
 use relay_store::Store;
 use serde_json::json;
-use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::audit::Audit;
+use crate::bot::Bot;
+use crate::bots::{BotSlot, Bots, Part};
 use crate::config::{Config, ConnectorConfig, GroupMode, GroupPolicy};
-use crate::forward::Item;
-use crate::transcriber::Transcriber;
+use crate::recovery::{Held, Kind};
 
 /// Relay version, announced to connectors and in `/v1/status`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -48,15 +46,6 @@ pub type ConnectorFactory = Arc<dyn Fn(&ConnectorConfig) -> Option<Arc<dyn Conne
 /// Turns a raw Telegram message stored by the TypeScript relay (`telegram_pending`) into an
 /// inbound message, given the allowed user ids.
 pub type LegacyTelegram = Arc<dyn Fn(&str, &[String]) -> Option<Inbound> + Send + Sync>;
-
-/// Longest a message may wait for its media (download, transcription) before it goes without.
-pub const PENDING_TIMEOUT: Duration = Duration::from_secs(7 * 60);
-/// The same bound while stopping: a closing console leaves only a few seconds.
-pub const SHUTDOWN_PENDING_TIMEOUT: Duration = Duration::from_secs(3);
-/// Message ids already forwarded, so a redelivery is not sent twice.
-const SEEN_LIMIT: usize = 1_000;
-/// Attempts (counting ones a crash cut short) before a message is given up on.
-pub const MAX_ATTEMPTS: i64 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct HandleState {
@@ -148,6 +137,82 @@ pub(crate) fn invites_key(id: &str) -> String {
 }
 
 impl Handle {
+    /// The bot that answers in a chat of a connection with several bots; `None`: nobody.
+    /// `group` says that the chat is one, for a group this connection never saw.
+    pub fn answers_in(&self, chat: &str, group: bool) -> Option<&str> {
+        let route = self.config.route.as_ref()?;
+        match route.group(chat) {
+            Some(g) => g.bot.as_deref(),
+            None if group || self.is_group(chat) => None,
+            None => route.bot.as_deref(),
+        }
+    }
+
+    fn is_group(&self, chat: &str) -> bool {
+        match self.config.platform() {
+            "whatsapp" => chat.ends_with("@g.us"),
+            "telegram" => chat.starts_with('-'),
+            _ => {
+                self.seen_groups.lock().is_ok_and(|l| l.iter().any(|g| g.id == chat))
+                    || self.requests.lock().is_ok_and(|l| l.iter().any(|r| r.kind == "group" && r.id == chat))
+            }
+        }
+    }
+
+    /// Whether the owner decided about a group: a bot takes part in it, or nobody on purpose.
+    /// Any other is a request, and may be left after a while.
+    pub fn knows_group(&self, chat: &str) -> bool {
+        self.groups.allowed.iter().any(|g| g == chat)
+            || self.config.route.as_ref().is_some_and(|r| r.group(chat).is_some())
+    }
+
+    /// Whether a bot answers anywhere on this connection.
+    pub fn serves(&self, bot: &str) -> bool {
+        self.config.route.as_ref().is_none_or(|r| r.bots().contains(&bot))
+    }
+
+    /// The channel name a bot knows this connection by.
+    pub fn name_for(&self, bot: &crate::config::BotConfig) -> String {
+        bot.channels.get(&self.config.id).unwrap_or(&self.config.channel).clone()
+    }
+
+    /// Whether a chat is certainly no group. Where the platform's ids do not tell, that is only
+    /// known of the people in the settings.
+    fn is_private(&self, chat: &str) -> bool {
+        match self.config.platform() {
+            "whatsapp" | "telegram" => !self.is_group(chat),
+            _ => self.allowed.iter().any(|a| a == chat),
+        }
+    }
+
+    /// The chat a bot may write to, as the connector gets it; `None` when it may not. A bot of
+    /// some groups writes to those only. The bot of the private chats also writes first, as a
+    /// relay's only bot always could, but never into another bot's group,
+    /// nor into one the settings leave unclear.
+    pub fn may_write(&self, bot: &str, chat: &str) -> Option<String> {
+        let Some(route) = &self.config.route else { return Some(chat.into()) };
+        let chat = chat.trim();
+        let private = route.bot.as_deref() == Some(bot);
+        if let Some(g) = route.group(chat) {
+            let ok = !g.closed && (g.bot.as_deref() == Some(bot) || (g.bot.is_none() && private));
+            return ok.then(|| chat.into());
+        }
+        if !private || (route.unclear && !self.is_private(chat)) {
+            return None;
+        }
+        let others: Vec<&str> = route
+            .groups
+            .iter()
+            .filter(|g| g.closed || g.bot.as_deref().is_some_and(|b| b != bot))
+            .map(|g| g.id.as_str())
+            .collect();
+        // A platform may accept several spellings of one chat: only the plain one was compared
+        // with the other bots' groups.
+        let plain =
+            (others.is_empty() && !route.unclear) || plain_chat(self.config.platform(), chat, &others);
+        plain.then(|| chat.into())
+    }
+
     pub fn caps(&self) -> Capabilities {
         self.state.read().map(|s| s.caps.clone()).unwrap_or_default()
     }
@@ -176,32 +241,39 @@ impl Handle {
     }
 }
 
+/// Whether a chat id is written in the one form the platform itself uses, and is none of `others`.
+fn plain_chat(platform: &str, chat: &str, others: &[&str]) -> bool {
+    match platform {
+        // `@name` can be a public group.
+        "telegram" => chat.parse::<i64>().is_ok_and(|id| id.to_string() == chat),
+        "whatsapp" => match chat.split_once('@') {
+            Some((user, server)) => {
+                !user.is_empty()
+                    && user.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    && server.bytes().all(|b| b.is_ascii_lowercase() || b == b'.')
+            }
+            None => chat.bytes().all(|b| b.is_ascii_digit()),
+        },
+        _ => {
+            !chat.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !others.iter().any(|o| o.to_lowercase() == chat.to_lowercase())
+        }
+    }
+}
+
 /// 32 random bytes as hex.
-fn random_hex() -> anyhow::Result<String> {
+pub(crate) fn random_hex() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the session token: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// The installation id stored in the database, created on first use.
-fn installation_id(store: &Store) -> anyhow::Result<String> {
-    const KEY: &str = "relay:installation";
-    if let Some(id) = store.get_kv(KEY)? {
-        return Ok(id);
-    }
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no randomness for the installation id: {e}"))?;
-    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    store.set_kv(KEY, &id)?;
-    Ok(id)
 }
 
 pub struct Core {
     pub config: Config,
     pub store: Store,
     pub audit: Audit,
-    pub transcriber: Transcriber,
-    pub http: reqwest::Client,
+    /// The bots' parts: what happens to a message once it is accepted (see `bot.rs`).
+    pub(crate) bots: Bots,
     /// The enabled connectors. An edit replaces a handle; what runs behind it is in `slots`.
     pub(crate) handles: RwLock<Vec<Arc<Handle>>>,
     pub(crate) slots: crate::connectors::Slots,
@@ -211,30 +283,16 @@ pub struct Core {
     /// What the owner looked at while adding connectors, by digest.
     pub(crate) reviews: crate::custom::Reviews,
     pub(crate) jobs: crate::jobs::Jobs,
-    pub(crate) debouncer: Debouncer<Item>,
-    seen: Mutex<(VecDeque<String>, HashSet<String>)>,
     pub(crate) stopping: AtomicBool,
-    pub(crate) last_webhook: Mutex<Option<(i64, crate::forward::Delivery)>>,
-    /// Batches waiting for the Orca plugin while the bot has no webhook (see `outbox.rs`).
-    pub outbox: crate::outbox::Outbox,
-    pub(crate) uploads_dir: PathBuf,
-    /// This installation's random id (kept in the database): webhook ids are scoped by it, so
-    /// two relays never send the same id for different messages.
-    pub(crate) installation: String,
     pub(crate) legacy_telegram: Option<LegacyTelegram>,
-    pub(crate) events: Mutex<Option<mpsc::Sender<SourcedEvent>>>,
-    /// Events received while starting, handled once `listen` runs (after the replay).
-    pending_events: Mutex<Option<mpsc::Receiver<SourcedEvent>>>,
+    /// One event loop per connection (see `events.rs`).
+    pub(crate) events: crate::events::Loops,
     /// A stop asked for through the API (`POST /v1/shutdown`).
     stop_request: tokio::sync::Notify,
     /// The stop was asked for to start again with an edited `relay.toml`.
     restart: AtomicBool,
     /// One connector edit at a time.
     pub(crate) edit_lock: tokio::sync::Mutex<()>,
-    /// Ends the event loop once the connectors are stopped.
-    closed: tokio::sync::Notify,
-    /// Wakes the batches held for rejected credentials once the webhook accepts a call.
-    pub(crate) webhook_accepted: tokio::sync::Notify,
     /// A random token made at each start, accepted for every endpoint, and written only to the
     /// private discovery file (see `discovery.rs`) so the Orca plugin on this machine and its
     /// tools pair with the relay without anyone typing a token.
@@ -243,6 +301,16 @@ pub struct Core {
     /// What `GET /v1/events` streams: connector states, webhook results, new groups, stops.
     pub events_out: tokio::sync::broadcast::Sender<serde_json::Value>,
     pub(crate) stream_stop: tokio::sync::watch::Sender<bool>,
+    /// The discovery file this relay keeps, with what it needs to write it again.
+    pub(crate) discovery: Mutex<Option<crate::discovery::Written>>,
+    /// Parts of the settings that are switched off, as last loaded (several bots only).
+    pub(crate) problems: RwLock<Vec<crate::central::SectionProblem>>,
+    /// Bots and connections that wait for the owner after repeated crashes.
+    pub(crate) held: Arc<Held>,
+    /// Whether messages wait for an update to be checked (`trial.rs`).
+    pub(crate) trial: crate::trial::Trial,
+    /// Old addresses of bots that moved here (`moves.rs`).
+    pub(crate) doors: crate::moves::Doors,
 }
 
 impl Core {
@@ -257,75 +325,67 @@ impl Core {
         let mut handles = Vec::new();
         for c in config.connectors.iter().filter(|c| c.enabled) {
             // Checked here, so a relay whose build lacks a connector says so at start.
-            crate::connectors::create(&factory, &config.base_dir, c)?;
+            // With several bots a connection this build cannot run is off by itself.
+            if config.central.is_none() {
+                crate::connectors::create(&factory, &config.base_dir, c)?;
+            }
             handles.push(crate::connectors::build_handle(&store, c, &slots, None)?);
         }
         let connectors = RwLock::new(config.connectors.clone());
         let audit = Audit::new(&config.state_dir);
-        let transcriber = Transcriber::new(config.transcription.clone(), config.inbox_dir.clone());
-        // The webhook client follows no redirect: a signed call (or its bearer token) must not
-        // reach another address, and a 301/302 would turn the POST into a GET.
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let uploads_dir = config.state_dir.join("uploads");
-        let installation = installation_id(&store)?;
         let session_token = random_hex()?;
         let boot_id = random_hex()?;
-        let options = DebounceOptions {
-            quiet: Duration::from_millis(config.debounce.quiet_ms),
-            max_wait: Duration::from_millis(config.debounce.max_wait_ms),
-            pending_timeout: PENDING_TIMEOUT,
-            shutdown_pending_timeout: SHUTDOWN_PENDING_TIMEOUT,
-        };
-        Ok(Arc::new_cyclic(|weak: &Weak<Core>| {
-            let weak = weak.clone();
-            let debouncer = Debouncer::new(
-                options,
-                Arc::new(move |_key, items| {
-                    let weak = weak.clone();
-                    Box::pin(async move {
-                        match weak.upgrade() {
-                            Some(core) => core.deliver(items).await,
-                            None => Err("relay stopped".into()),
-                        }
-                    })
-                }),
+        let events_out = tokio::sync::broadcast::channel(64).0;
+        let held = Arc::new(Held::default());
+        if config.central.is_some() && crate::recovery::keeps_crashing(&config.state_dir) {
+            error!(
+                "the relay stopped unexpectedly several times: its bots and connections wait to be turned on again, one by one, with `orca-relay turn-on`"
             );
-            Core {
-                config,
-                store,
-                audit,
-                transcriber,
-                http,
-                handles: RwLock::new(handles),
-                slots,
-                factory,
-                connectors,
-                reviews: crate::custom::Reviews::default(),
-                jobs: crate::jobs::Jobs::default(),
-                debouncer,
-                seen: Mutex::default(),
-                stopping: AtomicBool::new(false),
-                last_webhook: Mutex::default(),
-                outbox: crate::outbox::Outbox::default(),
-                uploads_dir,
-                installation,
-                legacy_telegram,
-                events: Mutex::default(),
-                pending_events: Mutex::default(),
-                stop_request: tokio::sync::Notify::new(),
-                restart: AtomicBool::new(false),
-                edit_lock: tokio::sync::Mutex::new(()),
-                closed: tokio::sync::Notify::new(),
-                webhook_accepted: tokio::sync::Notify::new(),
-                session_token,
-                boot_id,
-                events_out: tokio::sync::broadcast::channel(64).0,
-                stream_stop: tokio::sync::watch::channel(false).0,
+            for c in &config.connectors {
+                held.hold(Kind::Connection, &c.id);
             }
-        }))
+            for b in config.bots() {
+                held.hold(Kind::Bot, &b.id);
+            }
+        }
+        let bots = match &config.central {
+            Some(central) => Bots::several(central, &events_out, held.clone())?,
+            None => {
+                Bots::one(Bot::new(config.bot(), store.clone(), audit.clone(), events_out.clone(), None)?)
+            }
+        };
+        let problems = RwLock::new(config.central.as_ref().map(|c| c.problems.clone()).unwrap_or_default());
+        let core = Arc::new(Core {
+            config,
+            store,
+            audit,
+            bots,
+            handles: RwLock::new(handles),
+            slots,
+            factory,
+            connectors,
+            reviews: crate::custom::Reviews::default(),
+            jobs: crate::jobs::Jobs::default(),
+            stopping: AtomicBool::new(false),
+            legacy_telegram,
+            events: crate::events::Loops::default(),
+            stop_request: tokio::sync::Notify::new(),
+            restart: AtomicBool::new(false),
+            edit_lock: tokio::sync::Mutex::new(()),
+            session_token,
+            boot_id,
+            events_out,
+            stream_stop: tokio::sync::watch::channel(false).0,
+            discovery: Mutex::default(),
+            problems,
+            held,
+            trial: crate::trial::Trial::default(),
+            doors: crate::moves::Doors::default(),
+        });
+        for bot in core.bots.running() {
+            bot.attach(&core);
+        }
+        Ok(core)
     }
 
     /// Tells the `GET /v1/events` listeners (none listening is fine).
@@ -370,15 +430,20 @@ impl Core {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    pub fn answer_timing(&self) -> BatchTiming {
-        BatchTiming {
-            quiet: Duration::from_millis(self.config.debounce.answer_quiet_ms),
-            max_wait: Duration::from_millis(self.config.debounce.answer_max_wait_ms),
-        }
+    /// The connection a bot knows by a channel name.
+    pub fn connection_of(&self, bot: &crate::config::BotConfig, channel: &str) -> Option<Arc<Handle>> {
+        self.handles().into_iter().find(|h| h.serves(&bot.id) && h.name_for(bot) == channel)
     }
 
-    pub fn by_channel(&self, channel: &str) -> Option<Arc<Handle>> {
-        self.handles().into_iter().find(|h| h.config.channel == channel)
+    /// Whether this relay serves several bots (`central.rs`).
+    pub fn central(&self) -> bool {
+        self.config.central.is_some()
+    }
+
+    /// The name a connection uses for its bot: the one of its private chats.
+    pub(crate) fn name_on(&self, c: &ConnectorConfig) -> String {
+        let id = c.route.as_ref().map(|r| r.bot.as_deref().unwrap_or_default());
+        self.bots.name(id).unwrap_or_else(|| self.config.bot_name.clone())
     }
 
     pub fn by_id(&self, id: &str) -> Option<Arc<Handle>> {
@@ -396,6 +461,10 @@ impl Core {
 
     /// Why a channel cannot be used (the messages of the TypeScript relay for its two channels).
     pub fn channel_error(&self, channel: &str) -> String {
+        if self.central() {
+            // Says the same whether or not another bot has such a channel.
+            return format!("unknown channel {channel}");
+        }
         let configured = self.connectors().into_iter().find(|c| c.channel == channel);
         match (channel, configured) {
             ("whatsapp", _) => "whatsapp is disabled on this relay (RELAY_WHATSAPP_ENABLED=false)".into(),
@@ -405,62 +474,21 @@ impl Core {
         }
     }
 
-    /// Whether a message key was seen (queued or done) in this run.
-    pub(crate) fn seen(&self, key: &str) -> bool {
-        self.seen.lock().map(|s| s.1.contains(key)).unwrap_or(false)
-    }
-
-    /// Remembers a message key; `false` when it was seen before.
-    pub(crate) fn first_sight(&self, key: String) -> bool {
-        let Ok(mut seen) = self.seen.lock() else { return true };
-        if seen.1.contains(&key) {
-            return false;
-        }
-        seen.1.insert(key.clone());
-        seen.0.push_back(key);
-        if seen.0.len() > SEEN_LIMIT
-            && let Some(old) = seen.0.pop_front()
-        {
-            seen.1.remove(&old);
-        }
-        true
-    }
-
     /// Starts every connector. Their events wait until [`Core::listen`], so messages left from
     /// a previous run (see [`Core::replay`]) join their batches before new ones.
     pub async fn start_connectors(self: &Arc<Self>) {
-        let (tx, rx) = mpsc::channel::<SourcedEvent>(1024);
-        if let Ok(mut slot) = self.events.lock() {
-            *slot = Some(tx.clone());
-        }
-        if let Ok(mut slot) = self.pending_events.lock() {
-            *slot = Some(rx);
-        }
+        self.events.open();
         for handle in self.handles() {
             self.converge(&handle.config.id).await;
         }
     }
 
     /// Starts handling connector events (call after `start_connectors` and `replay`).
-    pub fn listen(self: &Arc<Self>) {
-        let Some(mut rx) = self.pending_events.lock().ok().and_then(|mut r| r.take()) else { return };
-        let core = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    ev = rx.recv() => match ev {
-                        Some(ev) => core.on_event(ev).await,
-                        None => break,
-                    },
-                    // Connectors keep their event senders: without this the loop (and the hub
-                    // it holds) would outlive a restart.
-                    () = core.closed.notified() => break,
-                }
-            }
-        });
+    pub fn listen(&self) {
+        self.events.listen();
     }
 
-    async fn on_event(self: &Arc<Self>, ev: SourcedEvent) {
+    pub(crate) async fn on_event(self: &Arc<Self>, ev: SourcedEvent) {
         let (id, generation) = crate::connectors::parse_source(&ev.instance);
         let Some(handle) = self.by_id(id) else { return };
         // One that is being replaced: its last messages count, its state does not.
@@ -474,20 +502,22 @@ impl Core {
             return;
         }
         match ev.event {
-            Event::Inbound { message, reply } => {
-                let result = self.accept(&handle, message);
-                let _ = reply.send(result);
-            }
-            Event::Stranger { stranger, reply } => {
-                let core = self.clone();
-                tokio::spawn(async move {
-                    let result = core.stranger(&handle, stranger).await;
-                    let _ = reply.send(Ok(result));
-                });
-            }
-            Event::Answer { answer, reply } => {
-                let result = self.answer(&handle, answer);
-                let _ = reply.send(Ok(result));
+            event @ (Event::Inbound { .. } | Event::Stranger { .. } | Event::Answer { .. }) => {
+                if self.trial.over() {
+                    return self.from_people(&handle, event);
+                }
+                if handle.config.platform() == "telegram" {
+                    // Without an answer it is offered again to whoever runs next. Its loop goes
+                    // on: how the connection does is part of what is being checked.
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        if core.trial.passed().await {
+                            core.from_people(&handle, event);
+                        }
+                    });
+                    return;
+                }
+                self.keep_for_later(&handle, event);
             }
             Event::Status(status) => {
                 match status.state {
@@ -563,14 +593,112 @@ impl Core {
         }
     }
 
-    /// An inbound message from a connector: checked, stored, then queued for its chat's batch.
-    /// Runs on the event loop, so messages join their batches in arrival order.
+    /// Something a person did: a message, a first contact or an answer.
+    fn from_people(self: &Arc<Self>, handle: &Arc<Handle>, event: Event) {
+        match event {
+            Event::Inbound { message, reply } => {
+                let _ = reply.send(self.accept(handle, message, None));
+            }
+            Event::Stranger { stranger, reply } => {
+                let (core, handle) = (self.clone(), handle.clone());
+                tokio::spawn(async move {
+                    let _ = reply.send(Ok(core.stranger(&handle, stranger).await));
+                });
+            }
+            Event::Answer { answer, reply } => {
+                let _ = reply.send(Ok(self.answer(handle, answer)));
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes down what arrived while an update is checked, and answers as if it was taken. When
+    /// that fails nothing is answered, and the connector does what it does for a relay that is off.
+    fn keep_for_later(self: &Arc<Self>, handle: &Arc<Handle>, event: Event) {
+        use crate::trial::{Kept, What};
+        let what = match &event {
+            Event::Inbound { message, .. } => What::Inbound(Box::new(message.clone())),
+            Event::Stranger { stranger, .. } => What::Stranger(stranger.clone()),
+            Event::Answer { answer, .. } => What::Answer(answer.clone()),
+            _ => return,
+        };
+        let bot = match &what {
+            What::Inbound(m) => handle.answers_in(&m.chat, m.group.is_some()).map(String::from),
+            _ => None,
+        };
+        let kept = Kept { connection: handle.config.id.clone(), bot, event: what };
+        match self.trial.keep(&self.config.state_dir, &kept) {
+            Ok(true) => match event {
+                Event::Inbound { reply, .. } => {
+                    let mut result = InboundResult::default();
+                    result.accepted = true;
+                    let _ = reply.send(Ok(result));
+                }
+                Event::Stranger { reply, .. } => {
+                    let _ = reply.send(Ok(relay_connector::StrangerResult::default()));
+                }
+                Event::Answer { reply, .. } => {
+                    let _ = reply.send(Ok(relay_connector::AnswerResult::default()));
+                }
+                _ => {}
+            },
+            Ok(false) => self.from_people(handle, event),
+            Err(e) => error!("connector {}: a message could not be kept: {e}", handle.config.id),
+        }
+    }
+
+    /// Takes in what arrived while an update was checked, by this program or the one before it.
+    /// From then on messages are taken as they come. What is for a bot or a connection that is off
+    /// stays, so this runs again after every edit.
+    pub(crate) fn take_kept(self: &Arc<Self>) {
+        use crate::trial::What;
+        self.trial.pass(&self.config.state_dir, |kept| {
+            let Some(handle) = self.by_id(&kept.connection) else {
+                // One that is off can come back; one that was removed cannot.
+                return !self.connectors().iter().any(|c| c.id == kept.connection);
+            };
+            match &kept.event {
+                What::Inbound(message) => {
+                    let group = message.group.is_some();
+                    let bot = kept.bot.as_deref().or_else(|| handle.answers_in(&message.chat, group));
+                    if bot.and_then(|id| self.bots.get(id)).is_some_and(|s| s.running().is_none()) {
+                        return false;
+                    }
+                    if let Err(e) = self.accept(&handle, (**message).clone(), bot) {
+                        warn!("connector {}: a kept message was not taken: {}", kept.connection, e.message);
+                    }
+                }
+                What::Stranger(stranger) => {
+                    let (core, stranger) = (self.clone(), stranger.clone());
+                    tokio::spawn(async move {
+                        let chat = stranger.chat.clone();
+                        // Whoever came with an invite was not welcomed yet.
+                        if let Some(text) = core.stranger(&handle, stranger).await.reply {
+                            let mut cmd = relay_connector::SendText::default();
+                            (cmd.chat, cmd.text) = (chat, text);
+                            let _ = handle.call(Command::SendText(cmd)).await;
+                        }
+                    });
+                }
+                What::Answer(answer) => {
+                    let _ = self.answer(&handle, answer.clone());
+                }
+            }
+            true
+        });
+    }
+
+    /// An inbound message from a connector: checked, then taken by the bot of its chat, which
+    /// stores it and queues it for the chat's batch. Runs on the connection's event loop, so
+    /// messages join their batches in arrival order. `bot`: whose message it is, when that was
+    /// settled before the chat may have gone to another one.
     fn accept(
         self: &Arc<Self>,
         handle: &Arc<Handle>,
-        message: Inbound,
+        mut message: Inbound,
+        bot: Option<&str>,
     ) -> Result<InboundResult, ConnectorError> {
-        let channel = handle.config.channel.clone();
+        let channel = &handle.config.channel;
         if handle.allowed.contains(&message.sender) {
             self.remember_contact(
                 handle,
@@ -579,9 +707,12 @@ impl Core {
                 message.sender_username.as_deref(),
             );
         }
-        if message.group.is_some() {
+        let listed = handle.config.route.as_ref().is_some_and(|r| r.group(&message.chat).is_some());
+        let group = message.group.is_some() || listed;
+        if group {
             if !self.group_message_allowed(handle, &message) {
                 // Group chatter the bot does not take part in: nothing to forward, no error.
+                self.discard_media(handle, &message);
                 return Ok(InboundResult::default());
             }
         } else if !handle.allowed.iter().any(|a| a == &message.sender) {
@@ -589,24 +720,108 @@ impl Core {
             // the relay up.
             self.audit.write("inbound-refused", json!({"channel": channel}));
             warn!("refused a {channel} message from a sender that is not allowed");
+            self.discard_media(handle, &message);
             return Err(ConnectorError::invalid("sender is not allowed"));
         }
         if let Ok(mut s) = handle.state.write() {
             s.last_inbound = Some(relay_core::time::now_ms());
         }
-        let mut result = InboundResult::default();
-        result.accepted = true;
-        // A platform retry of a message this run already took: nothing to store again (storing
-        // it would leave a row that a later start replays as a new message).
-        if self.seen(&crate::forward::dedupe_key(&channel, &message)) {
-            return Ok(result);
+        let whose = bot.or_else(|| handle.answers_in(&message.chat, group));
+        let slot = match &handle.config.route {
+            None => self.bots.only(),
+            Some(_) => match whose.and_then(|id| self.bots.get(id)) {
+                Some(slot) => slot,
+                None => {
+                    debug!("connector {}: a message in a chat without a bot", handle.config.id);
+                    self.discard_media(handle, &message);
+                    return Ok(InboundResult::default());
+                }
+            },
+        };
+        let taken = match &slot.part {
+            Part::Running(bot) => {
+                let name = handle.name_for(&bot.config);
+                if self.central() {
+                    if bot.took(&name, &message) {
+                        self.discard_media(handle, &message);
+                    } else if let Some(path) = message.media.as_mut().and_then(|m| m.path.as_mut()) {
+                        *path = bot.adopt_file(&self.media_dir(&handle.config.id), path);
+                    }
+                }
+                bot.take(name, message.clone()).map_err(|e| e.to_string())
+            }
+            Part::Off(_) => Err("this bot is off".into()),
+        };
+        match taken {
+            Ok(()) => {
+                let mut result = InboundResult::default();
+                result.accepted = true;
+                Ok(result)
+            }
+            Err(e) => Err(self.not_taken(handle, &slot, &message, e)),
         }
-        let fresh =
-            self.store.buffer_add(&channel, &message).map_err(|e| ConnectorError::failed(e.to_string()))?;
-        if fresh {
-            self.start_processing(channel, message);
+    }
+
+    /// A message its bot could not keep. Telegram delivers it again later, which holds back
+    /// everything behind it: with other bots on the connection it is refused for good instead,
+    /// and the chat is told. WhatsApp does not deliver it again, so there the chat is always
+    /// told; so it is where the relay does not know what the platform does.
+    fn not_taken(
+        self: &Arc<Self>,
+        handle: &Arc<Handle>,
+        slot: &Arc<BotSlot>,
+        message: &Inbound,
+        error: String,
+    ) -> ConnectorError {
+        error!("connector {}: a message could not be kept: {error}", handle.config.id);
+        let others = handle.config.route.as_ref().is_some_and(|r| {
+            r.bots().iter().any(|id| {
+                *id != slot.id && self.bots.get(id).is_some_and(|s| matches!(s.part, Part::Running(_)))
+            })
+        });
+        let platform = handle.config.platform();
+        // A relay for one bot answers as it always did.
+        if !others && (handle.config.route.is_none() || platform == "telegram") {
+            return ConnectorError::failed(error);
         }
-        Ok(result)
+        let comes_again = !others && platform != "whatsapp";
+        if !comes_again {
+            self.discard_media(handle, message);
+        }
+        // WhatsApp connectors tell a private chat themselves when a message is not taken.
+        let tells = message.group.is_none() && platform == "whatsapp";
+        if !tells && slot.may_notify(&message.chat) {
+            let handle = handle.clone();
+            let mut cmd = relay_connector::SendText::default();
+            cmd.chat = message.chat.clone();
+            cmd.text =
+                format!("⚠️ {} cannot receive messages right now. Please send this again later.", slot.name);
+            tokio::spawn(async move {
+                if let Err(e) = handle.call(Command::SendText(cmd)).await {
+                    warn!("could not tell a chat that its bot is off: {e}");
+                }
+            });
+        }
+        if comes_again {
+            return ConnectorError::failed(error);
+        }
+        ConnectorError::invalid("the bot of this chat is not available")
+    }
+
+    /// Where a connection saves what it receives. With several bots that is a folder of its own,
+    /// and each file moves to the inbox of the bot that gets the message.
+    pub(crate) fn media_dir(&self, connection: &str) -> std::path::PathBuf {
+        if self.central() { self.config.inbox_dir.join(connection) } else { self.config.inbox_dir.clone() }
+    }
+
+    /// Removes the file of a message no bot gets (several bots only: a file for one bot is kept
+    /// as it always was).
+    fn discard_media(&self, handle: &Handle, message: &Inbound) {
+        let Some(path) = message.media.as_ref().and_then(|m| m.path.as_ref()) else { return };
+        let path = std::path::Path::new(path);
+        if self.central() && relay_core::mime::inside(&self.media_dir(&handle.config.id), path) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Whether a group message goes to the bot: groups are on, the group is allowed, the sender
@@ -616,10 +831,18 @@ impl Core {
         let name = message.group.as_ref().and_then(|g| g.name.clone());
         self.remember_group(handle, &message.chat, name);
         let policy = &handle.groups;
-        let ok = policy.mode != GroupMode::Off
+        let (mode, anyone) = match &handle.config.route {
+            None => (policy.mode, policy.anyone),
+            // The connector was given the widest rule of all groups; this group has its own.
+            Some(route) => match route.group(&message.chat).filter(|g| g.bot.is_some()) {
+                Some(g) => (g.mode, g.anyone),
+                None => (GroupMode::Off, false),
+            },
+        };
+        let ok = mode != GroupMode::Off
             && policy.allowed.iter().any(|g| g == &message.chat)
-            && (policy.anyone || handle.allowed.iter().any(|a| a == &message.sender))
-            && (policy.mode == GroupMode::All || message.mentioned);
+            && (anyone || handle.allowed.iter().any(|a| a == &message.sender))
+            && (mode == GroupMode::All || message.mentioned);
         if !ok {
             debug!("connector {}: a group message was not for the bot", handle.config.id);
         }
@@ -653,7 +876,7 @@ impl Core {
                 seen.insert(0, SeenGroup { id: id.to_string(), name, last_seen: now });
                 let mut nearby = 0;
                 seen.retain(|g| {
-                    if handle.groups.allowed.contains(&g.id) {
+                    if handle.knows_group(&g.id) {
                         return true;
                     }
                     nearby += 1;
@@ -668,95 +891,37 @@ impl Core {
         }
     }
 
-    /// Counts an attempt and processes a buffered message (or gives up on it).
-    pub(crate) fn start_processing(self: &Arc<Self>, channel: String, message: Inbound) {
-        let awaiting_webhook = self.config.webhook.url.is_none() && self.config.orca_bot_id.is_some();
-        let attempts = if awaiting_webhook {
-            let _ = self.store.buffer_reset_attempts(&channel, &message);
-            0
-        } else {
-            self.store.buffer_attempt(&channel, &message).unwrap_or(1)
-        };
-        if attempts > MAX_ATTEMPTS {
-            let core = self.clone();
-            tokio::spawn(async move { core.give_up(&channel, message).await });
-            return;
-        }
-        let done = self.process(&channel, message);
-        tokio::spawn(async move {
-            if let Err(e) = done.await {
-                warn!("forwarding failed: {e}");
-            }
-        });
-    }
-
-    /// A message that keeps failing (it crashed the relay before): dropped with a notice.
-    async fn give_up(&self, channel: &str, message: Inbound) {
-        let _ = self.store.buffer_done(channel, &message);
-        error!("gave up on a {channel} message after {MAX_ATTEMPTS} attempts");
-        self.audit.write(&format!("{channel}-gave-up"), json!({"attempts": MAX_ATTEMPTS}));
-        let text = format!(
-            "⚠️ {} could not process this message after {MAX_ATTEMPTS} attempts, so it was dropped. Please send it again.",
-            self.config.bot_name
-        );
-        self.tell(channel, &message.chat, &text, Some(message.id.clone())).await;
-    }
-
     /// Replays what a previous run left: buffered messages and the TypeScript relay's pending
     /// Telegram messages.
     pub fn replay(self: &Arc<Self>) {
-        if let (Some(convert), Some(handle)) = (&self.legacy_telegram, self.by_channel("telegram")) {
-            for (update_id, json) in self.store.legacy_telegram_pending().unwrap_or_default() {
+        if let (Some(convert), false) = (&self.legacy_telegram, self.central())
+            && let Some(bot) = self.bots.running().first()
+            && let Some(handle) = bot.connection("telegram")
+        {
+            for (update_id, json) in bot.store.legacy_telegram_pending().unwrap_or_default() {
                 if let Some(message) = convert(&json, &handle.allowed) {
-                    let _ = self.store.buffer_add("telegram", &message);
+                    let _ = bot.store.buffer_add("telegram", &message);
                 }
-                let _ = self.store.remove_legacy_telegram_pending(update_id);
+                let _ = bot.store.remove_legacy_telegram_pending(update_id);
             }
         }
-        let left = self.store.buffered().unwrap_or_default();
-        if !left.is_empty() {
-            warn!("replaying {} buffered message(s)", left.len());
-        }
-        for b in left {
-            if b.channel == crate::forward::TEST_BUFFER_CHANNEL {
-                self.replay_test(b.message);
-                continue;
-            }
-            if self.by_channel(&b.channel).is_none() {
-                warn!("kept a buffered {} message: that channel is not configured", b.channel);
-                continue;
-            }
-            self.start_processing(b.channel, b.message);
+        for bot in self.bots.running() {
+            bot.replay();
         }
     }
 
     /// Stop: flush every open batch (one short attempt each), then stop the connectors.
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        self.jobs.stop().await;
-        let open = self.debouncer.open_keys().await.len();
-        if open > 0 {
-            info!("shutdown: flushing {open} open batch(es)");
+        let bots = self.bots.running();
+        for bot in &bots {
+            bot.begin_stop();
         }
-        self.debouncer.flush_all().await;
+        self.jobs.stop().await;
+        futures_util::future::join_all(bots.iter().map(|b| b.flush())).await;
         // Every connector, started or not: one whose first start failed may still be retrying.
         self.stop_connectors().await;
-        if let Ok(mut slot) = self.events.lock() {
-            slot.take();
-        }
-        self.closed.notify_one();
-    }
-
-    /// Sends a short notice to the owner (best effort).
-    pub(crate) async fn tell(&self, channel: &str, chat: &str, text: &str, reply_to: Option<String>) {
-        let Some(handle) = self.by_channel(channel) else { return };
-        let mut cmd = relay_connector::SendText::default();
-        cmd.chat = chat.into();
-        cmd.text = text.into();
-        cmd.reply_to = reply_to.filter(|_| handle.caps().supports(relay_connector::Capability::Reply));
-        if let Err(e) = handle.call(Command::SendText(cmd)).await {
-            warn!("could not tell the owner: {e}");
-        }
+        self.events.close();
     }
 }
 
@@ -771,6 +936,8 @@ pub fn auto_leave(c: &ConnectorConfig) -> Option<std::time::Duration> {
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(10)
         .clamp(1, 7 * 24 * 60);
+    // A group whose entry cannot be read looks like one nobody allowed.
+    let on = on && !c.route.as_ref().is_some_and(|r| r.unclear);
     on.then(|| std::time::Duration::from_secs(minutes * 60))
 }
 
@@ -785,7 +952,7 @@ impl Core {
         let mut result = relay_connector::StrangerResult::default();
         if let Some(group) = &s.group {
             self.remember_group(handle, &s.chat, group.name.clone());
-            if handle.groups.allowed.contains(&s.chat) {
+            if handle.knows_group(&s.chat) {
                 return result;
             }
         }
@@ -799,7 +966,8 @@ impl Core {
             {
                 self.remember_contact(handle, &s.sender, s.sender_name.as_deref(), s.username.as_deref());
                 result.allowed = true;
-                result.reply = Some(format!("Welcome! You can now write to {}.", self.config.bot_name));
+                result.reply =
+                    Some(format!("Welcome! You can now write to {}.", self.name_on(&handle.config)));
                 return result;
             }
         }
@@ -979,7 +1147,7 @@ impl Core {
         tokio::spawn(async move {
             let waiting = |handle: &Handle| {
                 auto_leave(&handle.config).is_some()
-                    && !handle.groups.allowed.contains(&chat)
+                    && !handle.knows_group(&chat)
                     && handle
                         .requests
                         .lock()
@@ -1045,7 +1213,7 @@ impl Core {
             })
             .unwrap_or_default();
         for (chat, first) in pending {
-            if !handle.groups.allowed.iter().any(|g| g == &chat) {
+            if !handle.knows_group(&chat) {
                 self.arm_leave(handle, chat, first);
             }
         }

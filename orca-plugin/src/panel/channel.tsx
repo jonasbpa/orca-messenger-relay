@@ -2,20 +2,23 @@
 // The parts of a channel's page, whatever the connector: its state, login, people, requests,
 // invites and groups. What a connector's manifest says (names, hints) comes through `c.custom`.
 import type { ComponentChildren } from 'preact'
-import type { Connector, GroupMode, RelayInfo, RequestItem, SeenGroup } from '../protocol'
-import { ago, groupsSupported, health, problemText, shown, tabOf, titleOf } from './logic'
+import { useState } from 'preact/hooks'
+import type { GroupMode, GroupRoute, RelayShown, RequestItem, SeenGroup } from '../protocol'
+import {
+  ago, answering, groupsSupported, hasSeveral, health, keyOf, kindOf, listed, nameOf, problemText, shown, shownBot, shownRoutes, titleOf, type Connection
+} from './logic'
 import type { SavePart } from './store'
 import {
-  Button, Card, Disclosure, Field, Icon, IconButton, Mark, Note, Pill, QrCode, SavedMark, Segmented, Spinner, Switch, Tag, TextInput, useStore, type Badge
+  Button, Card, Disclosure, Field, Icon, IconButton, Mark, Note, Pill, QrCode, SavedMark, Segmented, Select, Spinner, Switch, Tag, TextInput, useStore, type Badge
 } from './ui'
 
-export function ConnectorHead({ relay, c, kind, badges }: { relay: RelayInfo; c: Connector; kind: string; badges?: Badge[] }) {
+export function ConnectorHead({ relay, c, kind, badges }: { relay: RelayShown; c: Connection; kind: string; badges?: Badge[] }) {
   const s = useStore()
   const hl = health(c)
   const locked = c.envManaged || !relay.editable
   return (
     <div class="conn-head">
-      <Mark channel={tabOf(c)} icon={c.custom?.icon} size={36} />
+      <Mark channel={kindOf(c)} icon={c.custom?.icon} size={36} />
       <div class="grow">
         <div class="conn-title">
           {titleOf(c)}
@@ -40,7 +43,7 @@ function CopyId({ id, label, value = id }: { id: string; label: string; value?: 
   )
 }
 
-export function People({ c, locked }: { c: Connector; locked: boolean }) {
+export function People({ c, locked }: { c: Connection; locked: boolean }) {
   const s = useStore()
   const d = s.draft(c)
   const { allowed } = shown(c, d)
@@ -126,7 +129,7 @@ const GROUP_MODES: { value: GroupMode; label: string }[] = [
   { value: 'all', label: 'Every message' }
 ]
 
-function groupChoices(c: Connector, ticked: string[]): SeenGroup[] {
+function groupChoices(c: Connection, ticked: string[]): SeenGroup[] {
   const seen = c.seenGroups ?? []
   const missing = [...c.groups.allowed, ...ticked]
     .filter((id, i, all) => all.indexOf(id) === i && !seen.some((g) => g.id === id))
@@ -135,7 +138,7 @@ function groupChoices(c: Connector, ticked: string[]): SeenGroup[] {
 }
 
 /** Pending requests of a channel: who is waiting (not ignored, the bot still in the group). */
-export function pending(c: Connector): RequestItem[] {
+export function pending(c: Connection): RequestItem[] {
   return (c.requests ?? []).filter((r) => !r.ignored && !r.left)
 }
 
@@ -146,7 +149,7 @@ function who(r: RequestItem): string {
 
 /** People and groups that wrote to the bot without being allowed. Their text is untrusted:
  *  shown as plain text only. */
-export function Requests({ c, locked }: { c: Connector; locked: boolean }) {
+export function Requests({ c, locked }: { c: Connection; locked: boolean }) {
   const s = useStore()
   const all = c.requests ?? []
   if (!c.strangersSupported && all.length === 0) return null
@@ -170,16 +173,7 @@ export function Requests({ c, locked }: { c: Connector; locked: boolean }) {
                     {r.count} {r.count === 1 ? 'message' : 'messages'} · first {ago(r.firstSeen, s.state.now)}
                   </span>
                 </span>
-                {locked ? null : (
-                  <span class="row">
-                    <Button icon="check" variant="primary" small busy={`allow:${r.id}`} onClick={() => s.allowRequest(c, r)}>
-                      Allow
-                    </Button>
-                    <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'ignore')}>
-                      Ignore
-                    </Button>
-                  </span>
-                )}
+                {locked ? null : <Answer c={c} r={r} />}
               </div>
             ))}
           </div>
@@ -211,11 +205,30 @@ export function Requests({ c, locked }: { c: Connector; locked: boolean }) {
   )
 }
 
+/** Allow or ignore. A group on a connection of several bots is allowed for one of them. */
+function Answer({ c, r }: { c: Connection; r: RequestItem }) {
+  const s = useStore()
+  const [bot, setBot] = useState<string | null>(null)
+  const chosen = bot ?? c.bot ?? ''
+  const pick = r.kind === 'group' && !!c.routes && (s.row(c.relay)?.bots.length ?? 0) > 1
+  return (
+    <span class="row answer">
+      {pick ? <BotSelect c={c} label={`Who answers in ${who(r)}`} value={chosen} onChange={setBot} /> : null}
+      <Button icon="check" variant="primary" small busy={`allow:${r.id}`} disabled={r.kind === 'group' && !!c.routes && !chosen} onClick={() => s.allowRequest(c, r, chosen)}>
+        Allow
+      </Button>
+      <Button small busy={`mark:${r.id}`} onClick={() => s.markRequest(c, r, 'ignore')}>
+        Ignore
+      </Button>
+    </span>
+  )
+}
+
 /** One-time invites: a link (Telegram, or WhatsApp once the number is known) or a code to send. */
-export function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
+export function InviteCard({ c, locked }: { c: Connection; locked: boolean }) {
   const s = useStore()
   if (!c.strangersSupported || locked) return null
-  const made = s.state.invites[c.id]
+  const made = s.state.invites[keyOf(c)]
   const open = c.invites ?? []
   const platform = c.platform ?? c.channel
   const telegram = platform === 'telegram'
@@ -270,10 +283,11 @@ export function InviteCard({ c, locked }: { c: Connector; locked: boolean }) {
   )
 }
 
-export function Groups({ c, locked }: { c: Connector; locked: boolean }) {
+export function Groups({ c, locked }: { c: Connection; locked: boolean }) {
   const s = useStore()
   const readsGroups = groupsSupported(c)
   if (!readsGroups && !c.leaveGroupsSupported) return null
+  if (c.routes) return <SharedGroups c={c} locked={locked} />
   const d = s.draft(c)
   const now = shown(c, d)
   const own = c.custom?.groupIds
@@ -360,15 +374,17 @@ export function Groups({ c, locked }: { c: Connector; locked: boolean }) {
   )
 }
 
-export function RemoveChannel({ c, locked }: { c: Connector; locked: boolean }) {
+export function RemoveChannel({ c, locked }: { c: Connection; locked: boolean }) {
   const s = useStore()
   if (locked) return null
+  const bots = c.routes ? answering(c).map((id) => nameOf(s.state.view!.bots, id)) : []
   return (
     <Disclosure icon="trash" title={`Remove ${titleOf(c)}`}>
       <p class="muted small">
-        {c.custom || tabOf(c) === 'whatsapp'
+        {c.custom || kindOf(c) === 'whatsapp'
           ? 'It stops and leaves the relay; the other channels stay. Its login stays on disk, so adding it again may not need a new one.'
           : 'The channel leaves the relay; you can add it again later.'}
+        {bots.length ? ` ${listed(bots)} ${bots.length > 1 ? 'stop' : 'stops'} answering there.` : ''}
       </p>
       <div class="row">
         <Button icon="trash" variant="danger" busy={`remove:${c.id}`} onClick={() => s.remove(c)}>
@@ -379,14 +395,14 @@ export function RemoveChannel({ c, locked }: { c: Connector; locked: boolean }) 
   )
 }
 
-export function Locks({ c, relay }: { c: Connector; relay: RelayInfo }) {
+export function Locks({ c, relay }: { c: Connection; relay: RelayShown }) {
   if (c.envManaged) return <Note tone="info">Set by RELAY_* variables on the relay's machine: change it there.</Note>
   if (!relay.editable) return <Note tone="info">Read only: {relay.readOnly ?? 'the relay cannot change its settings'}.</Note>
   return null
 }
 
 /** Why a connector does not run, in the relay's words. What the connector itself wrote is quoted. */
-export function Problem({ c, skip }: { c: Connector; skip?: string }) {
+export function Problem({ c, skip }: { c: Connection; skip?: string }) {
   const known = c.custom?.problem ?? c.problem
   if (known) {
     return (
@@ -408,24 +424,24 @@ export const Said = ({ text }: { text?: string | null }) =>
   ) : null
 
 /** The mark of what saves by itself in a card, next to what its header holds. */
-export function Saves({ c, part, children }: { c: Connector; part: SavePart; children?: ComponentChildren }) {
+export function Saves({ c, part, children }: { c: Connection; part: SavePart; children?: ComponentChildren }) {
   const s = useStore()
   return (
     <span class="card-extra">
-      <SavedMark state={s.state.saves[`${c.id}:${part}`] ?? 'idle'} />
+      <SavedMark state={s.state.saves[`${keyOf(c)}:${part}`] ?? 'idle'} />
       {children}
     </span>
   )
 }
 
 /** The QR code or code a connector waits with, and what to do with it. */
-export function Pairing({ c, steps }: { c: Connector; steps: (byCode: boolean) => ComponentChildren[] }) {
+export function Pairing({ c, steps }: { c: Connection; steps: (byCode: boolean) => ComponentChildren[] }) {
   const s = useStore()
   if (!c.enabled || c.state !== 'pairing') return null
-  const p = s.state.pairing[c.id]
+  const p = s.state.pairing[keyOf(c)]
   const byCode = p?.kind === 'code'
   return (
-    <Card title={tabOf(c) === 'whatsapp' ? 'Link the phone' : 'Log in'} icon="qr">
+    <Card title={kindOf(c) === 'whatsapp' ? 'Link the phone' : 'Log in'} icon="qr">
       <div class="pair">
         {p?.qr ? (
           <QrCode size={p.qr.size} path={p.qr.path} label="Login QR code" />
@@ -444,5 +460,194 @@ export function Pairing({ c, steps }: { c: Connector; steps: (byCode: boolean) =
         </ol>
       </div>
     </Card>
+  )
+}
+
+// --- Who answers ------------------------------------------------------------------------------
+
+/** The bots of a connection's relay to choose from, by name. */
+function BotSelect({ c, label, value, nobody, onChange, disabled }: {
+  c: Connection; label: string; value: string; nobody?: string; onChange: (bot: string) => void; disabled?: boolean
+}) {
+  const s = useStore()
+  const { bots } = s.state.view!
+  const options = (s.row(c.relay)?.bots ?? []).map((id) => ({ value: id, label: nameOf(bots, id), detail: bots.find((b) => b.id === id)?.unlisted ? 'not in Orca' : undefined }))
+  return (
+    <Select label={label} value={value} placeholder="Pick a bot" disabled={disabled} onChange={onChange}
+      options={[...options, ...(nobody ? [{ value: '', label: nobody }] : [])]} />
+  )
+}
+
+const severalOn = (s: ReturnType<typeof useStore>, c: Connection) =>
+  s.state.several[keyOf(c)] === true || hasSeveral(shownBot(c, s.draft(c)), shownRoutes(c, s.draft(c)))
+
+/** Which bot has this connection, or its private chats. Not shown while there is only one bot. */
+export function WhoAnswers({ c, locked }: { c: Connection; locked: boolean }) {
+  const s = useStore()
+  const { bots } = s.state.view!
+  if (bots.length < 2 && (!c.routes || c.bot === bots[0]?.id)) return null
+  if (!c.routes) {
+    const name = nameOf(bots, c.relay)
+    return (
+      <Card title="Who answers" icon="bot">
+        <strong>{name}</strong>
+        <p class="muted small">This connection is in the relay of {name} alone. To let other bots answer here, move {name} to the shared relay first.</p>
+        {s.row(c.relay)?.link.kind === 'local' ? (
+          <button type="button" class="link-like" onClick={() => s.openRelay(c.relay)}>Relay <Icon name="chevron" size={14} /></button>
+        ) : null}
+      </Card>
+    )
+  }
+  const several = severalOn(s, c)
+  const bot = shownBot(c, s.draft(c)) ?? ''
+  const canSplit = groupsSupported(c) && (s.row(c.relay)?.bots.length ?? 0) > 1
+  return (
+    <Card title="Who answers" icon="bot" extra={<Saves c={c} part="bots" />}>
+      <div class="stack">
+        {canSplit || several ? (
+          <Segmented label="How many bots answer" disabled={locked} value={several ? 'several' : 'one'}
+            options={[{ value: 'one', label: 'One bot' }, { value: 'several', label: 'Several bots' }]}
+            onChange={(x) => (x === 'one' ? s.oneBot(c) : s.set({ several: { ...s.state.several, [keyOf(c)]: true } }))} />
+        ) : null}
+        {several ? (
+          <Field label="Private chats" hint="Each group has its own bot below.">
+            <BotSelect c={c} label="Private chats" value={bot} nobody="Nobody" disabled={locked} onChange={(b) => void s.setBot(c, b, false)} />
+          </Field>
+        ) : (
+          <BotSelect c={c} label="Bot that answers" value={bot} nobody="No bot" disabled={locked} onChange={(b) => void s.setBot(c, b, true)} />
+        )}
+        {bot || several ? null : <Note tone="info">No bot answers here: messages are not taken, and nothing is kept.</Note>}
+      </div>
+    </Card>
+  )
+}
+
+const READS: { value: GroupRoute['read']; label: string }[] = [
+  { value: 'mentions', label: 'When mentioned' },
+  { value: 'all', label: 'Every message' }
+]
+
+/** The groups of a connection in a relay for several bots: ticked for its one bot, or each with its own. */
+function SharedGroups({ c, locked }: { c: Connection; locked: boolean }) {
+  const s = useStore()
+  const d = s.draft(c)
+  const several = severalOn(s, c)
+  const bot = shownBot(c, d)
+  const routes = shownRoutes(c, d)
+  const [next, setNext] = useState<GroupRoute['read']>('mentions')
+  const own = c.custom?.groupIds
+  const names = new Map((c.seenGroups ?? []).map((g) => [g.id, g.name]))
+  const ids = [...new Set([...(c.seenGroups ?? []).map((g) => g.id), ...routes.map((r) => r.id)])]
+  const live = routes.filter((r) => r.bot !== null && !r.closed)
+  const reads = [...new Set(live.map((r) => r.read))]
+  const read = reads.length === 1 ? reads[0] : reads.length ? '' : next
+  const setRead = (value: GroupRoute['read']) => {
+    setNext(value)
+    if (live.length) void s.setRoutes(c, live.map((r) => r.id), { read: value })
+  }
+  const busy = locked || !!s.state.busy
+  const readsGroups = groupsSupported(c)
+  return (
+    <Card title="Groups" icon="group" extra={<Saves c={c} part="groups" />}>
+      <div class="stack">
+        {readsGroups && !several ? (
+          <Field label="What the bot reads in the groups ticked below">
+            <Select label="What the bot reads in groups" value={read} options={READS} placeholder="Different per group" disabled={busy} onChange={setRead} />
+          </Field>
+        ) : null}
+        {!readsGroups ? <p class="muted small">This connector does not read groups.</p> : ids.length === 0 ? (
+          <Note tone="info">Add the bot to a group and send a message there: the group shows up here.</Note>
+        ) : (
+          <div class="list">
+            {ids.map((id) => {
+              const r = routes.find((x) => x.id === id)
+              const name = names.get(id)
+              const title = name ?? `Group ID ${id}`
+              return (
+                <div key={id} class={`list-row ${several ? 'route' : 'check-row'}`} title={`Group ID ${id}`}>
+                  {several || r?.closed ? <Icon name="group" size={16} /> : (
+                    <label class="row">
+                      <input type="checkbox" aria-label={title} checked={r?.bot != null} disabled={busy || !bot}
+                        onChange={(e) => void s.setRoutes(c, [id], e.currentTarget.checked ? { bot: bot ?? '', read: read || 'mentions' } : { remove: true })} />
+                      <Icon name="group" size={16} />
+                    </label>
+                  )}
+                  <span class="grow">
+                    {name ? <strong>{name}</strong> : null}
+                    <CopyId id={id} label="Group ID" value={`ID ${id}`} />
+                    {name ? null : <span class="muted small">Title appears after the bot sees a message.</span>}
+                  </span>
+                  {r?.closed ? (
+                    <div class="closed">
+                      <Note tone="danger">
+                        Closed: its entry in relay.toml has a mistake, so no bot answers here. Set it again to write the entry anew.
+                        <div class="row note-action">
+                          <Button small disabled={busy || !(r.bot ?? bot)} onClick={() => s.setRoutes(c, [id], { bot: r.bot ?? bot ?? '' })}>Set it again</Button>
+                        </div>
+                      </Note>
+                    </div>
+                  ) : several ? (
+                    <div class="route-picks">
+                      {r?.bot ? <Select label={`What the bot reads in ${title}`} value={r.read} options={READS} disabled={busy} onChange={(value) => void s.setRoutes(c, [id], { read: value })} /> : null}
+                      <BotSelect c={c} label={`Who answers in ${title}`} value={r?.bot ?? ''} nobody="Nobody" disabled={busy} onChange={(b) => void s.setRoutes(c, [id], { bot: b })} />
+                    </div>
+                  ) : null}
+                </div>
+              )
+            })}
+          </div>
+        )}
+        {locked || !readsGroups || !bot ? null : (
+          <Field label={own?.label ?? 'Add a group by ID'} hint={own?.hint} error={d.groupError}>
+            <div class="input-row">
+              <TextInput value={d.groupInput} onInput={(x) => s.type(c, { groupInput: x, groupError: null })} label="Group ID"
+                placeholder={own ? own.placeholder : kindOf(c) === 'telegram' ? '-1001234567890' : kindOf(c) === 'whatsapp' ? '120363000000000000@g.us' : undefined}
+                onEnter={() => s.addGroup(c)} mono />
+              <Button icon="plus" disabled={!d.groupInput.trim()} onClick={() => s.addGroup(c)}>Add</Button>
+            </div>
+          </Field>
+        )}
+        {readsGroups && live.length ? (
+          <Switch label={several ? 'Anyone in these groups may talk to their bot' : 'Anyone in these groups may talk to the bot'} checked={live.every((r) => r.senders === 'anyone')} disabled={busy}
+            onChange={(on) => void s.setRoutes(c, live.map((r) => r.id), { senders: on ? 'anyone' : 'allowed' })} />
+        ) : null}
+        {c.leaveGroupsSupported ? (
+          <Switch label={`Leave groups you have not allowed after ${c.autoLeaveMinutes ?? 10} minutes`} checked={c.autoLeaveMinutes != null} disabled={locked}
+            onChange={(on) => s.setAutoLeave(c, on)} />
+        ) : null}
+        {kindOf(c) === 'telegram' ? (
+          <Note tone="info">
+            In @BotFather, <code>/setjoingroups</code> stops others from adding the bot to groups. To read every message, turn privacy mode off with <code>/setprivacy</code>.
+          </Note>
+        ) : null}
+      </div>
+    </Card>
+  )
+}
+
+/** Back to one bot: the groups that change hands, before they do. */
+export function ConfirmOneBot() {
+  const s = useStore()
+  const asked = s.state.confirmOne
+  const c = asked && s.connector(asked.key)
+  if (!asked || !c) return null
+  const { bots } = s.state.view!
+  const to = asked.bot ? nameOf(bots, asked.bot) : 'nobody'
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="one-title">
+        <h2 id="one-title">One bot for {titleOf(c)}?</h2>
+        <p>These groups go to {to}, who starts there with an empty history:</p>
+        <ul class="list-plain">
+          {asked.groups.map((g) => (
+            <li key={g.id} title={`Group ID ${g.id}`}>{c.seenGroups?.find((x) => x.id === g.id)?.name ?? `Group ID ${g.id}`}, until now {nameOf(bots, g.from)}</li>
+          ))}
+        </ul>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmOne: null })}>Cancel</Button>
+          <Button variant="primary" onClick={() => s.takeOver()}>Give them to {to}</Button>
+        </div>
+      </div>
+    </div>
   )
 }

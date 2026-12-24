@@ -3,7 +3,7 @@
 // webhook itself, from the prompt the owner pastes into its chat (see inbox.ts).
 import type { WebhookHook, WebhookInfo } from './protocol'
 import { pathsOf, type Sys } from './system'
-import { isTable, parseToml } from './toml'
+import { isNumber, isTable, parseToml } from './toml'
 
 /**
  * The worker's own runtime variables: a CLI started with them runs as that runtime (Node or Bun)
@@ -124,13 +124,17 @@ function deletableAutomation(hook: Record<string, unknown>, botId: string): stri
     : undefined
 }
 
-/** The public ID in a webhook URL Orca copied (/hooks/<public hook ID>/<private key>), as the relay reads it. */
-function orcaHookId(address: string): string | null {
+/**
+ * The public ID in the URL of an Orca webhook, as Orca itself reads it: the part after `hooks` at the
+ * end of the path, with the private key behind it, or without when the key goes in a header. Its
+ * service gives the address, so the host is not for us to know. The relay has the same rule
+ * (`manage.rs`), and an ID counts only once Orca says that it is a webhook of this bot.
+ */
+export function orcaHookId(address: string): string | null {
   try {
-    const url = new URL(address)
-    const [root, hooks, id, key, ...more] = url.pathname.split('/')
-    return url.protocol === 'https:' && url.hostname === 'connector.orca.dev' && !url.port && !url.username && !url.password &&
-      root === '' && hooks === 'hooks' && /^wh_[A-Za-z0-9]{16}$/.test(id) && key && !more.length ? id : null
+    const parts = new URL(address.trim()).pathname.split('/').filter(Boolean)
+    const id = parts.at(-3) === 'hooks' ? parts.at(-2) : parts.at(-2) === 'hooks' ? parts.at(-1) : undefined
+    return id && /^wh_[A-Za-z0-9]{16}$/.test(id) ? id : null
   } catch {
     return null
   }
@@ -147,6 +151,8 @@ export function botNameOfConfig(toml: string): string | null {
 }
 
 export type BoundWebhook = { configured: boolean; orcaHookId?: string | null }
+/** One webhook a relay delivers to; `bot` names whose it is in a relay for several. */
+export type UsedWebhook = BoundWebhook & { bot?: string; id?: string }
 
 /** Whether this is a settings file of another format than `relay.toml` has today, such as one for
  *  several bots: where that keeps a webhook is not known here. */
@@ -174,6 +180,30 @@ export function webhookOfConfig(toml: string): BoundWebhook | null {
     const url = webhook?.url
     if (url === undefined) return { configured: false, orcaHookId: null }
     return typeof url === 'string' ? { configured: true, orcaHookId: orcaHookId(url) } : null
+  } catch {
+    return null
+  }
+}
+
+/** Every webhook a settings file names, one for each bot of a file for several; null: it cannot be
+ *  read, or something in it is not as it should be. */
+export function webhooksOfConfig(toml: string): UsedWebhook[] | null {
+  if (!unknownFormat(toml)) {
+    const hook = webhookOfConfig(toml)
+    return hook && [hook]
+  }
+  try {
+    const { version, bot = [] } = parseToml(toml)
+    if (!isNumber(version, 2) || !Array.isArray(bot)) return null
+    const hooks = bot.map((b): UsedWebhook | null => {
+      if (!isTable(b)) return null
+      const { webhook } = b
+      const url = isTable(webhook) ? webhook.url : undefined
+      if ((webhook !== undefined && !isTable(webhook)) || (url !== undefined && typeof url !== 'string')) return null
+      const name = typeof b.name === 'string' ? b.name : typeof b.id === 'string' ? b.id : undefined
+      return { configured: url !== undefined, orcaHookId: url === undefined ? null : orcaHookId(url), ...(name ? { bot: name } : {}), ...(typeof b.id === 'string' ? { id: b.id } : {}) }
+    })
+    return hooks.every((h) => h !== null) ? hooks as UsedWebhook[] : null
   } catch {
     return null
   }

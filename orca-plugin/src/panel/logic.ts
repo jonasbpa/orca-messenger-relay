@@ -1,22 +1,36 @@
 // What the panel decides without the DOM or the worker: which connectors belong to which tab,
 // input checks, and what a pasted text is. Unit-tested in panel-logic.test.ts.
-import type { Connector, ConnectorEdit, ConnectorSetting, GroupMode, IdField, Preset, RelayInfo, Review, TranscriptionInfo, View } from '../protocol'
+import type { BotRow, Connector, ConnectorEdit, ConnectorSetting, GroupMode, GroupRoute, IdField, Preset, RelayShown, Review, RouteEdit, TranscriptionInfo, View } from '../protocol'
 
-export type TabId = 'home' | 'telegram' | 'whatsapp' | 'custom' | 'service' | 'settings'
+export type TabId = 'connections' | 'bots' | 'relay'
 export const TABS: { id: TabId; label: string }[] = [
-  { id: 'home', label: 'Home' },
-  { id: 'whatsapp', label: 'WhatsApp' },
-  { id: 'telegram', label: 'Telegram' },
-  { id: 'custom', label: 'Custom' },
-  { id: 'service', label: 'Service' },
-  { id: 'settings', label: 'Settings' }
+  { id: 'connections', label: 'Connections' },
+  { id: 'bots', label: 'Bots' },
+  { id: 'relay', label: 'Relay' }
 ]
 
-export type Linked = Extract<View, { focus: 'bot'; link: { url: string } }>
-export type Unlinked = Extract<View, { focus: 'bot'; link: null }>
+/** A connector and the relay it is in: two relays can each have one with the same ID. */
+export type Connection = Connector & { relay: string }
 
-/** The tab a connector lives on: the built-in presets by channel, the rest under Custom. */
-export function tabOf(c: Connector): TabId {
+/** What tells a connection from every other in the panel. */
+export const keyOf = (c: Pick<Connection, 'relay' | 'id'>) => `${c.relay}/${c.id}`
+
+export const connectionsOf = (view: View | null): Connection[] =>
+  (view?.relays ?? []).flatMap((row) => (row.relay?.connectors ?? []).map((c) => ({ ...c, relay: row.key })))
+
+/** `Nova`, `Nova and Juno`, `Nova, Juno and Atlas`. */
+export const listed = (names: readonly string[]) =>
+  names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
+
+/** The bots that answer anywhere on a connection, by ID. */
+export const answering = (c: Connector): string[] =>
+  [...new Set([c.bot, ...(c.routes ?? []).filter((r) => !r.closed).map((r) => r.bot)].filter((id): id is string => !!id))]
+
+/** The kinds of connection the panel has a page for. */
+export type Kind = 'telegram' | 'whatsapp' | 'custom'
+
+/** The built-in presets by channel, the rest is the owner's own. */
+export function kindOf(c: Connector): Kind {
   if (c.preset === 'telegram') return 'telegram'
   if (c.preset === 'whatsmeow' || c.preset === 'whatsapp-rust') return 'whatsapp'
   return 'custom'
@@ -25,12 +39,8 @@ export function tabOf(c: Connector): TabId {
 /** What the owner calls a connector: its own name, the product's, or (added by hand) its ID. */
 export function titleOf(c: Connector): string {
   if (c.preset === 'telegram') return 'Telegram'
-  if (tabOf(c) === 'whatsapp') return 'WhatsApp'
+  if (kindOf(c) === 'whatsapp') return 'WhatsApp'
   return c.name || c.id
-}
-
-export function connectorsOn(relay: RelayInfo | null, tab: TabId): Connector[] {
-  return (relay?.connectors ?? []).filter((c) => tabOf(c) === tab)
 }
 
 /** Health of one connector, for a dot and a short label. */
@@ -38,6 +48,7 @@ export type Health = { tone: 'ok' | 'warn' | 'bad' | 'off'; label: string }
 
 export function health(c: Connector): Health {
   if (!c.enabled) return { tone: 'off', label: 'Off' }
+  if (c.held) return { tone: 'warn', label: 'Held' }
   if (c.custom?.problem || c.problem?.code === 'needsReview') return { tone: 'bad', label: 'Needs review' }
   if (c.problem?.code === 'settings') return { tone: 'warn', label: 'Not set up yet' }
   switch (c.state) {
@@ -64,14 +75,6 @@ export function problemText(c: Connector): string {
   const prefix = `connector ${c.id}:`
   const text = detail.toLowerCase().startsWith(prefix.toLowerCase()) ? detail.slice(prefix.length).trim() : detail
   return text || health(c).label
-}
-
-/** The worst health of a tab's connectors, or null when it has none. */
-export function tabHealth(relay: RelayInfo | null, tab: TabId): Health | null {
-  const list = connectorsOn(relay, tab)
-  if (list.length === 0) return null
-  const order: Health['tone'][] = ['bad', 'warn', 'ok', 'off']
-  return list.map(health).sort((a, b) => order.indexOf(a.tone) - order.indexOf(b.tone))[0]
 }
 
 /** The preset's usual id, or a free variant when a connector already has it. */
@@ -226,6 +229,9 @@ export type Draft = {
   groups: Record<string, boolean>
   groupMode?: GroupMode
   anyone?: boolean
+  /** In a relay for several bots: who has the private chats, and each group that changes. */
+  bot?: string
+  routes?: Record<string, Omit<RouteEdit, 'id'>>
   personInput: string
   personError: string | null
   groupInput: string
@@ -249,11 +255,61 @@ export function shown(c: Connector, d: Draft): { allowed: string[]; groups: stri
   }
 }
 
+/** The groups of a connection for several bots, with the changes on top. */
+export function shownRoutes(c: Connector, d: Draft): GroupRoute[] {
+  const edits = d.routes ?? {}
+  const kept = (c.routes ?? []).filter((r) => !edits[r.id]?.remove).map((r) => routed(r, edits[r.id]))
+  const added = Object.keys(edits).filter((id) => !edits[id].remove && !c.routes?.some((r) => r.id === id))
+    .map((id) => routed({ id, bot: d.bot ?? c.bot ?? null, read: 'mentions', senders: 'allowed' }, edits[id]))
+  return [...kept, ...added]
+}
+
+const routed = (r: GroupRoute, edit: Omit<RouteEdit, 'id'> | undefined): GroupRoute => ({
+  ...r, read: edit?.read ?? r.read, senders: edit?.senders ?? r.senders, bot: edit?.bot === undefined ? r.bot : edit.bot || null
+})
+
+export const shownBot = (c: Connector, d: Draft): string | null => (d.bot === undefined ? c.bot ?? null : d.bot || null)
+
+/** Whether groups of this connection have another bot than its private chats. */
+export const hasSeveral = (bot: string | null, routes: GroupRoute[]) => routes.some((r) => r.bot !== null && r.bot !== bot)
+
+/** The bots that answer on a connection, private chats first. */
+export function answeringBots(c: Connector, relayBots: readonly string[]): string[] {
+  if (!c.routes) return [...relayBots]
+  return [...new Set([c.bot, ...c.routes.map((r) => r.bot)].filter((id): id is string => !!id))]
+}
+
+export const nameOf = (bots: readonly BotRow[], id: string) => bots.find((b) => b.id === id)?.name ?? id
+
+/** What a save of the groups still has to send, one entry per group. */
+function routeEdits(c: Connector, d: Draft): RouteEdit[] {
+  return Object.entries(d.routes ?? {}).flatMap(([id, edit]) => {
+    const now = c.routes?.find((r) => r.id === id)
+    if (edit.remove) return now ? [{ id, remove: true }] : []
+    // An entry with a mistake is written anew, whatever it seems to say.
+    if (!now || now.closed) return [{ id, ...edit }]
+    const left: RouteEdit = { id }
+    if (edit.bot !== undefined && edit.bot !== (now.bot ?? '')) left.bot = edit.bot
+    if (edit.read !== undefined && edit.read !== now.read) left.read = edit.read
+    if (edit.senders !== undefined && edit.senders !== now.senders) left.senders = edit.senders
+    return Object.keys(left).length > 1 ? [left] : []
+  })
+}
+
 /** The fields a save sends: only what differs from the connector. */
-export function changes(c: Connector, d: Draft): Omit<ConnectorEdit, 'botId' | 'id'> {
+export function changes(c: Connector, d: Draft): Omit<ConnectorEdit, 'relay' | 'seen' | 'id'> {
   const picked = (marks: Record<string, boolean>, list: readonly string[], add: boolean) =>
     Object.keys(marks).filter((x) => marks[x] === add && list.includes(x) !== add)
   const some = (key: string, list: string[]) => (list.length ? { [key]: list } : {})
+  if (c.routes) {
+    const routes = routeEdits(c, d)
+    return {
+      ...some('addAllowed', picked(d.people, c.allowed, true)),
+      ...some('removeAllowed', picked(d.people, c.allowed, false)),
+      ...(d.bot !== undefined && d.bot !== (c.bot ?? '') ? { bot: d.bot } : {}),
+      ...(routes.length ? { routes } : {})
+    }
+  }
   const groups = groupsSupported(c)
   return {
     ...some('addAllowed', picked(d.people, c.allowed, true)),
@@ -267,7 +323,8 @@ export function changes(c: Connector, d: Draft): Omit<ConnectorEdit, 'botId' | '
 
 /** Whether a draft holds any change, sent or not; typed text is none. */
 export function hasChanges(d: Draft): boolean {
-  return Object.keys(d.people).length > 0 || Object.keys(d.groups).length > 0 || d.groupMode !== undefined || d.anyone !== undefined
+  return Object.keys(d.people).length > 0 || Object.keys(d.groups).length > 0 || d.groupMode !== undefined || d.anyone !== undefined ||
+    d.bot !== undefined || Object.keys(d.routes ?? {}).length > 0
 }
 
 /** The draft without what `sent` already carried, unless the owner changed it again since. */
@@ -279,7 +336,9 @@ export function without(d: Draft, sent: Draft): Draft {
     people: left(d.people, sent.people),
     groups: left(d.groups, sent.groups),
     groupMode: d.groupMode === sent.groupMode ? undefined : d.groupMode,
-    anyone: d.anyone === sent.anyone ? undefined : d.anyone
+    anyone: d.anyone === sent.anyone ? undefined : d.anyone,
+    bot: d.bot === sent.bot ? undefined : d.bot,
+    routes: Object.fromEntries(Object.entries(d.routes ?? {}).filter(([id, edit]) => JSON.stringify(sent.routes?.[id]) !== JSON.stringify(edit)))
   }
 }
 
@@ -300,25 +359,8 @@ export function ago(at: number, now: number): string {
   return `${Math.round(hrs / 24)} d ago`
 }
 
-/** The tab of the first channel set up, WhatsApp when there is none. */
-function firstChannelTab(channels: Connector[]): TabId {
-  return channels.length ? tabOf(channels[0]) : 'whatsapp'
-}
-
-/** The setup steps Home lists until each is done. */
-export function checklist(v: Linked): { id: string; label: string; done: boolean; tab: TabId }[] {
-  const relay = v.relay
-  const channels = relay?.connectors.filter((c) => c.enabled) ?? []
-  return [
-    { id: 'relay', label: 'Relay running', done: !!relay, tab: 'service' },
-    { id: 'webhook', label: 'Webhook connected (required)', done: !!relay?.webhook.configured, tab: 'settings' },
-    { id: 'channel', label: 'A channel connected', done: channels.some((c) => c.state === 'connected'), tab: firstChannelTab(channels) },
-    { id: 'people', label: 'Someone allowed to talk', done: channels.some((c) => c.allowed.length > 0), tab: firstChannelTab(channels) }
-  ]
-}
-
 /** A relay that says it is not an official release program (older relays say nothing). */
-export function localBuild(relay: RelayInfo | null | undefined): { title: string; path: string | null } | null {
+export function localBuild(relay: Pick<RelayShown, 'build'> | null | undefined): { title: string; path: string | null } | null {
   if (relay?.build?.official !== false) return null
   const path = relay.build.executable ?? null
   return { title: `Local build, not an official release${path ? `: ${path}` : ''}`, path }
@@ -338,7 +380,7 @@ export function toolStatus(t: TranscriptionInfo, kind: 'ffmpeg' | 'whisper'): { 
 
 /** The saved URL never comes back from the relay: only its public hook ID, so the rest is masked. */
 export function maskedWebhookUrl(orcaHookId: string | null | undefined): string {
-  return orcaHookId ? `https://connector.orca.dev/hooks/${orcaHookId}/••••••••` : '••••••••••••••••'
+  return orcaHookId ? `…/hooks/${orcaHookId}/••••••••` : '••••••••••••••••'
 }
 
 /** Languages Whisper transcribes well, by their Whisper code. */

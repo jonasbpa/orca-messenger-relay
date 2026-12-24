@@ -191,13 +191,16 @@ pub fn same_address(a: &str, b: &str) -> bool {
     origin(a).is_some_and(|a| Some(a) == origin(b))
 }
 
-/// The running relay of a bot, by its Orca bot id or its name (case-insensitive).
+/// The running relay of a bot, by its Orca bot id or its name (case-insensitive). A name that
+/// two bots have finds neither: it would be a guess whose chats to write in.
 pub fn relay_of_bot<'a>(found: &'a [crate::mcp::Found], bot: &str) -> Option<&'a crate::mcp::Found> {
     let bot = bot.trim();
-    found
-        .iter()
-        .find(|f| f.orca_bot_id.as_deref() == Some(bot))
-        .or_else(|| found.iter().find(|f| f.bot_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(bot))))
+    found.iter().find(|f| f.orca_bot_id.as_deref() == Some(bot)).or_else(|| {
+        let mut named =
+            found.iter().filter(|f| f.bot_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(bot)));
+        let first = named.next()?;
+        named.all(|f| f.orca_bot_id == first.orca_bot_id).then_some(first)
+    })
 }
 
 impl Api {
@@ -206,11 +209,28 @@ impl Api {
     /// whose `bot.json` is in the current folder; then `./relay.toml` or the user's relay.toml.
     /// A relay.toml's token only goes to the address that relay.toml listens on.
     pub async fn resolve(global: &Global, args: &ApiArgs) -> anyhow::Result<Self> {
+        Self::resolve_as(global, args, false).await
+    }
+
+    /// [`Api::resolve`] for a command of the owner, about the relay and not one bot: in a relay
+    /// for several bots it uses the owner's key.
+    pub async fn resolve_owner(global: &Global, args: &ApiArgs) -> anyhow::Result<Self> {
+        Self::resolve_as(global, args, true).await
+    }
+
+    async fn resolve_as(global: &Global, args: &ApiArgs, owner: bool) -> anyhow::Result<Self> {
         // No redirects: a redirect could carry the bearer token to another origin.
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
         let local_http =
             || reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build();
-        let found = setup::discovery_dir().map(|d| crate::mcp::instances(&d)).unwrap_or_default();
+        let dir = setup::discovery_dir();
+        let found = dir.as_deref().map(crate::mcp::instances).unwrap_or_default();
+        let shared = dir.as_deref().and_then(crate::mcp::shared);
+        // The token for a relay found: the bot's, or the owner's for the owner's commands.
+        let token_of = |f: &crate::mcp::Found| match &shared {
+            Some(s) if owner && s.owner.url == f.url && s.owner.boot_id == f.boot_id => s.owner.token.clone(),
+            _ => f.token.clone(),
+        };
         let given_url = args.api_url.as_deref().map(|u| u.trim_end_matches('/').to_string());
         let flag = |what: &str| format!("the token given with --token or RELAY_API_TOKEN{what}");
 
@@ -227,7 +247,7 @@ impl Api {
             }
             let (token, source) = match &args.token {
                 Some(t) => (Some(t.clone()), flag("")),
-                None => (Some(f.token.clone()), format!("the discovery file of bot \"{bot}\"")),
+                None => (Some(token_of(f)), format!("the discovery file of bot \"{bot}\"")),
             };
             let http = local_http()?;
             if args.token.is_none() && !crate::mcp::verify_instance(&http, f).await {
@@ -236,8 +256,18 @@ impl Api {
             return Ok(Self { base: f.url.clone(), token, source, from_config: false, http });
         }
 
+        // Which bot a call is for is never a guess.
+        let one_of = |url: &str| -> anyhow::Result<Option<&crate::mcp::Found>> {
+            let mut there = found.iter().filter(|f| same_address(&f.url, url));
+            let first = there.next();
+            let several = there.any(|f| shared.as_ref().is_some_and(|s| s.bots.contains(f)));
+            if several && !owner {
+                anyhow::bail!("the relay at {url} serves several bots: add --bot <bot name or id>");
+            }
+            Ok(first)
+        };
         if let (Some(url), None) = (&given_url, &args.token)
-            && let Some(f) = found.iter().find(|f| same_address(&f.url, url))
+            && let Some(f) = one_of(url)?
         {
             let source = format!("the discovery file of the relay at {}", f.url);
             let http = local_http()?;
@@ -246,7 +276,7 @@ impl Api {
             }
             return Ok(Self {
                 base: f.url.clone(),
-                token: Some(f.token.clone()),
+                token: Some(token_of(f)),
                 source,
                 from_config: false,
                 http,
@@ -265,7 +295,7 @@ impl Api {
                 }
                 return Ok(Self {
                     base: f.url.clone(),
-                    token: Some(f.token.clone()),
+                    token: Some(token_of(f)),
                     source,
                     from_config: false,
                     http,
@@ -274,6 +304,7 @@ impl Api {
         }
 
         let local = setup::load(global).ok();
+        let local_file = local.as_ref().and_then(|l| l.file.clone());
         let listen = local.as_ref().map(|l| {
             let scheme = if l.config.api.tls_cert.is_some() { "https" } else { "http" };
             format!("{scheme}://{}", l.config.api.listen)
@@ -294,6 +325,26 @@ impl Api {
             }
             _ => (None, "no token: no relay.toml found".to_string(), false),
         };
+        // A relay for several bots keeps no bot's token in relay.toml's [api]. Without a file near,
+        // the owner means the one relay of this computer.
+        let nothing_said = args.token.is_none() && given_url.is_none();
+        if let Some(s) = shared.as_ref().filter(|_| args.token.is_none()) {
+            let same = same_address(&s.owner.url, &base) || (nothing_said && owner && local_file.is_none());
+            let f = if owner { Some(&s.owner) } else { one_of(&base)?.filter(|f| s.bots.contains(f)) };
+            if let Some(f) = f.filter(|_| same) {
+                let http = local_http()?;
+                if !crate::mcp::verify_instance(&http, f).await {
+                    anyhow::bail!("the relay's discovery file does not match the running process");
+                }
+                return Ok(Self {
+                    base: f.url.clone(),
+                    token: Some(f.token.clone()),
+                    source: "the discovery file of this computer's relay".into(),
+                    from_config: false,
+                    http,
+                });
+            }
+        }
         let http = if from_config { local_http()? } else { http };
         Ok(Self { base, token, source, from_config, http })
     }
@@ -332,6 +383,13 @@ impl Api {
 
     pub async fn post(&self, path: &str, body: &Value) -> anyhow::Result<(u16, Value)> {
         let res = self.auth(self.http.post(format!("{}{path}", self.base)).json(body)).send().await?;
+        let status = res.status().as_u16();
+        self.explain(status);
+        Ok((status, res.json().await.unwrap_or(Value::Null)))
+    }
+
+    pub async fn delete(&self, path: &str) -> anyhow::Result<(u16, Value)> {
+        let res = self.auth(self.http.delete(format!("{}{path}", self.base))).send().await?;
         let status = res.status().as_u16();
         self.explain(status);
         Ok((status, res.json().await.unwrap_or(Value::Null)))
@@ -577,7 +635,7 @@ pub async fn fetch(global: &Global, a: FetchArgs) -> anyhow::Result<bool> {
 }
 
 pub async fn health(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
-    let api = Api::resolve(global, &a).await?;
+    let api = Api::resolve_owner(global, &a).await?;
     let ok = api
         .client()
         .get(format!("{}/healthz", api.base))
@@ -589,13 +647,67 @@ pub async fn health(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
     Ok(ok)
 }
 
-pub async fn status(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
-    let mut api = Api::resolve(global, &a).await?;
+/// The relay's API as its owner uses it.
+async fn owner_api(global: &Global, a: &ApiArgs) -> anyhow::Result<Api> {
+    let mut api = Api::resolve_owner(global, a).await?;
     if api.from_config
         && let Ok(l) = setup::load(global)
     {
         api.token = l.config.api.admin_token.or(api.token);
     }
+    Ok(api)
+}
+
+#[derive(Args)]
+pub struct TurnOnArgs {
+    /// What to turn on; without it, what is off is listed.
+    #[arg(value_parser = ["bot", "connection"], requires = "id")]
+    pub kind: Option<String>,
+    /// The id of the bot or connection.
+    pub id: Option<String>,
+    #[command(flatten)]
+    pub api: ApiArgs,
+}
+
+/// The parts that wait for the owner, as `GET /v1/connectors` tells: what each is, and its id.
+fn held_parts(view: &Value) -> Vec<(&'static str, &str)> {
+    let list = |kind: &'static str, key: &str| {
+        let parts = view[key].as_array().into_iter().flatten();
+        parts.filter(|p| p["held"] == true).filter_map(move |p| Some((kind, p["id"].as_str()?)))
+    };
+    list("connection", "connectors").chain(list("bot", "bots")).collect()
+}
+
+/// `orca-relay turn-on`: the way back after the relay held its parts for repeated crashes.
+pub async fn turn_on(global: &Global, a: TurnOnArgs) -> anyhow::Result<bool> {
+    let api = owner_api(global, &a.api).await?;
+    let (Some(kind), Some(id)) = (&a.kind, &a.id) else {
+        let (status, view) = api.get("/v1/connectors", &[]).await?;
+        if status >= 300 {
+            return Ok(report((status, view)));
+        }
+        let parts = held_parts(&view);
+        if parts.is_empty() {
+            println!("nothing waits to be turned on");
+        }
+        for (kind, id) in parts {
+            println!("off: orca-relay turn-on {kind} {id}");
+        }
+        return Ok(true);
+    };
+    let mut url = Url::parse(&api.base)?;
+    let part = if kind == "bot" { "bots" } else { "connectors" };
+    url.path_segments_mut().map_err(|()| anyhow::anyhow!("the relay's address is not usable"))?.extend([
+        "v1",
+        "held",
+        part,
+        id.as_str(),
+    ]);
+    Ok(report(api.delete(url.path()).await?))
+}
+
+pub async fn status(global: &Global, a: ApiArgs) -> anyhow::Result<bool> {
+    let api = owner_api(global, &a).await?;
     let (status, body) = api.get("/v1/status", &[]).await?;
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(status < 300)
@@ -618,6 +730,16 @@ mod tests {
     }
 
     #[test]
+    fn lists_the_parts_that_wait_for_the_owner() {
+        let view = json!({
+            "bots": [{"id": "nova", "held": true}, {"id": "atlas", "held": false}],
+            "connectors": [{"id": "wa", "held": true}, {"id": "tg"}],
+        });
+        assert_eq!(held_parts(&view), [("connection", "wa"), ("bot", "nova")]);
+        assert!(held_parts(&json!({"connectors": [{"id": "telegram"}]})).is_empty(), "a relay for one bot");
+    }
+
+    #[test]
     fn finds_a_bots_relay_by_id_or_name_and_compares_exact_origins() {
         let relay = |id: &str, name: &str, port: u16| crate::mcp::Found {
             url: format!("http://127.0.0.1:{port}"),
@@ -627,10 +749,13 @@ mod tests {
             boot_id: None,
             pid: 42,
         };
-        let found = [relay("c951", "Nemo", 7781), relay("a1b2", "Orion", 7780)];
-        assert_eq!(relay_of_bot(&found, "nemo").map(|f| f.token.as_str()), Some("t7781"));
+        let found = [relay("c951", "Nova", 7781), relay("a1b2", "Atlas", 7780)];
+        assert_eq!(relay_of_bot(&found, "nova").map(|f| f.token.as_str()), Some("t7781"));
         assert_eq!(relay_of_bot(&found, "a1b2").map(|f| f.token.as_str()), Some("t7780"));
-        assert!(relay_of_bot(&found, "Nova").is_none());
+        assert!(relay_of_bot(&found, "Vela").is_none());
+        let twins = [relay("a", "Nova", 7780), relay("b", "Nova", 7780)];
+        assert!(relay_of_bot(&twins, "nova").is_none(), "two bots of one name");
+        assert!(relay_of_bot(&twins, "b").is_some());
         assert!(same_address("http://127.0.0.1:7781/", "http://127.0.0.1:7781"));
         assert!(!same_address("http://localhost:7781/", "http://127.0.0.1:7781"));
         assert!(!same_address("http://[::1]:7781", "http://127.0.0.1:7781"));

@@ -53,7 +53,7 @@ pub fn render_qr(value: &str) -> Option<String> {
 }
 
 pub async fn pair(global: &Global, a: PairArgs) -> anyhow::Result<bool> {
-    let mut api = Api::resolve(global, &a.api).await?;
+    let mut api = Api::resolve_owner(global, &a.api).await?;
     if api.from_config
         && let Ok(l) = crate::setup::load(global)
     {

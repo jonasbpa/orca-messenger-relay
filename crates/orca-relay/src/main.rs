@@ -66,6 +66,8 @@ enum Cmd {
     Pair(pair::PairArgs),
     /// Connectors, webhook and queue status of the running relay.
     Status(client::ApiArgs),
+    /// Turn on a bot or connection that waits after repeated crashes; without one, list them.
+    TurnOn(client::TurnOnArgs),
     /// Exit 0 when the relay answers on its health endpoint (container health checks).
     Health(client::ApiArgs),
     /// Check configuration, ports, webhook, transcription and connectors.
@@ -364,6 +366,7 @@ fn main() -> ExitCode {
             Cmd::History(a) => client::history(&global, a).await,
             Cmd::Fetch(a) => client::fetch(&global, a).await,
             Cmd::Status(a) => client::status(&global, a).await,
+            Cmd::TurnOn(a) => client::turn_on(&global, a).await,
             Cmd::Health(a) => client::health(&global, a).await,
             Cmd::Pair(a) => pair::pair(&global, a).await,
             Cmd::Doctor => doctor::doctor(&global).await,
@@ -374,7 +377,7 @@ fn main() -> ExitCode {
                 Ok(true)
             }
             Cmd::Service(c) => service::service(&global, c).await,
-            Cmd::Import(a) => import::import(a).await,
+            Cmd::Import(a) => import::import(&global, a).await,
             Cmd::ExportOffset(a) => import::export_offset(&global, a),
             Cmd::Conformance(a) => conformance(a).await,
             Cmd::Schema(a) => schema(a),
@@ -388,7 +391,8 @@ fn main() -> ExitCode {
                         "dataDir": setup::user_data_dir(),
                         "discoveryDir": setup::discovery_dir(),
                         "version": env!("CARGO_PKG_VERSION"),
-                        "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true, "mcpExactBot": true },
+                        "databaseVersion": relay_store::SCHEMA_VERSION,
+                        "features": { "transcriptionSetup": true, "transcriptionCli": true, "mcpBot": true, "mcpExactBot": true, "severalBots": true, "moves": true },
                         "build": relay_server::core::build_info(false),
                     })
                 );

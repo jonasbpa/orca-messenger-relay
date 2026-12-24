@@ -27,6 +27,7 @@ use crate::core::{
 };
 use crate::custom::Launch;
 use crate::manage::EditError;
+use crate::recovery::{HELD, Kind};
 
 /// How long an edit waits for the sends in progress before it stops the connector anyway.
 const IN_FLIGHT: Duration = Duration::from_secs(30);
@@ -77,7 +78,7 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    fn slot(&self, id: &str) -> Arc<Slot> {
+    pub(crate) fn slot(&self, id: &str) -> Arc<Slot> {
         match self.slots.lock() {
             Ok(mut s) => s.entry(id.to_string()).or_default().clone(),
             Err(_) => Arc::default(),
@@ -134,6 +135,8 @@ fn same_connector(a: &ConnectorConfig, b: &ConnectorConfig) -> bool {
         }
         c.secrets.clear();
         c.name = None;
+        // Who answers where is the hub's business; what the connector is told is in `settings`.
+        c.route = None;
         c
     };
     rest(a) == rest(b)
@@ -194,7 +197,9 @@ pub(crate) fn build_handle(
         }
         requests.retain(|r| match r.kind.as_str() {
             "person" => !allowed.contains(&r.id),
-            _ => !groups.allowed.contains(&r.id),
+            _ => {
+                !groups.allowed.contains(&r.id) && !c.route.as_ref().is_some_and(|x| x.group(&r.id).is_some())
+            }
         });
         if before.0 != *seen {
             store.set_kv(&seen_groups_key(&c.id), &serde_json::to_string(&*seen)?)?;
@@ -234,12 +239,12 @@ pub(crate) fn build_handle(
     }))
 }
 
-fn account_key(id: &str) -> String {
+pub(crate) fn account_key(id: &str) -> String {
     format!("relay:account:{id}")
 }
 
 /// An account as two connectors for the same platform may both write it.
-fn account_id(platform: &str, account: &str) -> String {
+pub(crate) fn account_id(platform: &str, account: &str) -> String {
     let a = account.trim().trim_start_matches(['@', '+']).to_lowercase();
     let a = a.split(['@', ':']).next().unwrap_or_default();
     format!("{platform}:{a}")
@@ -253,7 +258,17 @@ impl Core {
         let text = std::fs::read_to_string(file).map_err(|_| conflict("relay.toml could not be read"))?;
         let next = config::parse(&text, file, &self.config.managed_env.0, &self.config.base_dir)
             .map_err(|_| conflict("the edited relay.toml could not be loaded"))?;
+        if let Some(central) = &next.central {
+            if let Ok(mut problems) = self.problems.write() {
+                problems.clone_from(&central.problems);
+            }
+            self.reconcile_bots(central)
+                .map_err(|e| EditError::Conflict(format!("the edited bots could not start: {e}")))?;
+        }
         self.reconcile(next.connectors);
+        if self.trial.over() {
+            self.take_kept();
+        }
         Ok(())
     }
 
@@ -325,21 +340,14 @@ impl Core {
             let core = self.clone();
             tokio::spawn(async move {
                 core.converge(&id).await;
-                if let Some(channel) = channel {
-                    core.replay_channel(&channel);
+                if let (Some(channel), false) = (channel, core.central()) {
+                    for bot in core.bots.running() {
+                        bot.replay_channel(&channel);
+                    }
                 }
             });
         }
         self.publish(serde_json::json!({"type": "connectors"}));
-    }
-
-    /// Messages kept for a channel nothing served until now.
-    fn replay_channel(self: &Arc<Self>, channel: &str) {
-        for b in self.store.buffered().unwrap_or_default() {
-            if b.channel == channel && !self.seen(&crate::forward::dedupe_key(channel, &b.message)) {
-                self.start_processing(b.channel, b.message);
-            }
-        }
     }
 
     /// Makes the slot run what its handle wants (nothing, when the connector is gone).
@@ -363,7 +371,10 @@ impl Core {
             }
             None => false,
         };
-        let Some(handle) = handle else { return };
+        let Some(handle) = handle else {
+            self.events.remove(id);
+            return;
+        };
         // The slot stays locked until this ends, so a command let through now still waits for it.
         slot.settle(handle.generation);
         let mut wanted = slot.wanted.subscribe();
@@ -383,6 +394,10 @@ impl Core {
             }
         };
         tokio::pin!(superseded);
+        if self.held.has(Kind::Connection, id) {
+            self.failed(&handle, HELD);
+            return;
+        }
         let connector = match create(&self.factory, &self.config.base_dir, &handle.config) {
             Ok(c) => c,
             Err(e) => {
@@ -417,6 +432,22 @@ impl Core {
         }
     }
 
+    /// Turns on a connection held after repeated crashes; `false` when it was not held.
+    pub(crate) async fn release(self: &Arc<Self>, id: &str) -> bool {
+        if !self.held.release(Kind::Connection, id) {
+            return false;
+        }
+        self.converge(id).await;
+        if let Some(h) = self.by_id(id) {
+            self.publish_connector(&h);
+            // Messages whose files come from this connection waited for it.
+            for bot in self.bots.running().iter().filter(|b| h.serves(&b.config.id)) {
+                bot.replay_channel(&h.name_for(&bot.config));
+            }
+        }
+        true
+    }
+
     fn failed(&self, handle: &Handle, message: &str) {
         if let Ok(mut s) = handle.state.write() {
             s.status = Status::new(ConnectorState::Error, Some(message.into()));
@@ -427,10 +458,11 @@ impl Core {
 
     async fn start(self: &Arc<Self>, handle: &Arc<Handle>, connector: Arc<dyn Connector>) {
         let c = &handle.config;
-        let Some(tx) = self.events.lock().ok().and_then(|e| e.clone()) else { return };
+        let Some(tx) = self.events.sender(self, &c.id) else { return };
         let state_dir = self.config.state_dir.join("connectors").join(&c.id);
         let _ = std::fs::create_dir_all(&state_dir);
-        let _ = std::fs::create_dir_all(&self.config.inbox_dir);
+        let inbox_dir = self.media_dir(&c.id);
+        let _ = std::fs::create_dir_all(&inbox_dir);
         let mut params = InitializeParams::default();
         params.protocol = relay_connector::PROTOCOL_VERSION.into();
         params.relay = {
@@ -440,8 +472,8 @@ impl Core {
         };
         params.instance = c.id.clone();
         params.state_dir = state_dir.to_string_lossy().into_owned();
-        params.inbox_dir = self.config.inbox_dir.to_string_lossy().into_owned();
-        params.bot_name = self.config.bot_name.clone();
+        params.inbox_dir = inbox_dir.to_string_lossy().into_owned();
+        params.bot_name = self.name_on(c);
         params.settings = c.settings.clone();
         let ctx = ConnectorContext {
             params,

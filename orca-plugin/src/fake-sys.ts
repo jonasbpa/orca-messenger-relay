@@ -66,11 +66,12 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       const arg = (name: string) => args[args.indexOf(name) + 1]
       if (args[0] === 'init' && !sys.answers.has('init')) {
         const file = arg('--path')
-        sys.files.set(norm(file), JSON.stringify({ orcaBotId: arg('--orca-bot-id'), stateDir: arg('--state-dir'), api: { listen: arg('--listen') } }))
+        const about = args.includes('--shared') ? { bots: [], problems: [] } : { orcaBotId: arg('--orca-bot-id') }
+        sys.files.set(norm(file), JSON.stringify({ ...about, stateDir: arg('--state-dir'), api: { listen: arg('--listen') } }))
       }
       const packaged = /\/(\d+\.\d+\.\d+)-[^/]+\/whatsmeow-connector/.exec(norm(program))
       const fallback = packaged && args[0] === '--version' ? `whatsmeow-connector ${packaged[1]}`
-        : args[0] === 'paths' ? JSON.stringify({ version: '0.3.0', features: { transcriptionSetup: true } })
+        : args[0] === 'paths' ? JSON.stringify({ version: '0.3.0', features: { transcriptionSetup: true, severalBots: true } })
         : args.includes('check') ? sys.files.get(norm(arg('--config'))) ?? '' : ''
       return sys.answers.get(key) ?? sys.answers.get(program) ?? { code: 0, stdout: fallback, stderr: '' }
     },
@@ -100,6 +101,7 @@ export function fakeSys(relayFetch: Fetch): FakeSys {
       return child
     },
     portFree: async () => true,
+    alive: () => false,
     ownsListener: async () => true,
     download: async () => sys.downloaded,
     tempDir: async () => '/tmp/x',
