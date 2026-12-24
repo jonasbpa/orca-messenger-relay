@@ -267,6 +267,10 @@ export type LinkInfo = {
   serviceLeft?: boolean
   /** Runs now, but its logon service is not registered, or with a program that is gone. */
   serviceMissing?: boolean
+  /** The shared relay: an update is being made and checked. */
+  updating?: boolean
+  /** The shared relay: how its last update failed. */
+  updateError?: string
 }
 
 /** What the panel needs to set a relay up for a bot. */

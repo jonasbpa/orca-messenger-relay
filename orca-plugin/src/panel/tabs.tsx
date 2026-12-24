@@ -1,10 +1,10 @@
 /** @jsxImportSource preact */
 // The panel's frame: the header, the three tabs (Connections, Bots, Relay) and the confirmations.
-import { BotsTab, ConfirmWebhookDelete } from './bots'
+import { BotsTab, ConfirmRemoveBot, ConfirmWebhookDelete } from './bots'
 import { ConfirmOneBot, pending } from './channel'
 import { ConnectionsTab } from './connections'
 import { health, localBuild, TABS, type TabId } from './logic'
-import { ConfirmLocalRelayBuild, ConfirmProgram, ConfirmRelayUpgrade, ConfirmRemove, ConfirmRemoveLeft, RelayTab, relayTone } from './relay'
+import { ConfirmLocalRelayBuild, ConfirmProgram, ConfirmRelayUpgrade, ConfirmRemove, ConfirmRemoveLeft, ConfirmStop, RelayTab, relayTone } from './relay'
 import { Dot, ErrorState, Icon, IconButton, Loading, Pill, useStore, type Tone } from './ui'
 
 const WORST: Tone[] = ['bad', 'warn', 'ok', 'off']
@@ -136,6 +136,8 @@ export function App() {
       <ConfirmOneBot />
       <ConfirmRemove />
       <ConfirmRemoveLeft />
+      <ConfirmRemoveBot />
+      <ConfirmStop />
       <ConfirmProgram />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />

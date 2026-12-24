@@ -69,7 +69,7 @@ function withProgram(m: Managed, program: Program): Managed {
 
 /** The record once an update is over, either way. */
 function settled(m: Managed, program: Program): Managed {
-  const { updating: _over, needsServiceInstall: _done, ...rest } = withProgram(m, program)
+  const { updating: _over, updateError: _before, needsServiceInstall: _done, ...rest } = withProgram(m, program)
   return { ...rest, stopped: false }
 }
 
@@ -181,8 +181,9 @@ export async function updateShared(t: UpdateTools, m: Managed, from: Program, to
   if (backup) await sys.remove(backup).catch(() => undefined)
 }
 
-/** After Orca was closed in the middle of an update. Answers what was done, for the log. */
-export async function recoverUpdate(t: UpdateTools, m: Managed): Promise<string> {
+/** After Orca was closed in the middle of an update. Answers what was done, for the log, and
+ *  whether that was going back. */
+export async function recoverUpdate(t: UpdateTools, m: Managed): Promise<{ note: string; back: boolean }> {
   const { to, backup } = m.updating!
   if (backup && !(await t.sys.exists(markerOf(t.sys)))) {
     // The new program was never stopped, and its bots took messages since: the copies lack them.
@@ -190,8 +191,8 @@ export async function recoverUpdate(t: UpdateTools, m: Managed): Promise<string>
     const live = await t.running(m)
     if (!live) await t.start(withProgram(m, to))
     await t.sys.remove(backup).catch(() => undefined)
-    return 'the update of the shared relay had gone through before Orca was closed'
+    return { note: 'the update of the shared relay had gone through before Orca was closed', back: false }
   }
   await goBack(t, m)
-  return 'an update of the shared relay had not finished, so the previous version runs again'
+  return { note: 'an update of the shared relay had not finished, so the previous version runs again', back: true }
 }

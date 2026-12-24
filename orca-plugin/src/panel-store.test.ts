@@ -748,3 +748,56 @@ test('a relay that would not start at logon can be set up to', async () => {
   assert.ok(await s.registerService())
   assert.deepEqual(asked.at(-1), ['relay.setMode', { relay: 'bot-1', mode: 'service' }])
 })
+
+test('a bot joins the shared relay, and leaves it with what the confirmation named', async () => {
+  const both = several([])
+  both.relays[0].link.mode = 'service'
+  for (const [i, id] of ['wh_A1b2C3d4E5f6G7h8', 'wh_B1b2C3d4E5f6G7h8'].entries()) both.relays[0].relay!.bots[i].webhook!.orcaHookId = id
+  const one: View = { ...both, relays: [{ ...both.relays[0], bots: [bot.id] }] }
+  let view = one
+  let fail = true
+  const { s, asked } = store({
+    'relay.view': () => view,
+    'relay.create': () => (view = both),
+    'relay.removeBot': () => {
+      if (fail) throw new Error('Could not take the bot out of the relay: busy.')
+      return { ...(view = one), notice: 'Its webhook was left.' }
+    }
+  })
+  await s.refresh()
+  s.pickBot(other.id)
+  // How the relay runs is not asked again.
+  s.set({ setupMode: 'orca' })
+  assert.ok(await s.create())
+  assert.deepEqual(asked.at(-1), ['relay.create', { botId: other.id, mode: 'service' }])
+  assert.equal(s.state.toast?.text, 'Lume is in the shared relay now.')
+
+  s.askRemoveBot(other.id)
+  assert.ok(!(await s.removeBot()))
+  assert.deepEqual([s.state.confirmBot, s.state.removeError, s.state.toast], [other.id, 'Could not take the bot out of the relay: busy.', null])
+  fail = false
+  s.set({ keepWebhook: true })
+  assert.ok(await s.removeBot())
+  assert.deepEqual(asked.at(-1), ['relay.removeBot', { botId: other.id, keepWebhook: true, expectedHookId: 'wh_B1b2C3d4E5f6G7h8' }])
+  assert.equal(s.state.confirmBot, null)
+  const toast = s.state.toast as State['toast']
+  assert.ok(toast?.stays)
+  assert.equal(toast.text, 'Lume was taken out of the relay. Its webhook was left.')
+})
+
+test('stopping or removing the shared relay is confirmed for every bot in it', async () => {
+  const view = several([])
+  view.relays[0].link.mode = 'service'
+  for (const [i, id] of ['wh_A1b2C3d4E5f6G7h8', null].entries()) view.relays[0].relay!.bots[i].webhook = { configured: !!id, lastAttempt: null, lastDelivered: null, orcaHookId: id }
+  const { s, asked } = store({ 'relay.view': () => view, 'relay.stop': () => view, 'relay.removeRelay': () => alone })
+  await s.refresh()
+  await s.askStop()
+  assert.ok(s.state.confirmStop)
+  assert.deepEqual(asked.map(([n]) => n), ['relay.view'])
+  assert.ok(await s.stop())
+  assert.ok(!s.state.confirmStop)
+  s.askRemove()
+  assert.ok(await s.removeRelay())
+  assert.deepEqual(asked.at(-1), ['relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: ['wh_A1b2C3d4E5f6G7h8'] }])
+  assert.equal(s.state.toast?.text, 'The shared relay was removed.')
+})

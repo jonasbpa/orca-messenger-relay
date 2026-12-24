@@ -4,8 +4,8 @@
 import { useEffect, useState } from 'preact/hooks'
 import type { RelayInfo, SettingsEdit } from '../protocol'
 import { partOf, type Linked, type Unlinked } from '../shown'
-import { connectionsOf, health, keyOf, languageOptions, maskedWebhookUrl, kindOf, titleOf } from './logic'
-import { InstallCard, MODES, relayTone, SettingsProblems } from './relay'
+import { connectionsOf, health, keyOf, languageOptions, listed, maskedWebhookUrl, kindOf, nameOf, titleOf } from './logic'
+import { InstallCard, KeepWebhook, MODES, relayTone, SettingsProblems } from './relay'
 import type { SaveState } from './store'
 import {
   Button, Card, Choices, Disclosure, Empty, ExternalLink, Field, Icon, IconButton, Mark, Note, Pill, SavedMark, SecretField, Segmented, Select, Spinner, Steps, Switch, TextInput, useStore
@@ -65,6 +65,16 @@ function BotPage({ v }: { v: Linked }) {
       {relay ? <Webhook v={v} relay={relay} /> : null}
       <AnswersOn v={v} />
       {relay ? <Messages key={v.bot.id} v={v} relay={relay} /> : null}
+      {row.shared && row.link.mode ? (
+        <Card title="Remove from relay" icon="trash">
+          <div class="stack">
+            <p class="muted small">Takes {v.bot.name} out of the shared relay. Its connections and the other bots stay. You confirm first.</p>
+            <div class="row">
+              <Button icon="trash" variant="danger" onClick={() => s.askRemoveBot(v.bot.id)}>Remove {v.bot.name}…</Button>
+            </div>
+          </div>
+        </Card>
+      ) : null}
     </>
   )
 }
@@ -105,6 +115,48 @@ function AnswersOn({ v }: { v: Linked }) {
   )
 }
 
+/** The confirmation before a bot leaves the shared relay, with exactly what goes and what stops. */
+export function ConfirmRemoveBot() {
+  const s = useStore()
+  const id = s.state.confirmBot
+  const row = s.shared
+  if (!id || !row) return null
+  const name = nameOf(s.state.view!.bots, id)
+  const silent = connectionsOf({ ...s.state.view!, relays: [row] }).flatMap((c) => {
+    const groups = (c.routes ?? []).filter((r) => r.bot === id).length
+    const what = [...(c.bot === id ? ['private chats'] : []), ...(groups ? [groups === 1 ? '1 group' : `${groups} groups`] : [])]
+    return what.length ? [`${titleOf(c)}${c.account ? ` (${c.account})` : ''}: ${what.join(' and ')}`] : []
+  })
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="remove-bot-title">
+        <h2 id="remove-bot-title">
+          <Icon name="trash" />
+          Remove {name} from the relay?
+        </h2>
+        <p>This cannot be undone. It:</p>
+        <ul class="list-plain">
+          <li>deletes what the relay keeps for {name}: its settings, history, and messages still waiting;</li>
+          <li>takes the orca-relay tool away from {name}.</li>
+        </ul>
+        {silent.length ? (
+          <>
+            <p>Nobody answers here until you pick another bot:</p>
+            <ul class="list-plain">{silent.map((text) => <li key={text}>{text}</li>)}</ul>
+          </>
+        ) : null}
+        <p class="muted small">The connections stay linked, and the other bots go on.</p>
+        <KeepWebhook />
+        {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
+        <div class="row end">
+          <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmBot: null })}>Cancel</Button>
+          <Button icon="trash" variant="danger" busy="removeBot" onClick={() => s.removeBot()}>Remove {name}</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function RemoteLink() {
   const s = useStore()
   return (
@@ -131,7 +183,10 @@ function RemoteLink() {
 function SetupHome({ v }: { v: Unlinked }) {
   const s = useStore()
   const { bot, setup } = v
-  const ready = !!setup.binary && !!setup.binaryVersion
+  // New bots go into the relay for several, which an older program does not know.
+  const old = !!setup.updateAvailable && setup.canInstall
+  const { shared } = s
+  const ready = !!shared?.link.running || (!!setup.binary && !!setup.binaryVersion && !old)
   return (
     <div class="stack-lg">
       <Empty
@@ -149,13 +204,13 @@ function SetupHome({ v }: { v: Unlinked }) {
       />
       <Steps
         steps={[
-          { done: ready, title: setup.binary ? 'orca-relay installed' : 'Install orca-relay' },
-          { done: false, title: 'Set up the relay' },
+          { done: ready, title: ready ? 'orca-relay installed' : setup.binary ? 'Update orca-relay' : 'Install orca-relay' },
+          { done: false, title: shared ? 'Add it to the relay' : 'Set up the relay' },
           { done: false, title: 'Connect a channel' },
           { done: false, title: 'Connect the webhook (required)' }
         ]}
       />
-      <InstallCard row={null} />
+      {shared?.link.running ? null : <InstallCard row={null} />}
       {setup.candidates.length > 0 ? (
         <Card title="Relays already running here" icon="relay">
           <div class="list">
@@ -180,16 +235,25 @@ function SetupHome({ v }: { v: Unlinked }) {
           </div>
         </Card>
       ) : null}
-      {ready ? (
-        <Card title={`Set up a relay for ${bot.name}`} icon="sparkle">
+      {shared && !shared.link.running ? (
+        <Note tone="warn">
+          The shared relay is {relayTone(shared).text}. Start it, then add {bot.name}.
+          <div class="row note-action"><Button small icon="relay" onClick={() => s.openRelay(shared.key)}>Go to Relay</Button></div>
+        </Note>
+      ) : ready ? (
+        <Card title={shared ? `Add ${bot.name} to the relay` : 'Set up the relay'} icon="sparkle">
           <div class="stack">
-            <Choices label="How the relay runs" options={MODES} value={s.state.setupMode} onChange={(m) => s.set({ setupMode: m })} />
+            {shared ? null : <Choices label="How the relay runs" options={MODES} value={s.state.setupMode} onChange={(m) => s.set({ setupMode: m })} />}
             <div class="row">
               <Button icon="play" variant="primary" busy="create" onClick={() => s.create()}>
-                Set up relay
+                {shared ? `Add ${bot.name}` : 'Set up relay'}
               </Button>
             </div>
-            <p class="muted small">Its own settings, port and storage. You can switch how it runs later.</p>
+            <p class="muted small">
+              {shared
+                ? `${bot.name} joins the relay that already runs here${shared.bots.length ? `, next to ${listed(shared.bots.map((id) => nameOf(s.state.view!.bots, id)))}` : ''}. Nothing is restarted.`
+                : 'One relay for all your bots: the next ones join it. You can switch how it runs later.'}
+            </p>
             <p class="muted small">
               {bot.name} gets a tool named orca-relay to answer with. Through it, {bot.name} can send files it received and files in the{' '}
               <span class="mono">outbox</span> folder of its home folder; add folders in relay.toml.

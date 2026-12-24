@@ -106,12 +106,14 @@ export const deps: {
   localWaitMs: number
   /** How long an update of the relay for several bots has to bring everything back. */
   updateWaitMs: number
+  /** When an update still under way is answered; Orca gives a request at most 120 s. */
+  answerMs: number
   /** How often the status bar is refreshed; 0: only after events (tests). */
   statusEveryMs: number
   /** How often the bots of the relays are looked for in Orca. */
   botsEveryMs: number
   now(): number
-} = { sys: realSys(), version: null, localWaitMs: 20000, updateWaitMs: 60000, statusEveryMs: 15000, botsEveryMs: 300000, now: () => Date.now() }
+} = { sys: realSys(), version: null, localWaitMs: 20000, updateWaitMs: 60000, answerMs: 100000, statusEveryMs: 15000, botsEveryMs: 300000, now: () => Date.now() }
 
 async function record<T>(orca: OrcaWorkerApi, key: string): Promise<Record<string, T>> {
   const value = await orca.storage.get(key)
@@ -424,12 +426,16 @@ class Relays {
       key, shared: key === SHARED, bots: key === SHARED ? (await this.botsOfShared(live, mine ? { [SHARED]: mine } : {})).map((b) => b.id) : [key],
       program: { binary, binaryVersion: found, updateAvailable: !!updateAvailable }, ...(file ? { configFile: file } : {})
     }
+    const updating = {
+      ...(mine?.updating || (key === SHARED && this.updates) ? { updating: true } : {}),
+      ...(mine?.updateError ? { updateError: mine.updateError } : {})
+    }
     if (!reach) {
       // Set up by the plugin, not running now.
       const link: LinkInfo = {
         url: `http://127.0.0.1:${mine!.port}`, kind: 'local', mode: mine!.mode, running: false, stopped: !!mine!.stopped,
         ...(!binary ? { programMissing: true } : updateAvailable || !found ? { upgradeNeeded: true } : {}),
-        ...(mine!.serviceLeft ? { serviceLeft: true } : {})
+        ...(mine!.serviceLeft ? { serviceLeft: true } : {}), ...updating
       }
       return { ...base, link, relay: null, error: null }
     }
@@ -439,7 +445,8 @@ class Relays {
         (mine.mode === 'orca' ? !!this.supervisor.binaryFor(key, reach.instance?.pid ?? 0) : key === SHARED && !!binary && !mine.needsServiceInstall),
       ...(ours && !binary ? { programMissing: true } : {}),
       ...(ours && mine.serviceLeft ? { serviceLeft: true } : {}),
-      ...(ours && mine.mode === 'service' && mine.needsServiceInstall ? { serviceMissing: true } : {})
+      ...(ours && mine.mode === 'service' && mine.needsServiceInstall ? { serviceMissing: true } : {}),
+      ...(ours ? updating : {})
     }
     this.follow(key, reach)
     if (ours) for (const id of base.bots) this.giveTool(id, reach.instance)
@@ -1015,10 +1022,19 @@ class Relays {
       signal?.throwIfAborted()
       if (botId === SHARED) {
         this.updates = true
+        this.notify()
         await updateShared(this.updateTools(), initial.managed, { binary: initial.binary, binaryVersion: initial.managed.binaryVersion ?? initial.running.version, ...(initial.managed.binarySha256 ? { binarySha256: initial.managed.binarySha256 } : {}) },
           { binary, binaryVersion: version, ...(sha256 ? { binarySha256: sha256 } : {}) })
-          .finally(() => { this.updates = false })
-        this.notify()
+          .catch(async (err) => {
+            // Kept for a panel that was closed, or that did not get this answer in time.
+            const now = (await this.managed())[SHARED]
+            if (now) await this.saveManaged(SHARED, { ...now, updateError: message(err) })
+            throw err
+          })
+          .finally(() => {
+            this.updates = false
+            this.notify()
+          })
         return this.view()
       }
       stopping = true
@@ -1070,7 +1086,10 @@ class Relays {
     if (!m?.updating) return
     this.updates = true
     try {
-      this.orca.log(await recoverUpdate(this.updateTools(), m))
+      const said = await recoverUpdate(this.updateTools(), m)
+      this.orca.log(said.note)
+      const now = (await this.managed())[SHARED]
+      if (now && said.back) await this.saveManaged(SHARED, { ...now, updateError: 'Orca was closed during the update, so it was taken back, and the previous version runs again.' })
     } finally {
       this.updates = false
       this.notify()
@@ -1402,8 +1421,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const release = await relayUpgradeRelease(deps.sys, running.version, await pluginVersion(), isLocalBuild(running))
     return release ? { version: release.version, running: running.version } : null
   })
+  /** The answer of an update, or what the panel shows meanwhile when it takes too long for one. */
+  const inTime = (key: string, work: Promise<View>): Promise<View> => {
+    if (key !== SHARED) return work
+    let timer: ReturnType<typeof setTimeout>
+    const late = new Promise<View>((resolve, reject) => { timer = setTimeout(() => relays.view().then(resolve, reject), deps.answerMs) })
+    return Promise.race([work, late]).finally(() => clearTimeout(timer))
+  }
   handle('relay.upgrade', ({ relay: botId, version, running }) =>
-    oneRelayEdit(botId, () => relays.upgrade(botId, version, running)))
+    inTime(botId, oneRelayEdit(botId, () => relays.upgrade(botId, version, running))))
 
   handle('relay.reviewLocalBuild', async ({ relay: botId, path }, context) => {
     const panel = relayPanel(context)
@@ -1421,7 +1447,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return pickOnce(() => deps.sys.pickFile('relay', context.signal))
   })
 
-  handle('relay.useLocalBuild', ({ relay: botId, reviewId, trusted }, context) => oneRelayEdit(botId, async () => {
+  handle('relay.useLocalBuild', ({ relay: botId, reviewId, trusted }, context) => inTime(botId, oneRelayEdit(botId, async () => {
     const panel = relayPanel(context)
     const reviewed = localReviews.get(botId)
     if (trusted !== true || !reviewed || reviewed.panel !== panel || reviewed.offer.reviewId !== reviewId ||
@@ -1430,7 +1456,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     localReviews.delete(botId)
     return relays.useLocalBuild(reviewed.initial, reviewed.offer, context.signal)
-  }))
+  })))
 
   handle('relay.create', ({ botId, mode }) => oneRelayEdit(botId, () => {
     const create = creation.then(async () => {

@@ -66,6 +66,8 @@ export type Managed = {
   /** The relay for several: an update that is under way, or that Orca was closed in the middle of.
    *  `backup`: the folder with the databases as they were, when the update changes them. */
   updating?: { from: Program; to: Program; backup?: string }
+  /** The relay for several: how its last update failed. */
+  updateError?: string
 }
 
 const exe = (sys: Pick<Sys, 'platform'>, name: string) => (sys.platform === 'win32' ? `${name}.exe` : name)

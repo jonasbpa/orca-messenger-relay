@@ -5,7 +5,7 @@ import type { ComponentChildren } from 'preact'
 import { useState } from 'preact/hooks'
 import type { GroupMode, GroupRoute, RelayShown, RequestItem, SeenGroup } from '../protocol'
 import {
-  ago, groupsSupported, hasSeveral, health, keyOf, kindOf, nameOf, problemText, shown, shownBot, shownRoutes, titleOf, type Connection
+  ago, answering, groupsSupported, hasSeveral, health, keyOf, kindOf, listed, nameOf, problemText, shown, shownBot, shownRoutes, titleOf, type Connection
 } from './logic'
 import type { SavePart } from './store'
 import {
@@ -377,12 +377,14 @@ export function Groups({ c, locked }: { c: Connection; locked: boolean }) {
 export function RemoveChannel({ c, locked }: { c: Connection; locked: boolean }) {
   const s = useStore()
   if (locked) return null
+  const bots = c.routes ? answering(c).map((id) => nameOf(s.state.view!.bots, id)) : []
   return (
     <Disclosure icon="trash" title={`Remove ${titleOf(c)}`}>
       <p class="muted small">
         {c.custom || kindOf(c) === 'whatsapp'
           ? 'It stops and leaves the relay; the other channels stay. Its login stays on disk, so adding it again may not need a new one.'
           : 'The channel leaves the relay; you can add it again later.'}
+        {bots.length ? ` ${listed(bots)} ${bots.length > 1 ? 'stop' : 'stops'} answering there.` : ''}
       </p>
       <div class="row">
         <Button icon="trash" variant="danger" busy={`remove:${c.id}`} onClick={() => s.remove(c)}>

@@ -18,6 +18,14 @@ export const keyOf = (c: Pick<Connection, 'relay' | 'id'>) => `${c.relay}/${c.id
 export const connectionsOf = (view: View | null): Connection[] =>
   (view?.relays ?? []).flatMap((row) => (row.relay?.connectors ?? []).map((c) => ({ ...c, relay: row.key })))
 
+/** `Nova`, `Nova and Lume`, `Nova, Lume and Atlas`. */
+export const listed = (names: readonly string[]) =>
+  names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
+
+/** The bots that answer anywhere on a connection, by ID. */
+export const answering = (c: Connector): string[] =>
+  [...new Set([c.bot, ...(c.routes ?? []).filter((r) => !r.closed).map((r) => r.bot)].filter((id): id is string => !!id))]
+
 /** The kinds of connection the panel has a page for. */
 export type Kind = 'telegram' | 'whatsapp' | 'custom'
 

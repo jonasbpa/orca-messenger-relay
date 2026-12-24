@@ -20,11 +20,11 @@ const home = (bot: { name: string }) => `/home/u/.orca/bots/${bot.name.toLowerCa
 const hookOf = (bot: { name: string }) => `wh_${bot.name.padEnd(16, '0')}`
 
 let stop: (() => Promise<void>) | undefined
-const { updateWaitMs, now } = main.deps
+const { updateWaitMs, answerMs, now } = main.deps
 afterEach(async () => {
   await stop?.()
   stop = undefined
-  Object.assign(main.deps, { updateWaitMs, now })
+  Object.assign(main.deps, { updateWaitMs, answerMs, now })
 })
 
 type Options = { bots?: typeof NOVA[]; inRelay?: typeof NOVA[]; mode?: 'orca' | 'service' }
@@ -419,6 +419,27 @@ for (const mode of ['orca', 'service'] as const) {
     })
   }
 }
+
+test('an update that takes longer than a request may is answered meanwhile, and its end is shown', async () => {
+  const s = await scene({ inRelay: [NOVA] })
+  await until(() => !!s.world.running)
+  const update = published(s)
+  s.world.silent.add('0.3.1')
+  Object.assign(main.deps, { answerMs: 200, updateWaitMs: 120000 })
+  const meanwhile = shared(await update())!
+  assert.equal(meanwhile.link.updating, true)
+  assert.deepEqual(meanwhile.bots, [NOVA.id])
+  await assert.rejects(s.worker.request('relay.stop', { relay: SHARED }), /in progress/)
+  await until(() => !!s.record()?.updateError)
+  const after = shared(await s.worker.request('relay.view'))!
+  assert.deepEqual([after.link.updating, after.relay?.version], [undefined, '0.3.0'])
+  assert.match(after.link.updateError!, /previous version runs again/)
+  // The next one that works clears it.
+  Object.assign(main.deps, { answerMs, updateWaitMs: 2000 })
+  s.world.silent.clear()
+  await until(() => !!s.world.running)
+  assert.equal(shared(await update())?.link.updateError, undefined)
+})
 
 test('a version that would switch a part off changes nothing', async () => {
   const s = await scene({ inRelay: [NOVA] })

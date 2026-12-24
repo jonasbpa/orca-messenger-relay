@@ -2,11 +2,12 @@
 // The Relay tab: every relay, how each runs, its program and what it transcribes with. Nothing
 // here depends on the bot selected in Orca.
 import type { LeftRelay, RelayMode, RelayRow } from '../protocol'
-import { localBuild, nameOf } from './logic'
+import { listed, localBuild, nameOf, titleOf } from './logic'
 import { Programs } from './transcription'
 import { Button, Card, Choices, Disclosure, Dot, Empty, ExternalLink, Facts, Field, Icon, Note, Pill, TextInput, useStore, type Tone } from './ui'
 
 export function relayTone(row: RelayRow): { tone: Tone; text: string } {
+  if (row.link.updating) return { tone: 'warn', text: 'updating' }
   if (row.relay) return { tone: 'ok', text: 'running' }
   if (row.link.running && row.link.upgradeNeeded) return { tone: 'warn', text: 'update needed' }
   if (row.link.running) return { tone: 'bad', text: 'not answering' }
@@ -85,9 +86,9 @@ function RelayPage({ row }: { row: RelayRow }) {
               <strong>{capital(status.text)}</strong>
               {relay ? <span class="muted small">v{relay.version}</span> : null}
             </div>
-            {link.mode ? (
+            {link.mode && !link.updating ? (
               relay ? (
-                <Button icon="stop" busy="stop" onClick={() => s.stop()}>
+                <Button icon="stop" busy="stop" onClick={() => s.askStop()}>
                   Stop
                 </Button>
               ) : link.programMissing ? null : (
@@ -112,8 +113,12 @@ function RelayPage({ row }: { row: RelayRow }) {
       </Card>
       <SettingsProblems row={row} />
       <InstallCard row={row} />
-      <RelayUpgradeCard row={row} />
-      {link.mode ? (
+      {link.updating ? (
+        <Card title="Update relay" icon="download">
+          <p class="muted">Messages wait until every bot and connection is back. If one does not come back, the previous version runs again by itself.</p>
+        </Card>
+      ) : <RelayUpgradeCard row={row} />}
+      {link.mode && !link.updating ? (
         <Card title="How it runs" icon="power">
           <div class="stack">
             <Choices label="How the relay runs" options={MODES} value={link.mode} onChange={(m) => s.setMode(m)} busyPrefix="mode:" />
@@ -142,7 +147,7 @@ function RelayPage({ row }: { row: RelayRow }) {
             ) : null}
           </div>
         </Card>
-      ) : row.shared ? null : (
+      ) : row.shared || link.updating ? null : (
         <Card title="Link" icon="link">
           <div class="stack">
             <p class="muted small">
@@ -160,7 +165,7 @@ function RelayPage({ row }: { row: RelayRow }) {
       )}
       {relay ? <Programs key={row.key} row={row} /> : null}
       <Program row={row} />
-      {link.mode ? <RemoveRelayCard row={row} /> : null}
+      {link.mode && !link.updating ? <RemoveRelayCard row={row} /> : null}
     </>
   )
 }
@@ -236,7 +241,7 @@ export function InstallCard({ row }: { row: RelayRow | null }) {
 function RelayUpgradeCard({ row }: { row: RelayRow }) {
   const s = useStore()
   const built = localBuild(row.relay)
-  if (!row.link.upgradeNeeded && !row.link.canUpgrade && !built) return null
+  if (!row.link.upgradeNeeded && !row.link.canUpgrade && !row.link.updateError && !built) return null
   const name = s.relayName(row, true)
   const current = row.relay?.version
   return (
@@ -251,6 +256,7 @@ function RelayUpgradeCard({ row }: { row: RelayRow }) {
             {built.path ? <div class="mono small" style={{ overflowWrap: 'anywhere', marginTop: '4px' }}>{built.path}</div> : null}
           </Note>
         ) : null}
+        {row.link.updateError ? <Note tone="danger">{row.link.updateError}</Note> : null}
         <p class="muted">
           {row.link.upgradeNeeded
             ? `${name}${current ? ` (v${current})` : ''} needs a compatible build for this panel${row.relay?.bots.some((b) => b.transcription) ? '.' : ', including transcription setup.'}`
@@ -302,7 +308,11 @@ export function ConfirmRelayUpgrade() {
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="upgrade-title">
         <h2 id="upgrade-title">Update {s.relayName(s.relay)}?</h2>
-        <p>Download verified v{offer.version}, then restart the relay that runs inside Orca. Messages may be delayed while it reconnects. Its settings and data are kept.</p>
+        <p>
+          {s.relay.shared
+            ? `Download verified v${offer.version}, then restart the relay. Messages wait until every bot and connection is back. If one does not come back, the previous version runs again by itself.`
+            : `Download verified v${offer.version}, then restart the relay that runs inside Orca. Messages may be delayed while it reconnects. Its settings and data are kept.`}
+        </p>
         <div class="row end">
           <Button variant="ghost" onClick={() => s.set({ relayUpgrade: null })}>Cancel</Button>
           <Button variant="primary" icon="download" onClick={() => s.upgradeRelay()}>Update and restart</Button>
@@ -320,7 +330,10 @@ export function ConfirmLocalRelayBuild() {
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="local-build-title">
         <h2 id="local-build-title">Use this build for {s.relayName(s.relay)}?</h2>
-        <p>Orca will verify and run a copy with your user’s access, then restart this relay. Its settings and data are kept.</p>
+        <p>
+          Orca will verify and run a copy with your user’s access, then restart this relay.{' '}
+          {s.relay.shared ? 'If a bot or a connection does not come back, the previous version runs again by itself.' : 'Its settings and data are kept.'}
+        </p>
         <Facts items={[
           { label: 'Executable', value: <span class="mono" style={{ overflowWrap: 'anywhere' }}>{offer.path}</span> },
           { label: 'SHA-256', value: <span class="mono" style={{ overflowWrap: 'anywhere' }}>{offer.sha256}</span> }
@@ -349,7 +362,9 @@ function RemoveRelayCard({ row }: { row: RelayRow }) {
   return (
     <Card title="Remove relay" icon="trash">
       <div class="stack">
-        <p class="muted small">Stops it and deletes its service, its settings and everything it keeps. You confirm first.</p>
+        <p class="muted small">
+          Stops it and deletes its service, its settings and everything it keeps{row.shared ? ', for every bot. To take out one bot, use the Bots tab' : ''}. You confirm first.
+        </p>
         <div class="row">
           <Button icon="trash" variant="danger" onClick={() => s.askRemove()}>
             Remove {s.relayName(row)}…
@@ -365,14 +380,22 @@ export function ConfirmRemove() {
   const s = useStore()
   const row = s.relay
   if (!s.state.confirmRemove || !row?.link.mode) return null
-  const name = nameOf(s.state.view?.bots ?? [], row.key)
+  const { bots } = s.state.view!
+  const name = row.shared ? listed(row.bots.map((id) => nameOf(bots, id))) || 'your bots' : nameOf(bots, row.key)
+  const connections = row.relay?.connectors ?? []
   return (
     <div class="modal-back" role="presentation">
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="remove-title">
         <h2 id="remove-title">
           <Icon name="trash" />
-          Remove the relay from {name}?
+          {row.shared ? 'Remove the shared relay?' : `Remove the relay from ${name}?`}
         </h2>
+        {row.shared && row.bots.length ? (
+          <Note tone="warn">
+            {name} {row.bots.length > 1 ? 'lose their' : 'loses its'} relay
+            {connections.length ? `, and these connections go: ${listed(connections.map((c) => `${titleOf(c)}${c.account ? ` (${c.account})` : ''}`))}` : ''}.
+          </Note>
+        ) : null}
         <p>This cannot be undone. It:</p>
         <ul class="list-plain">
           <li>stops the relay and removes its {row.link.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
@@ -380,16 +403,7 @@ export function ConfirmRemove() {
           <li>deletes its data: the WhatsApp session (the phone must link again), history, and messages still waiting;</li>
           <li>takes the orca-relay tool away from {name} and forgets the relay in this plugin.</li>
         </ul>
-        <label class="row">
-          <input type="checkbox" checked={s.state.keepWebhook} disabled={!!s.state.busy}
-            onChange={(e) => s.set({ keepWebhook: e.currentTarget.checked })} />
-          Keep webhook
-        </label>
-        <p class="muted small">
-          {s.state.removeHookId === undefined
-            ? `If its webhook is one of ${name}’s in this Orca, removal also deletes that automation and its run history unless you keep it.`
-            : 'Removal also deletes the bound webhook automation and its run history unless you keep it.'}
-        </p>
+        <KeepWebhook several={row.shared} />
         {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
         <div class="row end">
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: false })}>
@@ -404,8 +418,52 @@ export function ConfirmRemove() {
   )
 }
 
+/** Whether a removal leaves the webhook automation in Orca. */
+export function KeepWebhook({ several = false }: { several?: boolean }) {
+  const s = useStore()
+  const known = several ? s.state.removeHookIds : s.state.removeHookId
+  return (
+    <>
+      <label class="row">
+        <input type="checkbox" checked={s.state.keepWebhook} disabled={!!s.state.busy}
+          onChange={(e) => s.set({ keepWebhook: e.currentTarget.checked })} />
+        {several ? 'Keep webhooks' : 'Keep webhook'}
+      </label>
+      <p class="muted small">
+        {several ? 'Removal also deletes the webhook automation of each bot in this Orca, with its run history, unless you keep them.'
+          : known === undefined ? 'If its webhook is one of this bot’s in this Orca, removal also deletes that automation and its run history unless you keep it.'
+            : 'Removal also deletes the bound webhook automation and its run history unless you keep it.'}
+      </p>
+    </>
+  )
+}
+
+/** Stopping the shared relay silences all its bots. */
+export function ConfirmStop() {
+  const s = useStore()
+  const row = s.relay
+  if (!s.state.confirmStop || !row) return null
+  const names = row.bots.map((id) => nameOf(s.state.view!.bots, id))
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="stop-title">
+        <h2 id="stop-title">Stop the relay?</h2>
+        <p>{listed(names)} get no messages and cannot answer until you start it again.</p>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmStop: false })}>Cancel</Button>
+          <Button variant="primary" icon="stop" onClick={() => s.stop()}>Stop relay</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /** Why a relay whose bot Orca does not have was not removed by itself. */
 function whyLeft(l: LeftRelay): string {
+  if (l.shared) {
+    return l.why === 'failed' ? `${l.bot} is not in Orca any more, and taking it out of the shared relay did not finish. ${l.error ?? ''}`
+      : `Orca does not list ${l.bot} as a bot of this computer. That list may be incomplete, or the bot may belong to another Orca profile, so it was not taken out of the shared relay by itself.`
+  }
   if (l.why === 'failed') return `${l.bot} is not in Orca any more, and removing its relay did not finish. ${l.error ?? ''}`
   if (l.why === 'waiting') {
     return `${l.bot} was deleted in Orca. Its relay was not removed by itself, because messages ${l.sends ? 'are' : 'may be'} waiting in it and stopping it sends them to its webhook.`
@@ -419,12 +477,12 @@ export function LeftRelays() {
   return (
     <>
       {(s.state.view?.left ?? []).map((l) => (
-        <Card key={l.botId} title="Relay without a bot" icon="trash">
+        <Card key={l.botId} title={l.shared ? 'Bot not in Orca' : 'Relay without a bot'} icon="trash">
           <div class="stack">
             <Note tone={l.why === 'failed' ? 'danger' : 'warn'}>{whyLeft(l)}</Note>
             <div class="row">
               <Button icon="trash" variant="danger" onClick={() => s.askRemoveLeft(l.botId)}>
-                Remove relay of {l.bot}…
+                {l.shared ? `Remove ${l.bot} from the relay…` : `Remove relay of ${l.bot}…`}
               </Button>
             </div>
           </div>
@@ -443,16 +501,22 @@ export function ConfirmRemoveLeft() {
       <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="remove-left-title">
         <h2 id="remove-left-title">
           <Icon name="trash" />
-          Remove the relay of {l.bot}?
+          {l.shared ? `Remove ${l.bot} from the relay?` : `Remove the relay of ${l.bot}?`}
         </h2>
-        <p>This cannot be undone. On this computer only, it:</p>
-        <ul class="list-plain">
-          <li>stops the relay and removes its {l.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
-          <li>deletes its settings and its data, with the WhatsApp session and history{l.sends === undefined ? ', and messages still waiting' : ''}.</li>
-        </ul>
+        {l.shared ? (
+          <p>This cannot be undone. On this computer only, it deletes what the shared relay keeps for {l.bot}: its settings, history, and messages still waiting. The relay, its connections and the other bots go on.</p>
+        ) : (
+          <>
+            <p>This cannot be undone. On this computer only, it:</p>
+            <ul class="list-plain">
+              <li>stops the relay and removes its {l.mode === 'service' ? 'logon service (scheduled task)' : 'start with Orca'};</li>
+              <li>deletes its settings and its data, with the WhatsApp session and history{l.sends === undefined ? ', and messages still waiting' : ''}.</li>
+            </ul>
+          </>
+        )}
         <p class="muted small">Nothing changes on other computers, and accounts and webhooks are left as they are: a copy of this bot there keeps working.</p>
-        {l.why === 'unlisted' ? <Note tone="warn">If {l.bot} still exists on this computer, such as in another Orca profile, it loses this relay.</Note> : null}
-        {l.sends === undefined ? null : (
+        {l.why === 'unlisted' ? <Note tone="warn">If {l.bot} still exists on this computer, such as in another Orca profile, it loses {l.shared ? 'its place in this relay' : 'this relay'}.</Note> : null}
+        {l.shared || l.sends === undefined ? null : (
           <Note tone="warn">
             {l.sends
               ? `${l.sends} ${l.sends === 1 ? 'message is' : 'messages are'} waiting. Stopping the relay still sends ${l.sends === 1 ? 'it' : 'them'} to its webhook.`
@@ -465,7 +529,7 @@ export function ConfirmRemoveLeft() {
             Cancel
           </Button>
           <Button icon="trash" variant="danger" busy="removeLeft" onClick={() => s.removeLeft()}>
-            Remove relay
+            {l.shared ? `Remove ${l.bot}` : 'Remove relay'}
           </Button>
         </div>
       </div>

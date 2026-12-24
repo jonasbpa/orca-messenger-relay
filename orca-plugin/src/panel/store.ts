@@ -130,6 +130,12 @@ export type State = {
   confirmProgram: boolean
   keepWebhook: boolean
   removeHookId?: string | null
+  /** Every webhook a removal of the shared relay names; undefined: it cannot name them all. */
+  removeHookIds?: string[]
+  /** The bot whose removal from the shared relay is being confirmed. */
+  confirmBot: string | null
+  /** Stopping a relay that serves several bots is being confirmed. */
+  confirmStop: boolean
   confirmWebhookId: string | null
   /** Replace was pressed on the saved signing secret: its field asks for the new one. */
   replaceSecret: boolean
@@ -186,6 +192,8 @@ export function initial(): State {
     removeError: null,
     confirmProgram: false,
     keepWebhook: false,
+    confirmBot: null,
+    confirmStop: false,
     confirmWebhookId: null,
     replaceSecret: false,
     replaceUrl: false,
@@ -266,6 +274,11 @@ export class Store {
   get relays(): RelayRow[] {
     const { relays = [], left = [] } = this.state.view ?? {}
     return relays.filter((r) => !left.some((l) => l.botId === r.key))
+  }
+
+  /** The relay for several bots of this computer, when there is one. */
+  get shared(): RelayRow | undefined {
+    return this.state.view?.relays.find((r) => r.shared)
   }
 
   /** What to call a relay. */
@@ -416,6 +429,7 @@ export class Store {
     this.set({ relayUpgrade: null })
     await this.act('upgrade', () => this.bridge.request('relay.upgrade', { relay: relay.key, ...offer }, SLOW),
       `The relay is running on v${offer.version}.`)
+    this.stillUpdating(relay.key)
   }
 
   get canSelectLocalBuild(): boolean {
@@ -467,6 +481,12 @@ export class Store {
     await this.act('upgrade', () => this.bridge.request('relay.useLocalBuild', {
       relay: relay.key, reviewId: offer.reviewId, trusted: true
     }, SLOW), `The relay is running on the selected build.`)
+    this.stillUpdating(relay.key)
+  }
+
+  /** An update that takes longer than Orca lets a request take goes on in the worker. */
+  private stillUpdating(key: string): void {
+    if (this.row(key)?.link.updating) this.toast('info', 'The update is still being checked. This tab shows how it ends.')
   }
 
   create(): Promise<boolean> {
@@ -474,8 +494,8 @@ export class Store {
     if (!bot) return Promise.resolve(false)
     return this.act(
       'create',
-      () => this.bridge.request('relay.create', { botId: bot.id, mode: this.state.setupMode }, SLOW),
-      'Relay set up and running.'
+      () => this.bridge.request('relay.create', { botId: bot.id, mode: this.shared?.link.mode ?? this.state.setupMode }, SLOW),
+      this.shared ? `${bot.name} is in the shared relay now.` : 'Relay set up and running.'
     )
   }
 
@@ -509,8 +529,16 @@ export class Store {
     return this.act('start', () => this.bridge.request('relay.start', { relay: relay.key }, SLOW), 'Relay started.')
   }
 
+  /** Stopping a relay silences every bot in it, so with more than one that is said first. */
+  askStop(): Promise<boolean> {
+    if ((this.relay?.bots.length ?? 0) < 2) return this.stop()
+    this.set({ confirmStop: true })
+    return Promise.resolve(false)
+  }
+
   stop(): Promise<boolean> {
     const relay = this.relay
+    this.set({ confirmStop: false })
     if (!relay) return Promise.resolve(false)
     return this.act('stop', () => this.bridge.request('relay.stop', { relay: relay.key }, SLOW), 'Relay stopped.')
   }
@@ -1113,47 +1141,73 @@ export class Store {
     return this.save(`autoleave:${c.id}`, c, { autoLeave: on }, on ? 'The bot leaves groups you have not allowed.' : 'Auto-leave is off.')
   }
 
-  /** Removes the relay the panel set up for this bot (after the owner confirmed). */
+  /** Removes a relay the panel set up (after the owner confirmed). */
   askRemove(): void {
-    this.set({ confirmRemove: true, removeError: null, keepWebhook: false, removeHookId: this.boundHook() })
+    this.set({ confirmRemove: true, removeError: null, keepWebhook: false, ...this.boundHooks() })
   }
 
-  /** The relay's webhook as the confirmation names it; undefined when the relay cannot say (it is
+  /** The relay's webhooks as the confirmation names them. */
+  private boundHooks(): Pick<State, 'removeHookId' | 'removeHookIds'> {
+    const bots = this.relay?.relay?.bots
+    if (!this.relay?.shared) return { removeHookId: this.boundHook(bots?.[0]), removeHookIds: undefined }
+    // One that cannot say leaves the looking up to the worker.
+    const ids = bots?.every((b) => b.webhook) ? bots.flatMap((b) => b.webhook?.orcaHookId ?? []) : undefined
+    return { removeHookId: undefined, removeHookIds: ids }
+  }
+
+  /** A bot's webhook as a confirmation names it; undefined when the relay cannot say (it is
    *  stopped, or its webhook is not Orca's): the worker then looks it up. */
-  private boundHook(): string | null | undefined {
-    const webhook: BotPart['webhook'] = this.relay?.relay?.bots[0]?.webhook
+  private boundHook(part: BotPart | undefined): string | null | undefined {
+    const webhook = part?.webhook
     return webhook?.configured ? webhook.orcaHookId ?? undefined : webhook ? null : undefined
+  }
+
+  askRemoveBot(id: string): void {
+    this.set({ confirmBot: id, removeError: null, keepWebhook: false, removeHookId: this.boundHook(partOf(this.shared, id)) })
+  }
+
+  /** Takes a bot out of the shared relay. The relay and its other bots go on. */
+  async removeBot(): Promise<boolean> {
+    const { confirmBot: id, keepWebhook, removeHookId } = this.state
+    if (!id) return false
+    const done = `${nameOf(this.state.view?.bots ?? [], id)} was taken out of the relay.`
+    const removed = await this.removal('removeBot', () =>
+      this.bridge.request('relay.removeBot', { botId: id, keepWebhook, expectedHookId: removeHookId }, SLOW), done)
+    if (removed) this.set({ confirmBot: null })
+    else {
+      await this.refresh()
+      this.set(this.shared?.bots.includes(id) ? { removeHookId: this.boundHook(partOf(this.shared, id)) } : { confirmBot: null })
+    }
+    return removed
+  }
+
+  /** One removal. What was left in place is said until dismissed; a failure goes to the
+   *  confirmation, which stays open. */
+  private async removal(key: string, work: () => Promise<unknown>, done: string): Promise<boolean> {
+    this.set({ removeError: null })
+    let answer: { notice?: string } | null = null
+    await this.act(key, async () => (answer = await work() as View & { notice?: string }), done)
+    const { notice } = (answer ?? {}) as { notice?: string }
+    if (answer && notice) this.set({ toast: { tone: 'info', text: `${done} ${notice}`, at: Date.now(), stays: true } })
+    if (!answer) this.set({ removeError: this.state.toast?.text ?? null, toast: null })
+    return !!answer
   }
 
   async removeRelay(): Promise<boolean> {
     const row = this.relay
     if (!row) return false
-    const name = nameOf(this.state.view?.bots ?? [], row.key)
-    const { keepWebhook, removeHookId } = this.state
-    this.set({ removeError: null })
-    let removed = false
-    let notice: string | undefined
-    await this.act(
-      'removeRelay',
-      async () => {
-        const next = await this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId }, SLOW) as View & { notice?: string }
-        removed = true
-        notice = next.notice
-        return next
-      },
-      `The relay was removed from ${name}.`
-    )
+    const { keepWebhook, removeHookId, removeHookIds } = this.state
+    const removed = await this.removal('removeRelay', () =>
+      this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId, expectedHookIds: removeHookIds }, SLOW),
+    row.shared ? 'The shared relay was removed.' : `The relay was removed from ${nameOf(this.state.view?.bots ?? [], row.key)}.`)
     if (removed) {
       this.set({ confirmRemove: false, relayKey: null })
-      if (notice) this.set({ toast: { tone: 'info', text: `The relay was removed from ${name}. ${notice}`, at: Date.now(), stays: true } })
       return true
     }
-    // The confirmation stays open with the reason, over what the relay looks like now: some steps
-    // may be done, and the next press goes on from there.
-    this.set({ removeError: this.state.toast?.text ?? null, toast: null })
+    // The confirmation stays open over what the relay looks like now: some steps may be done, and
+    // the next press goes on from there. It is gone after all when only the answer took too long.
     await this.refresh()
-    // Gone after all, such as when only the answer took too long.
-    this.set(this.row(row.key)?.link.mode ? { removeHookId: this.boundHook() } : { confirmRemove: false })
+    this.set(this.row(row.key)?.link.mode ? this.boundHooks() : { confirmRemove: false })
     return false
   }
 
@@ -1167,22 +1221,14 @@ export class Store {
   }
 
   async removeLeft(): Promise<boolean> {
-    const relay = this.leftToRemove
-    if (!relay) return false
-    this.set({ removeError: null })
-    let notice: string | undefined
-    let removed = false
-    await this.act('removeLeft', async () => {
-      const next = await this.bridge.request('relay.removeLeft', { botId: relay.botId }, SLOW) as View & { notice?: string }
-      removed = true
-      notice = next.notice
-      return next
-    }, `The relay of ${relay.bot} was removed.`)
+    const left = this.leftToRemove
+    if (!left) return false
+    const removed = await this.removal('removeLeft', () => this.bridge.request('relay.removeLeft', { botId: left.botId }, SLOW),
+      left.shared ? `${left.bot} was taken out of the relay.` : `The relay of ${left.bot} was removed.`)
     if (removed) {
-      this.set({ confirmLeft: null, ...(notice ? { toast: { tone: 'info', text: `The relay of ${relay.bot} was removed. ${notice}`, at: Date.now(), stays: true } } : {}) })
+      this.set({ confirmLeft: null })
       return true
     }
-    this.set({ removeError: this.state.toast?.text ?? null, toast: null })
     await this.refresh()
     if (!this.leftToRemove) this.set({ confirmLeft: null, toast: this.state.removeError ? { tone: 'danger', text: this.state.removeError, at: Date.now() } : null })
     return false
