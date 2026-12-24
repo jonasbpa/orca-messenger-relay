@@ -821,21 +821,21 @@ mod tests {
     fn legacy_setting_names_are_imported_and_current_names_win() {
         let mut raw = Env::new();
         merge_dotenv(
-            "ORION_RELAY_TOKEN=0123456789abcdef0123456789abcdef
-ORION_ORCA_WEBHOOK_URL=https://example.invalid/hook
-ORION_ORCA_WEBHOOK_TOKEN=hooktoken
-ORION_WHATSAPP_ENABLED=false
+            "ATLAS_RELAY_TOKEN=0123456789abcdef0123456789abcdef
+ATLAS_ORCA_WEBHOOK_URL=https://example.invalid/hook
+ATLAS_ORCA_WEBHOOK_TOKEN=hooktoken
+ATLAS_WHATSAPP_ENABLED=false
 ",
             &mut raw,
         );
-        assert_eq!(detect_prefix(&raw), "ORION");
-        let env = normalize_env(&raw, "ORION");
+        assert_eq!(detect_prefix(&raw), "ATLAS");
+        let env = normalize_env(&raw, "ATLAS");
         assert_eq!(env.get("RELAY_API_TOKEN").map(String::as_str), Some("0123456789abcdef0123456789abcdef"));
         assert_eq!(env.get("RELAY_WEBHOOK_URL").map(String::as_str), Some("https://example.invalid/hook"));
         assert_eq!(env.get("RELAY_WEBHOOK_TOKEN").map(String::as_str), Some("hooktoken"));
 
-        raw.insert("ORION_WEBHOOK_URL".into(), "https://example.invalid/current".into());
-        let env = normalize_env(&raw, "ORION");
+        raw.insert("ATLAS_WEBHOOK_URL".into(), "https://example.invalid/current".into());
+        let env = normalize_env(&raw, "ATLAS");
         assert_eq!(env.get("RELAY_WEBHOOK_URL").map(String::as_str), Some("https://example.invalid/current"));
     }
 

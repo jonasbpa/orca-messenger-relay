@@ -20,7 +20,7 @@ const rowOf = (who: { id: string; name: string }, connectors: Connector[]): Rela
   program: { binary: setup.binary, binaryVersion: setup.binaryVersion }
 })
 const alone: View = { selected: bot.id, bots: [bot], relays: [], setup }
-const other = { id: 'bot-2', name: 'Lume' }
+const other = { id: 'bot-2', name: 'Juno' }
 /** Two bots in the relay for several. */
 const several = (connectors: Connector[], more: RelayRow[] = []): View => {
   const parts = [bot, other].map((b) => ({ ...shownRelay(relayInfo(), b.id).bots[0], name: b.name, channels: {} }))
@@ -296,7 +296,7 @@ test('held parts are turned on one by one, and settings go to the bot shown', as
   assert.ok(await s.turnOn(SHARED, 'bots', 'bot-2'))
   assert.deepEqual(asked.at(-1), ['relay.turnOn', { relay: SHARED, kind: 'bots', id: 'bot-2' }])
   s.openBot('bot-2')
-  assert.equal(s.shown?.link && s.shown.relay?.botName, 'Lume')
+  assert.equal(s.shown?.link && s.shown.relay?.botName, 'Juno')
   assert.ok(await s.saveSettings('quiet', { quietMs: 0 }, ''))
   assert.deepEqual(asked.at(-1), ['relay.saveSettings', { botId: 'bot-2', quietMs: 0 }])
   assert.ok(await s.savePrograms(SHARED, { model: '/m.bin' }, ''))
@@ -770,7 +770,7 @@ test('a bot joins the shared relay, and leaves it with what the confirmation nam
   s.set({ setupMode: 'orca' })
   assert.ok(await s.create())
   assert.deepEqual(asked.at(-1), ['relay.create', { botId: other.id, mode: 'service' }])
-  assert.equal(s.state.toast?.text, 'Lume is in the shared relay now.')
+  assert.equal(s.state.toast?.text, 'Juno is in the shared relay now.')
 
   s.askRemoveBot(other.id)
   assert.ok(!(await s.removeBot()))
@@ -782,7 +782,7 @@ test('a bot joins the shared relay, and leaves it with what the confirmation nam
   assert.equal(s.state.confirmBot, null)
   const toast = s.state.toast as State['toast']
   assert.ok(toast?.stays)
-  assert.equal(toast.text, 'Lume was taken out of the relay. Its webhook was left.')
+  assert.equal(toast.text, 'Juno was taken out of the relay. Its webhook was left.')
 })
 
 test('stopping or removing the shared relay is confirmed for every bot in it', async () => {

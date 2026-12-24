@@ -10,7 +10,7 @@ import { mountStrict } from './strict-host'
 import * as main from './worker'
 
 const NOVA = { id: 'bot-1', name: 'Nova' }
-const LUME = { id: 'bot-2', name: 'Lume' }
+const JUNO = { id: 'bot-2', name: 'Juno' }
 const PROGRAM = '/home/u/.local/share/orca-relay/bin/orca-relay'
 const CLI = '/opt/orca/bin/orca'
 const CONFIG = '/home/u/.config/orca-relay/bots/shared/relay.toml'
@@ -30,7 +30,7 @@ afterEach(async () => {
 type Options = { bots?: typeof NOVA[]; inRelay?: typeof NOVA[]; mode?: 'orca' | 'service' }
 
 /** `inRelay`: the bots of a relay for several that is there and runs; without it there is none. */
-async function scene({ bots = [NOVA, LUME], inRelay, mode = 'orca' }: Options = {}) {
+async function scene({ bots = [NOVA, JUNO], inRelay, mode = 'orca' }: Options = {}) {
   /** What the relay does, and what goes wrong with a version of it. */
   const world = {
     bots: [] as typeof NOVA[],
@@ -218,24 +218,24 @@ test('the first bot makes the relay for several, the next ones join it while it 
   assert.deepEqual(s.world.services.filter((x) => !x.startsWith('uninstall')), ['install shared', 'start shared'])
   const { pid } = s.world.running!
   // How it runs was chosen with the first one.
-  const both = await s.worker.request('relay.create', { botId: LUME.id, mode: 'orca' })
-  assert.deepEqual(shared(both)?.bots, [NOVA.id, LUME.id])
+  const both = await s.worker.request('relay.create', { botId: JUNO.id, mode: 'orca' })
+  assert.deepEqual(shared(both)?.bots, [NOVA.id, JUNO.id])
   assert.equal(shared(both)?.link.mode, 'service')
   assert.equal(both.relays.length, 1)
   assert.equal(s.world.running!.pid, pid, 'the relay was not started again')
-  assert.deepEqual(s.world.calls, [NOVA, LUME].map((b) => `POST /v1/bots ${JSON.stringify({ ...b, sendDirs: [`${home(b)}/outbox`] })}`))
+  assert.deepEqual(s.world.calls, [NOVA, JUNO].map((b) => `POST /v1/bots ${JSON.stringify({ ...b, sendDirs: [`${home(b)}/outbox`] })}`))
   await until(() => s.world.tools.size === 2)
-  assert.equal(s.world.tools.get(LUME.id), `"${PROGRAM}" mcp --bot ${LUME.id}`)
-  await assert.rejects(s.worker.request('relay.create', { botId: LUME.id, mode: 'service' }), /already has a relay/)
+  assert.equal(s.world.tools.get(JUNO.id), `"${PROGRAM}" mcp --bot ${JUNO.id}`)
+  await assert.rejects(s.worker.request('relay.create', { botId: JUNO.id, mode: 'service' }), /already has a relay/)
   assert.deepEqual(s.host.data().storage.managed ?? {}, {}, 'its record is not in the storage of one profile')
   assert.deepEqual([s.record()?.mode, s.record()?.binary, s.record()?.fresh], ['service', PROGRAM, undefined])
 })
 
 test('two bots set up at the same time end up in one relay', async () => {
   const s = await scene()
-  await Promise.all([NOVA, LUME].map((b) => s.worker.request('relay.create', { botId: b.id, mode: 'orca' })))
+  await Promise.all([NOVA, JUNO].map((b) => s.worker.request('relay.create', { botId: b.id, mode: 'orca' })))
   const view = await s.worker.request('relay.view')
-  assert.deepEqual(view.relays.map((r) => [r.key, r.bots]), [[SHARED, [NOVA.id, LUME.id]]])
+  assert.deepEqual(view.relays.map((r) => [r.key, r.bots]), [[SHARED, [NOVA.id, JUNO.id]]])
   assert.equal(s.sys.children.length, 1)
 })
 
@@ -256,57 +256,57 @@ test('a relay the owner stopped is not started by adding a bot', async () => {
   assert.equal(s.world.running, null)
   const view = await s.worker.request('relay.view')
   assert.deepEqual([shared(view)?.bots, shared(view)?.link.running, shared(view)?.link.stopped], [[NOVA.id], false, true], 'its bots are known from its settings')
-  await assert.rejects(s.worker.request('relay.create', { botId: LUME.id, mode: 'orca' }), /shared relay is stopped/)
+  await assert.rejects(s.worker.request('relay.create', { botId: JUNO.id, mode: 'orca' }), /shared relay is stopped/)
   await s.worker.request('relay.start', { relay: SHARED })
-  assert.deepEqual(shared(await s.worker.request('relay.create', { botId: LUME.id, mode: 'orca' }))?.bots, [NOVA.id, LUME.id])
+  assert.deepEqual(shared(await s.worker.request('relay.create', { botId: JUNO.id, mode: 'orca' }))?.bots, [NOVA.id, JUNO.id])
 })
 
 test('a bot is taken out with its webhook, tool and data; the relay and the others go on', async () => {
-  const s = await scene({ inRelay: [NOVA, LUME] })
+  const s = await scene({ inRelay: [NOVA, JUNO] })
   await until(() => !!s.world.running)
-  s.world.tools.set(LUME.id, `"${PROGRAM}" mcp --bot ${LUME.id}`)
-  s.sys.files.set(`/home/u/.local/share/orca-relay/bots/${LUME.id}/relay.db`, 'messages')
+  s.world.tools.set(JUNO.id, `"${PROGRAM}" mcp --bot ${JUNO.id}`)
+  s.sys.files.set(`/home/u/.local/share/orca-relay/bots/${JUNO.id}/relay.db`, 'messages')
   const { pid } = s.world.running!
-  await assert.rejects(s.worker.request('relay.removeBot', { botId: LUME.id, keepWebhook: false, expectedHookId: hookOf(NOVA) }), /webhook changed since/)
+  await assert.rejects(s.worker.request('relay.removeBot', { botId: JUNO.id, keepWebhook: false, expectedHookId: hookOf(NOVA) }), /webhook changed since/)
   assert.deepEqual(s.world.calls, [])
-  const view = await s.worker.request('relay.removeBot', { botId: LUME.id, keepWebhook: false, expectedHookId: hookOf(LUME) })
+  const view = await s.worker.request('relay.removeBot', { botId: JUNO.id, keepWebhook: false, expectedHookId: hookOf(JUNO) })
   assert.equal(view.notice, undefined)
   assert.deepEqual(shared(view)?.bots, [NOVA.id])
   assert.deepEqual(s.world.hooks.map((h) => h.botId), [NOVA.id])
-  assert.ok(!s.world.tools.has(LUME.id))
-  assert.ok(![...s.sys.files.keys()].some((f) => f.startsWith(`/home/u/.local/share/orca-relay/bots/${LUME.id}/`)))
+  assert.ok(!s.world.tools.has(JUNO.id))
+  assert.ok(![...s.sys.files.keys()].some((f) => f.startsWith(`/home/u/.local/share/orca-relay/bots/${JUNO.id}/`)))
   assert.equal(s.world.running!.pid, pid)
   // The last one leaves an empty relay, which a bot can join again.
   await s.worker.request('relay.removeBot', { botId: NOVA.id, keepWebhook: true })
   assert.deepEqual(s.world.hooks.map((h) => h.botId), [NOVA.id])
   assert.deepEqual(shared(await s.worker.request('relay.view'))?.bots, [])
-  assert.deepEqual(shared(await s.worker.request('relay.create', { botId: LUME.id, mode: 'orca' }))?.bots, [LUME.id])
+  assert.deepEqual(shared(await s.worker.request('relay.create', { botId: JUNO.id, mode: 'orca' }))?.bots, [JUNO.id])
 })
 
 test('a bot deleted in Orca is dropped at the second look; the relay is never stopped for it', async () => {
-  const s = await scene({ inRelay: [NOVA, LUME], mode: 'service' })
+  const s = await scene({ inRelay: [NOVA, JUNO], mode: 'service' })
   const { pid } = s.world.running!
   let clock = 1_000_000
   main.deps.now = () => clock
   await main.checkBots()
   s.world.listed = [NOVA]
   s.world.folders = [NOVA]
-  await s.sys.remove(home(LUME))
+  await s.sys.remove(home(JUNO))
   s.world.removeFails = 'the disk is full'
   for (let look = 0; look < 2; look++) {
-    assert.deepEqual(s.world.bots.map((b) => b.id), [NOVA.id, LUME.id], 'one look is not enough')
+    assert.deepEqual(s.world.bots.map((b) => b.id), [NOVA.id, JUNO.id], 'one look is not enough')
     clock += 300000
     await main.checkBots()
   }
   // What went wrong is said, and by itself it is not tried again.
   const left = (await s.worker.request('relay.view')).left
-  assert.deepEqual(left?.map((l) => [l.botId, l.bot, l.why, l.shared]), [[LUME.id, 'Lume', 'failed', true]])
+  assert.deepEqual(left?.map((l) => [l.botId, l.bot, l.why, l.shared]), [[JUNO.id, 'Juno', 'failed', true]])
   assert.match(left![0].error!, /disk is full/)
   clock += 300000
   await main.checkBots()
   assert.equal(s.world.calls.length, 1)
   s.world.removeFails = ''
-  const view = await s.worker.request('relay.removeLeft', { botId: LUME.id })
+  const view = await s.worker.request('relay.removeLeft', { botId: JUNO.id })
   assert.deepEqual([shared(view)?.bots, view.left], [[NOVA.id], undefined])
   assert.deepEqual([s.world.running?.pid, s.world.services], [pid, []])
   assert.equal(s.world.hooks.length, 2, 'another copy of the bot may use its webhook')
@@ -314,20 +314,20 @@ test('a bot deleted in Orca is dropped at the second look; the relay is never st
 })
 
 test('with the relay stopped a deleted bot waits for its next start', async () => {
-  const s = await scene({ inRelay: [NOVA, LUME] })
+  const s = await scene({ inRelay: [NOVA, JUNO] })
   await s.worker.request('relay.stop', { relay: SHARED })
   let clock = 1_000_000
   main.deps.now = () => clock
   await main.checkBots()
   s.world.listed = [NOVA]
   s.world.folders = [NOVA]
-  await s.sys.remove(home(LUME))
+  await s.sys.remove(home(JUNO))
   for (let look = 0; look < 3; look++) {
     clock += 300000
     await main.checkBots()
   }
   assert.equal(s.world.running, null)
-  assert.deepEqual(s.world.bots.map((b) => b.id), [NOVA.id, LUME.id])
+  assert.deepEqual(s.world.bots.map((b) => b.id), [NOVA.id, JUNO.id])
   await s.worker.request('relay.start', { relay: SHARED })
   clock += 300000
   await main.checkBots()
@@ -336,13 +336,13 @@ test('with the relay stopped a deleted bot waits for its next start', async () =
 })
 
 test('removing the relay for several names every webhook, and takes all of it', async () => {
-  const s = await scene({ inRelay: [NOVA, LUME], mode: 'service' })
-  for (const b of [NOVA, LUME]) s.world.tools.set(b.id, `"${PROGRAM}" mcp --bot ${b.id}`)
+  const s = await scene({ inRelay: [NOVA, JUNO], mode: 'service' })
+  for (const b of [NOVA, JUNO]) s.world.tools.set(b.id, `"${PROGRAM}" mcp --bot ${b.id}`)
   s.sys.files.set('/home/u/.local/share/orca-relay/bots/other/relay.db', 'another relay')
   await assert.rejects(s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA)] }), /webhook/)
   assert.ok(s.world.running)
   await assert.rejects(s.worker.request('relay.unlink', { relay: SHARED }), /one by one/)
-  const view = await s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA), hookOf(LUME)] })
+  const view = await s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: false, expectedHookIds: [hookOf(NOVA), hookOf(JUNO)] })
   assert.deepEqual([view.relays, view.notice, s.world.hooks, s.world.tools.size, s.world.running], [[], undefined, [], 0, null])
   assert.ok(s.world.services.includes('uninstall shared'))
   assert.deepEqual([...s.sys.files.keys()].filter((f) => f.startsWith(DATA) || f === CONFIG), [])
@@ -376,7 +376,7 @@ const MARKER = `${DATA}/checking-update`
 
 for (const mode of ['orca', 'service'] as const) {
   test(`an update keeps every bot and connection, run ${mode === 'orca' ? 'inside Orca' : 'at logon'}`, async () => {
-    const s = await scene({ inRelay: [NOVA, LUME], mode })
+    const s = await scene({ inRelay: [NOVA, JUNO], mode })
     await until(() => !!s.world.running)
     const update = published(s)
     assert.deepEqual(await s.worker.request('relay.checkUpgrade', { relay: SHARED }), { version: '0.3.1', running: '0.3.0' })
@@ -403,7 +403,7 @@ const FAILURES: [string, RegExp, (s: Awaited<ReturnType<typeof scene>>) => void]
 for (const mode of ['orca', 'service'] as const) {
   for (const [what, says, breaks] of FAILURES) {
     test(`a new version that ${what} is taken back, run ${mode === 'orca' ? 'inside Orca' : 'at logon'}`, async () => {
-      const s = await scene({ inRelay: [NOVA, LUME], mode })
+      const s = await scene({ inRelay: [NOVA, JUNO], mode })
       await until(() => !!s.world.running)
       const update = published(s)
       breaks(s)
@@ -411,11 +411,11 @@ for (const mode of ['orca', 'service'] as const) {
       assert.match(failed!, /previous version runs again/)
       assert.match(failed!, says)
       const view = await s.worker.request('relay.view')
-      assert.deepEqual([shared(view)?.relay?.version, shared(view)?.bots, shared(view)?.link.mode], ['0.3.0', [NOVA.id, LUME.id], mode])
+      assert.deepEqual([shared(view)?.relay?.version, shared(view)?.bots, shared(view)?.link.mode], ['0.3.0', [NOVA.id, JUNO.id], mode])
       assert.deepEqual(Object.values(databases(s)), ['connections v1', 'messages v1', 'messages v1'], 'the databases as they were')
       assert.deepEqual([s.sys.files.has(MARKER), s.record()?.updating, s.record()?.binary], [false, undefined, PROGRAM])
       // And its bots can still be changed.
-      assert.ok(await s.worker.request('relay.removeBot', { botId: LUME.id, keepWebhook: true }))
+      assert.ok(await s.worker.request('relay.removeBot', { botId: JUNO.id, keepWebhook: true }))
     })
   }
 }

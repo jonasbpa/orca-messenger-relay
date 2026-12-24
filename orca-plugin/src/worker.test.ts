@@ -633,8 +633,8 @@ test('the bot\'s picture: an Orca mascot from Orca\'s own files, an emoji, or no
   const { sys } = setUp()
   const assets = `${sys.execPath.replace(/[\\/][^\\/]*$/, '')}/resources/app.asar.unpacked/out/renderer/assets`
   sys.files.set(`${assets}/N1-abc123.svg`, '<svg xmlns="http://www.w3.org/2000/svg"></svg>')
-  const nemo = await main.botAvatar('mascot:N1')
-  assert.ok(nemo?.kind === 'image' && nemo.src.startsWith('data:image/svg+xml;base64,'))
+  const mascot = await main.botAvatar('mascot:N1')
+  assert.ok(mascot?.kind === 'image' && mascot.src.startsWith('data:image/svg+xml;base64,'))
   assert.equal(await main.botAvatar('mascot:Z9'), null)
   assert.deepEqual(await main.botAvatar('🦊'), { kind: 'emoji', text: '🦊' })
   assert.equal(await main.botAvatar('upload:3'), null)
@@ -723,11 +723,11 @@ function sharedRelay(sys: FakeSys, relay: ReturnType<typeof fakeRelay>, port = 7
   })
   relay.info = {
     ...info, problems: [{ section: 'connection', id: 'telegram', message: 'group -200: unknown field', off: false }],
-    bots: [part(BOT.id, BOT.name, 'wh_A1b2C3d4E5f6G7h8'), part('bot-2', 'Atlas', 'wh_B1b2C3d4E5f6G7h8'), { id: 'bot-3', name: 'Lume', running: false, problem: 'its database is damaged' }]
+    bots: [part(BOT.id, BOT.name, 'wh_A1b2C3d4E5f6G7h8'), part('bot-2', 'Atlas', 'wh_B1b2C3d4E5f6G7h8'), { id: 'bot-3', name: 'Juno', running: false, problem: 'its database is damaged' }]
   } as never
   sys.files.set('/disc/shared.json', JSON.stringify({
     url: `http://127.0.0.1:${port}`, token: ADMIN, pid: 1, version: '0.5.0', configFile: '/shared/relay.toml',
-    bots: [{ id: BOT.id, name: BOT.name, token: 'k1' }, { id: 'bot-2', name: 'Atlas', token: 'k2' }, { id: 'bot-3', name: 'Lume', token: 'k3' }]
+    bots: [{ id: BOT.id, name: BOT.name, token: 'k1' }, { id: 'bot-2', name: 'Atlas', token: 'k2' }, { id: 'bot-3', name: 'Juno', token: 'k3' }]
   }))
 }
 
@@ -744,7 +744,7 @@ test('the relay for several bots is one row, next to the relay of one bot', asyn
     [SHARED, true, [BOT.id, 'bot-2', 'bot-3'], null], ['bot-4', false, ['bot-4'], null]
   ])
   assert.deepEqual(view.relays[0].relay?.problems.map((p) => p.id), ['telegram'])
-  assert.deepEqual(view.bots.map((b) => b.name), ['Atlas', 'Lume', 'Nova', 'Nova'])
+  assert.deepEqual(view.bots.map((b) => b.name), ['Atlas', 'Juno', 'Nova', 'Nova'])
   assert.deepEqual(view.setup.candidates, [], 'it is never offered to one bot')
   assert.ok(!/k1|k2|k3/.test(JSON.stringify(view)) && !JSON.stringify(view).includes(ADMIN))
   // A bot of it sees its own part, one that does not run has none.

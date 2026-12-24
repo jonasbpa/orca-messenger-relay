@@ -749,10 +749,10 @@ mod tests {
             boot_id: None,
             pid: 42,
         };
-        let found = [relay("c951", "Nemo", 7781), relay("a1b2", "Orion", 7780)];
-        assert_eq!(relay_of_bot(&found, "nemo").map(|f| f.token.as_str()), Some("t7781"));
+        let found = [relay("c951", "Nova", 7781), relay("a1b2", "Atlas", 7780)];
+        assert_eq!(relay_of_bot(&found, "nova").map(|f| f.token.as_str()), Some("t7781"));
         assert_eq!(relay_of_bot(&found, "a1b2").map(|f| f.token.as_str()), Some("t7780"));
-        assert!(relay_of_bot(&found, "Nova").is_none());
+        assert!(relay_of_bot(&found, "Vela").is_none());
         let twins = [relay("a", "Nova", 7780), relay("b", "Nova", 7780)];
         assert!(relay_of_bot(&twins, "nova").is_none(), "two bots of one name");
         assert!(relay_of_bot(&twins, "b").is_some());
