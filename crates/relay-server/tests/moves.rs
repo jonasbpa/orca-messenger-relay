@@ -102,6 +102,7 @@ const GROUP: &str = "120300000000000001@g.us";
 
 struct Running {
     base: String,
+    world: Arc<World>,
     instances: PathBuf,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     done: tokio::task::JoinHandle<anyhow::Result<Exit>>,
@@ -121,7 +122,7 @@ async fn run(file: &Path, world: &Arc<World>, instances: &Path) -> Running {
     } else {
         format!("relay-{}.json", config.api.listen.port())
     };
-    let world = world.clone();
+    let (world, seen) = (world.clone(), world.clone());
     let factory: ConnectorFactory = Arc::new(move |c| {
         Some(Arc::new(Mock { kind: c.kind.clone(), world: world.clone() }) as Arc<dyn Connector>)
     });
@@ -150,7 +151,7 @@ async fn run(file: &Path, world: &Arc<World>, instances: &Path) -> Running {
     let there = instances.join(name);
     eventually(|| there.exists() || done.is_finished()).await;
     assert!(there.exists(), "{:?}", done.await);
-    Running { base, instances: instances.to_path_buf(), stop: Some(stop), done }
+    Running { base, world: seen, instances: instances.to_path_buf(), stop: Some(stop), done }
 }
 
 impl Running {
@@ -167,6 +168,8 @@ impl Running {
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
         self.done.await.unwrap().unwrap();
+        // The next relay has connections of the same names: `send` waits for those.
+        self.world.sinks.lock().unwrap().clear();
     }
 }
 
