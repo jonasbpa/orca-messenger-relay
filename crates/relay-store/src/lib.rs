@@ -278,6 +278,21 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a program has this database open, in whatever version: each one holds a shared lock
+    /// on the file until it closes it.
+    pub fn in_use(path: &Path) -> Result<bool> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        match conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;") {
+            Ok(()) => Ok(false),
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The version of a database file, without changing or migrating it; `None`: no file.
     pub fn version_of(path: &Path) -> Result<Option<i64>> {
         if !path.is_file() {
@@ -924,6 +939,21 @@ mod tests {
             ts,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn says_whether_a_program_has_a_database_open() {
+        let dir = std::env::temp_dir().join(format!("relay-store-in-use-{}", std::process::id()));
+        let file = dir.join("relay.db");
+        assert!(!Store::in_use(&file).unwrap());
+        let store = Store::open(&file).unwrap();
+        assert!(Store::in_use(&file).unwrap());
+        store.set_kv("a", "1").unwrap();
+        assert!(Store::in_use(&file).unwrap());
+        drop(store);
+        assert!(!Store::in_use(&file).unwrap());
+        assert_eq!(Store::open(&file).unwrap().get_kv("a").unwrap().as_deref(), Some("1"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

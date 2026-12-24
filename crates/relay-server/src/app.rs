@@ -73,7 +73,7 @@ pub async fn run(
         None => Store::open(&config.database)?,
     };
     if config.central.is_some() {
-        if crate::moves::settle(&config, &store) {
+        if crate::moves::settle(&config, &store).await {
             return Ok(Exit::Restart);
         }
         crate::bots::clear_removed(&config.state_dir);

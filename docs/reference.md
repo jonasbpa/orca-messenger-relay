@@ -364,7 +364,7 @@ A `[[bot]]` also takes `token` or `token_file` (for a bot on another computer), 
 **Keys.** The relay makes a key for each bot at each start and writes it to [`shared.json`](#the-discovery-file). A bot's key (or its `token`) opens `send`, `react`, `typing`, `edit`, `delete`, `history` and `files`, for that bot only:
 
 - It writes only where it answers. The bot of a connection's private chats may also write first to anyone there, but not to another bot's group. When other bots have groups on that connection, it must give a chat's ID as the webhook body writes it: a number on Telegram, not `@name`.
-- It sends only files it received, uploaded or has in its `send_dirs`, and never one from another bot's folders or the relay's own, whatever `send_dirs` says. That covers all of `bots` in the relay's `state_dir` but its own folder, and the folders of a bot whose section has a mistake.
+- It sends only files it received, uploaded or has in its `send_dirs`, and never one from another bot's folders or the relay's own, whatever `send_dirs` says. That covers all of `bots` in the relay's `state_dir` but its own folder, the folders of a bot whose section has a mistake, everything else the relay keeps in its `state_dir` (logins, databases and their copies, records of moves, logs), its `relay.toml`, the settings of every relay that moved here (also `relay.toml.moved`), and the files that settings name for tokens and keys (`token_file`, `signing_key_file`, `tls_key`).
 - A refusal is the same whether the chat or channel belongs to another bot or to nobody.
 
 The admin and session tokens open no bot by themselves: with one, those calls, `/v1/outbox` and `/v1/test` need the header `x-relay-bot: <bot id>`. A bot's key with that header naming another bot is refused with `403`.
@@ -383,12 +383,12 @@ None of them restarts the relay, and a connection starts again only when what it
 
 ### Moving a relay into the shared one
 
-The Orca plugin does this in its Relay tab, and `orca-relay import --shared` does it for a relay whose settings come from `RELAY_*` variables or an `.env` file. Both use `POST /v1/moves` with the session token of `shared.json`. `config` is the `relay.toml` of the relay that moves, which has to be stopped, and `bot` names its bot when the file does not (`sendDirs` counts when the file has none). With `check: true` nothing changes and the relay may still run: the answer has `bot`, `connections` (their new IDs) and `notes` (what will be different), or says why it cannot move.
+The Orca plugin does this in its Relay tab, and `orca-relay import --shared` does it for a relay whose settings come from `RELAY_*` variables or an `.env` file. Both use `POST /v1/moves` with the session token of `shared.json`. `config` is the `relay.toml` of the relay that moves, which has to be stopped and to have ended: while a program still has its database open the call waits up to 10 seconds and then fails. `bot` names its bot when the file does not (`sendDirs` counts when the file has none). With `check: true` nothing changes and the relay may still run: the answer has `bot`, `connections` (their new IDs) and `notes` (what will be different), or says why it cannot move.
 
 - The bot's data folder stays where it is and is opened from there. The settings are copied. The login of a connection moves with its folder and is never copied, because two programs with one login break it.
-- The relay then waits up to a minute for each connection to come back with the same account. When one does not, everything goes back and the call fails. A move that was interrupted goes back at the next start.
+- The relay then waits up to a minute for each connection to come back with the same account. When one does not, everything goes back and the call fails. A move that was interrupted goes back at the next start. One that could not go back completely stays in `moves` with `unfinished`; `DELETE /v1/moves/{id}` tries again, also when the old `relay.toml` is gone by then.
 - The old `relay.toml` is kept as `relay.toml.moved` for the way back. It holds the tokens of the old relay.
-- The relay also answers at the old address, for that bot only, with its old API token.
+- The relay also answers at the old address, for that bot only, with its old API token. It does so until the move is taken back, the bot leaves the relay, or `DELETE /v1/moves/{id}/old-address` closes it.
 - For a bot that is here already, only the connections of the second relay move. Messages must not wait in it.
 - A relay that other computers reach (another address than loopback, `public_url`, TLS), one with a newer database, or one whose account is here already does not move.
 

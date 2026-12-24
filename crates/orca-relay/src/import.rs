@@ -705,7 +705,10 @@ async fn import_shared(global: &Global, a: &ImportArgs) -> anyhow::Result<bool> 
     let ok = res.status().is_success();
     let said: serde_json::Value = res.json().await.unwrap_or_default();
     if !ok {
-        let _ = std::fs::remove_file(&file);
+        // A move that could not go back completely still needs these settings.
+        if !move_needs(&http, &shared.owner, &std::path::absolute(&file)?).await {
+            let _ = std::fs::remove_file(&file);
+        }
         let why = said["error"].as_str().unwrap_or("the shared relay did not take it in");
         anyhow::bail!("{why}{}", if why.starts_with("bot:") { " (--bot <id>)" } else { "" });
     }
@@ -719,6 +722,15 @@ async fn import_shared(global: &Global, a: &ImportArgs) -> anyhow::Result<bool> 
     }
     println!("Do not start the old relay again: its login works in one place only.");
     Ok(true)
+}
+
+/// Whether the shared relay still has a move of this settings file; also when it cannot be asked.
+async fn move_needs(http: &reqwest::Client, relay: &crate::mcp::Found, file: &Path) -> bool {
+    let asked = http.get(format!("{}/v1/connectors", relay.url)).bearer_auth(&relay.token).send().await;
+    let Ok(res) = asked else { return true };
+    let Ok(view) = res.json::<serde_json::Value>().await else { return true };
+    let Some(moves) = view["moves"].as_array() else { return true };
+    moves.iter().any(|m| m["config"].as_str().is_some_and(|c| Path::new(c) == file))
 }
 
 pub async fn import(global: &Global, a: ImportArgs) -> anyhow::Result<bool> {

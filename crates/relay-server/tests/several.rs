@@ -812,11 +812,39 @@ async fn a_group_goes_to_another_bot() {
 async fn folders_a_bot_may_send_from_never_open_the_relays_files() {
     // The owner lets Nova send from the relay's whole folder.
     let wide = |t: String| t.replacen("name = \"Nova\"", "name = \"Nova\"\nsend_dirs = [\".\"]", 1);
-    let relay = relay_with("wide", wide, |_| {}).await;
+    let wide = |t: String| {
+        let t = wide(t);
+        t.replacen("[bot.webhook]", "[bot.webhook]\nsigning_key_file = \"keys/signing.txt\"", 1)
+    };
+    let key = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        std::fs::write(dir.join("keys/signing.txt"), "x".repeat(40)).unwrap();
+    };
+    let relay = relay_with("wide", wide, key).await;
     let nova = relay.key("nova");
     std::fs::write(relay.dir.join("connections.db-copy"), "x").unwrap();
     std::fs::write(relay.dir.join("bots").join("atlas").join("notes.txt"), "x").unwrap();
     std::fs::write(relay.dir.join("report.txt"), "x").unwrap();
+    // The rest of what the relay keeps for itself, and a file it reads a key from.
+    let own = [
+        "moves/1.json",
+        "imported/relay.toml",
+        "before-update/0.db",
+        "logs/relay.log",
+        "audit.jsonl",
+        "panel.json",
+        "arrived-while-checking.jsonl",
+        "relay.toml.moved",
+        "keys/signing.txt",
+    ];
+    for path in own {
+        std::fs::create_dir_all(relay.dir.join(path).parent().unwrap()).unwrap();
+        std::fs::write(relay.dir.join(path), "x").unwrap();
+    }
+    for path in own {
+        let body = json!({"channel": "telegram", "chatId": "42", "files": [relay.dir.join(path)]});
+        assert_eq!(relay.call(&nova, None, "POST /v1/send", Some(body)).await.0, 400, "{path}");
+    }
     for (path, status) in [
         ("report.txt", 200),
         ("relay.toml", 400),

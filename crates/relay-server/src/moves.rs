@@ -33,6 +33,8 @@ use crate::transfer::{self, Carried, For, Old};
 
 /// How long the connections have to connect here before the move goes back.
 const CONNECT: Duration = Duration::from_secs(60);
+/// How long an old relay that closed its port may take to end.
+const ENDS: Duration = Duration::from_secs(10);
 /// How long a part that was taken out may take to end.
 const END: Duration = Duration::from_secs(45);
 const FOLDER: &str = "moves";
@@ -72,6 +74,9 @@ pub(crate) struct Record {
     /// The settings file the old relay goes back with, once an undo began.
     #[serde(default)]
     settings: Option<String>,
+    /// The settings file as it was, until the move is through: going back works without the file.
+    #[serde(default)]
+    original: Option<String>,
 }
 
 /// The body of `POST /v1/moves`.
@@ -180,15 +185,41 @@ fn move_folder(from: &Path, to: &Path) -> Result<(), EditError> {
     }
 }
 
-/// Puts the files of a move back. Every step may have been done already.
-fn files_back(relay_dir: &Path, store: &Store, record: &Record) -> Result<(), EditError> {
-    let kept = retired(&record.config);
+/// The old relay as it goes back.
+fn old_of(record: &Record) -> Result<Old, EditError> {
     let text = match &record.settings {
         Some(text) => text.clone(),
-        None => std::fs::read_to_string(if record.config.exists() { &record.config } else { &kept })
-            .map_err(|e| conflict(format!("The settings of the old relay cannot be read: {e}")))?,
+        None => {
+            let kept = retired(&record.config);
+            let file = if record.config.exists() { &record.config } else { &kept };
+            match (std::fs::read_to_string(file), &record.original) {
+                (Ok(text), _) => text,
+                (Err(_), Some(text)) => text.clone(),
+                (Err(e), None) => {
+                    return Err(conflict(format!("The settings of the old relay cannot be read: {e}")));
+                }
+            }
+        }
     };
-    let old = Old::parse(&text, &record.config)?;
+    Old::parse(&text, &record.config)
+}
+
+/// Waits until no program has the data of the old relay open. Its port says less: a relay that
+/// stops closes that first, and uses its logins until it has ended.
+async fn released(database: &Path, until: tokio::time::Instant) -> Result<bool, EditError> {
+    while Store::in_use(database).map_err(stored)? {
+        if tokio::time::Instant::now() >= until {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(true)
+}
+
+/// Puts the files of a move back. Every step may have been done already.
+fn files_back(relay_dir: &Path, store: &Store, record: &mut Record) -> Result<(), EditError> {
+    let kept = retired(&record.config);
+    let old = old_of(record)?;
     for c in &record.connections {
         let (here, there) = (connector_folder(relay_dir, &c.new), old.folder(&c.old));
         // An empty one here was only made for the start.
@@ -202,6 +233,10 @@ fn files_back(relay_dir: &Path, store: &Store, record: &Record) -> Result<(), Ed
         for c in &record.connections {
             transfer::copy_stored(store, &c.new, &theirs, &c.old).map_err(stored)?;
         }
+        drop(theirs);
+        // Before it is deleted here: another try would copy nothing over it.
+        record.copied = false;
+        record.save(relay_dir)?;
     }
     for c in &record.connections {
         transfer::forget_stored(store, &c.new).map_err(stored)?;
@@ -212,18 +247,26 @@ fn files_back(relay_dir: &Path, store: &Store, record: &Record) -> Result<(), Ed
             let _ = std::fs::remove_file(&kept);
         }),
         None if record.config.exists() => Ok(()),
-        None => std::fs::rename(&kept, &record.config),
+        None if kept.exists() => std::fs::rename(&kept, &record.config),
+        None => {
+            let text = record.original.as_deref().unwrap_or_default();
+            record
+                .config
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| crate::private_file::replace(&record.config, text.as_bytes()))
+        }
     };
     settings.map_err(|e| conflict(format!("The settings of the old relay could not be put back: {e}")))
 }
 
 /// At a start: takes back the moves that did not finish. Answers whether the settings file changed,
 /// so it has to be read again.
-pub(crate) fn settle(config: &Config, store: &Store) -> bool {
+pub(crate) async fn settle(config: &Config, store: &Store) -> bool {
     let Some(file) = &config.file else { return false };
     let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.clone());
     let mut changed = false;
-    for record in records(&config.state_dir).into_iter().filter(|r| r.stage != Stage::Here) {
+    for mut record in records(&config.state_dir).into_iter().filter(|r| r.stage != Stage::Here) {
         let back = || -> Result<bool, EditError> {
             let now = std::fs::read_to_string(&file).map_err(|e| conflict(e.to_string()))?;
             let next = transfer::take_out(&now, &record.bot, &record.connections)?;
@@ -240,7 +283,17 @@ pub(crate) fn settle(config: &Config, store: &Store) -> bool {
                 continue;
             }
         }
-        match files_back(&config.state_dir, store, &record) {
+        // Somebody may have started the old relay meanwhile.
+        let ended = match old_of(&record) {
+            Ok(old) => released(&old.config.database, tokio::time::Instant::now() + ENDS).await,
+            Err(e) => Err(e),
+        };
+        let done = match ended {
+            Ok(false) => Err(conflict("The old relay runs. Stop it, then go back again.")),
+            Ok(true) => files_back(&config.state_dir, store, &mut record),
+            Err(e) => Err(e),
+        };
+        match done {
             Ok(()) => {
                 info!("the move of bot {} did not finish and was taken back", record.bot.id);
                 record.forget(&config.state_dir);
@@ -332,6 +385,7 @@ impl Plan {
             copied: false,
             door,
             settings: None,
+            original: Some(old.text()),
         };
         // The whole file as it will be, checked like any other edit.
         let file = core.config.file.as_deref().ok_or_else(|| conflict("this relay has no relay.toml"))?;
@@ -383,6 +437,11 @@ pub(crate) async fn bring(core: &Arc<Core>, ask: &Ask) -> Result<Value, EditErro
         })?),
         None => None,
     };
+    if !released(&old.config.database, tokio::time::Instant::now() + ENDS).await? {
+        return Err(conflict(
+            "The old relay is still ending what it was doing, and uses its logins until then. Try again in a moment.",
+        ));
+    }
     {
         let theirs = Store::open(&old.config.database).map_err(stored)?;
         let waits = theirs.buffered().map_err(stored)?.len();
@@ -461,6 +520,7 @@ async fn carry(core: &Arc<Core>, old: &Old, record: &mut Record) -> Result<(), E
     std::fs::rename(&record.config, retired(&record.config))
         .map_err(|e| conflict(format!("The settings file of the old relay could not be renamed: {e}.")))?;
     record.stage = Stage::Here;
+    record.original = None;
     record.save(dir)
 }
 
@@ -540,6 +600,9 @@ async fn go_back(core: &Arc<Core>, record: &mut Record) -> Result<(), EditError>
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(bot);
+    if !released(&old_of(record)?.config.database, until).await? {
+        return Err(conflict("The data of the bot is still in use."));
+    }
     files_back(dir, &core.store, record)?;
     record.forget(dir);
     Ok(())
@@ -665,6 +728,29 @@ pub(crate) async fn undo(core: &Arc<Core>, id: &str) -> Result<Value, EditError>
     core.audit.write("bot-moved-back", json!({"bot": record.bot.id}));
     info!("bot {} moved back to its own relay", record.bot.id);
     Ok(json!({"ok": true, "config": record.config, "notes": notes}))
+}
+
+/// The files and folders of relays that moved here which are out of this bot's reach: settings with
+/// tokens for every bot, and the data for every bot but its own.
+pub(crate) fn private(relay_dir: &Path, bot: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut files, mut data) = (Vec::new(), Vec::new());
+    for record in records(relay_dir) {
+        if let Ok(old) = old_of(&record) {
+            files.extend(crate::central::secret_files(&old.text(), &old.config.base_dir));
+            let c = old.config;
+            if record.bot.id != bot {
+                data.extend([c.state_dir, c.inbox_dir, c.database]);
+            }
+        }
+        files.push(record.config);
+    }
+    (files, data)
+}
+
+/// Whether a file is the settings of a relay that moved. They stay when their bot leaves.
+pub(crate) fn is_retired(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case(RETIRED))
+        && file.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with(".toml"))
 }
 
 /// Forgets the moves of a bot that leaves the relay for good, and closes its old addresses.

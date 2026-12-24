@@ -25,6 +25,8 @@ struct World {
     settings: Mutex<HashMap<String, Value>>,
     /// Logins that do not work any more.
     broken: Mutex<bool>,
+    /// A file that is there as soon as the moved connection starts: its way back is taken.
+    in_the_way: Mutex<Option<PathBuf>>,
 }
 
 struct Mock {
@@ -42,7 +44,13 @@ impl Connector for Mock {
         let id = ctx.params.instance.clone();
         let platform = if self.kind == "telegram" { "telegram" } else { "whatsapp" };
         self.world.settings.lock().unwrap().insert(id.clone(), ctx.params.settings.clone());
-        self.world.sinks.lock().unwrap().insert(id, ctx.events.clone());
+        self.world.sinks.lock().unwrap().insert(id.clone(), ctx.events.clone());
+        if id == "whatsapp-2"
+            && let Some(file) = self.world.in_the_way.lock().unwrap().take()
+        {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
         let login = std::fs::read_to_string(Path::new(&ctx.params.state_dir).join("login"));
         let broken = *self.world.broken.lock().unwrap();
         let mut status = match (platform, login) {
@@ -56,12 +64,13 @@ impl Connector for Mock {
         let mut caps = Capabilities::default();
         caps.text = Some(TextCaps::new(4000, "whatsapp"));
         caps.groups = Some(true);
+        caps.files = Some(relay_connector::FileCaps::new(1 << 20, true, true));
         Ok(InitializeResult::new(ConnectorInfo::new("mock", platform, "0"), caps))
     }
 
     async fn call(&self, command: Command) -> Result<CommandResult, ConnectorError> {
         Ok(match command {
-            Command::SendText(_) => CommandResult::sent(Some("900".into())),
+            Command::SendText(_) | Command::SendFile(_) => CommandResult::sent(Some("900".into())),
             _ => CommandResult::Empty,
         })
     }
@@ -526,6 +535,119 @@ async fn a_second_relay_of_a_bot_brings_only_its_connections() {
         (1, 1)
     );
     assert!(s.login("old/data/connectors/whatsapp"));
+    relay.stop().await;
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+async fn move_id(relay: &Running) -> String {
+    let (_, view) = relay.call("GET /v1/connectors", None).await;
+    view["moves"][0]["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trying_a_failed_undo_again_keeps_what_the_old_relay_knew() {
+    let s = setup("undo-twice").await;
+    let relay = run(&s.shared, &s.world, &s.instances).await;
+    assert_eq!(relay.call("POST /v1/moves", Some(s.ask())).await.0, 200);
+    let undo = format!("DELETE /v1/moves/{}", move_id(&relay).await);
+    // The settings file cannot be written: something else is there.
+    std::fs::create_dir_all(s.old.join("in the way")).unwrap();
+    let (status, said) = relay.call(&undo, None).await;
+    assert!(status == 409 && said["error"].as_str().unwrap().contains("could not be put back"), "{said}");
+    std::fs::remove_dir_all(&s.old).unwrap();
+    let (status, said) = relay.call(&undo, None).await;
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(s.offset("old/data/relay.db", "telegram").as_deref(), Some("77"));
+    assert_eq!(s.offset("shared/data/connections.db", "telegram"), None);
+    assert!(s.login("old/data/connectors/whatsapp") && s.old.is_file());
+    relay.stop().await;
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_is_still_ending_does_not_move() {
+    let s = setup("still-ending").await;
+    let relay = run(&s.shared, &s.world, &s.instances).await;
+    // Its port is free already; its connections and its database are still open.
+    let ending = relay_store::Store::open(&s.dir.join("old/data/relay.db")).unwrap();
+    let (status, said) = relay.call("POST /v1/moves", Some(s.ask())).await;
+    assert!(status == 409 && said["error"].as_str().unwrap().contains("still ending"), "{said}");
+    assert!(s.old.exists() && s.login("old/data/connectors/whatsapp"));
+    let (_, view) = relay.call("GET /v1/connectors", None).await;
+    assert_eq!((view["bots"].as_array().unwrap().len(), &view["moves"]), (1, &json!([])));
+    // One that ends in time moves.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        drop(ending);
+    });
+    let (status, said) = relay.call("POST /v1/moves", Some(s.ask())).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(s.login("shared/data/connectors/whatsapp-2"));
+    relay.stop().await;
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_goes_back_without_its_settings_file() {
+    let s = setup("no-file").await;
+    let settings = std::fs::read_to_string(&s.old).unwrap();
+    let relay = run(&s.shared, &s.world, &s.instances).await;
+    let obstacle = s.dir.join("old/data/connectors/whatsapp/other");
+    *s.world.broken.lock().unwrap() = true;
+    *s.world.in_the_way.lock().unwrap() = Some(obstacle.clone());
+    let (status, said) = relay.call("POST /v1/moves", Some(s.ask())).await;
+    assert!(status == 409 && said["error"].as_str().unwrap().contains("Going back failed too"), "{said}");
+    // Whoever made the file for the move deleted it.
+    std::fs::remove_file(&s.old).unwrap();
+    std::fs::remove_dir_all(obstacle.parent().unwrap()).unwrap();
+    let (status, said) = relay.call(&format!("DELETE /v1/moves/{}", move_id(&relay).await), None).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(s.login("old/data/connectors/whatsapp") && !s.login("shared/data/connectors/whatsapp-2"));
+    assert_eq!(std::fs::read_to_string(&s.old).unwrap(), settings);
+    relay.stop().await;
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_sends_what_a_move_left_behind() {
+    let s = setup("wide").await;
+    let folder = s.dir.to_string_lossy().replace('\\', "/");
+    let text = std::fs::read_to_string(&s.shared).unwrap();
+    let text = text
+        .replace("name = \"Atlas\"", &format!("name = \"Atlas\"\nsend_dirs = [\"{folder}\"]"))
+        .replace("enabled = false\npeople = []", "people = [\"15550100100\"]");
+    std::fs::write(&s.shared, text).unwrap();
+    let relay = run(&s.shared, &s.world, &s.instances).await;
+    let (status, said) = relay.call("POST /v1/moves", Some(s.ask())).await;
+    assert_eq!(status, 200, "{said}");
+    let id = move_id(&relay).await;
+    let shared: Value =
+        serde_json::from_slice(&std::fs::read(s.instances.join("shared.json")).unwrap()).unwrap();
+    let bots = shared["bots"].as_array().unwrap().clone();
+    let atlas = bots.iter().find(|b| b["id"] == "atlas").unwrap()["token"].as_str().unwrap().to_string();
+    std::fs::write(s.dir.join("report.txt"), "x").unwrap();
+    std::fs::write(s.dir.join("old/config/relay.toml.moved.bak"), "x").unwrap();
+    let send = async |path: &str| {
+        let body = json!({"channel": "whatsapp", "chatId": "15550100100@s.whatsapp.net", "files": [s.dir.join(path)]});
+        ask(&relay.base, &atlas, "POST /v1/send", Some(body)).await
+    };
+    let (status, said) = send("report.txt").await;
+    assert_eq!(status, 200, "{said}");
+    let record = format!("shared/data/moves/{id}.json");
+    let left = [
+        record.as_str(),
+        "old/config/relay.toml.moved",
+        "old/config/relay.toml.moved.bak",
+        "old/config/secret.txt",
+        "old/data/relay.db",
+    ];
+    for path in left {
+        assert!(s.dir.join(path).is_file(), "{path}");
+        assert_eq!(send(path).await.0, 400, "{path}");
+    }
+    // The settings stay when the bot leaves for good, and stay closed.
+    assert_eq!(relay.call("DELETE /v1/bots/nova", None).await.0, 200);
+    assert_eq!(send("old/config/relay.toml.moved").await.0, 400);
     relay.stop().await;
     let _ = std::fs::remove_dir_all(&s.dir);
 }

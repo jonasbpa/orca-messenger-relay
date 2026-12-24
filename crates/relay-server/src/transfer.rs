@@ -172,6 +172,10 @@ impl Old {
         Ok(Self { config, doc, base })
     }
 
+    pub fn text(&self) -> String {
+        self.doc.to_string()
+    }
+
     /// The folder of one of its connections.
     pub fn folder(&self, id: &str) -> PathBuf {
         self.config.state_dir.join("connectors").join(id)

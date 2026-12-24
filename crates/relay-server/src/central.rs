@@ -91,6 +91,31 @@ struct FileGroup {
     senders: Option<String>,
 }
 
+/// The files a settings file reads its secrets from, in any section.
+pub(crate) fn secret_files(text: &str, cwd: &Path) -> Vec<PathBuf> {
+    fn collect(value: &toml::Value, cwd: &Path, out: &mut Vec<PathBuf>) {
+        match value {
+            toml::Value::Table(t) => {
+                for (key, v) in t {
+                    match v.as_str() {
+                        Some(path) if key.to_lowercase().ends_with("file") || key == "tls_key" => {
+                            out.push(absolute(cwd, path));
+                        }
+                        _ => collect(v, cwd, out),
+                    }
+                }
+            }
+            toml::Value::Array(a) => a.iter().for_each(|v| collect(v, cwd, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(table) = toml::from_str::<toml::Table>(text) {
+        collect(&toml::Value::Table(table), cwd, &mut out);
+    }
+    out
+}
+
 /// The parsed file, when it is one for several bots.
 pub(crate) fn is_central(text: &str) -> Result<Option<toml::Table>, String> {
     // A file that is no TOML is reported by the loader, with its place.

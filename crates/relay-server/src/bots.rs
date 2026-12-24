@@ -232,6 +232,24 @@ impl Bots {
 type Before = Option<Arc<Bot>>;
 type After = Option<Arc<Bot>>;
 
+/// What a relay for several keeps in its `state_dir`, besides its database: logins, settings,
+/// records, copies, what waits and what it received. No bot sends any of it.
+const OF_THE_RELAY: [&str; 13] = [
+    "bots",
+    "connectors",
+    "media",
+    "moves",
+    "imported",
+    "programs",
+    "before-update",
+    "logs",
+    "audit.jsonl",
+    "starts.json",
+    "panel.json",
+    "checking-update",
+    crate::trial::KEPT,
+];
+
 /// In a folder whose bot was taken out of the relay while something still used it. What is there
 /// belongs to nobody: it goes at the next start, or before that bot is added again.
 const REMOVED: &str = "removed";
@@ -371,11 +389,19 @@ impl Core {
         // The folder of all bots is closed as a whole: the relay may not know whose a folder in
         // it is. Of two places that hold the file, the inner one says whose it is.
         let mut closed = self.bots.places_of_others(bot);
-        closed.push(own.join("bots"));
+        closed.extend(OF_THE_RELAY.map(|name| own.join(name)));
+        let (settings, moved) = crate::moves::private(own, bot);
+        closed.extend(moved);
         closed.retain(|p| !mine.iter().any(|m| within(real, m) && within(m, p)));
-        closed.extend([own.join("connectors"), self.config.inbox_dir.clone(), self.config.database.clone()]);
-        closed.extend(self.config.file.clone());
+        closed.extend([self.config.inbox_dir.clone(), self.config.database.clone()]);
         closed.extend(self.discovery_dir());
+        // Files with keys. One that is gone still has its copies.
+        let mut keys = settings;
+        if let Some(file) = &self.config.file {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            keys.extend(crate::central::secret_files(&text, &self.config.base_dir));
+            keys.push(file.clone());
+        }
         // SQLite keeps the newest messages next to a database (`-wal`), and a copy of a file is
         // named after it.
         let beside = |path: &Path| {
@@ -388,7 +414,11 @@ impl Core {
             real_name.to_string_lossy().to_lowercase().starts_with(&name)
                 && real.parent().is_some_and(|p| std::fs::canonicalize(dir).is_ok_and(|d| d == p))
         };
-        closed.iter().any(|path| crate::central::overlap(path, real) || (path.is_file() && beside(path)))
+        crate::moves::is_retired(real)
+            || keys.iter().any(|path| crate::central::overlap(path, real) || beside(path))
+            || closed
+                .iter()
+                .any(|path| crate::central::overlap(path, real) || (path.is_file() && beside(path)))
     }
 
     /// The ids of the bots a connection has, for the ones that can only be found by asking all.
