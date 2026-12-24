@@ -653,7 +653,7 @@ export const recordFile = (sys: Sys) => pathsOf(sys).join(sharedFolders(sys).dat
 
 /** Tries again for a moment: on Windows a file cannot be replaced while something reads it, nor read
  *  while it is being replaced. */
-async function patiently<T>(sys: Sys, work: () => Promise<T>): Promise<T> {
+export async function patiently<T>(sys: Sys, work: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await work()
@@ -722,22 +722,61 @@ export const changeShared = (sys: Sys, change: (m: Managed) => Managed): Promise
   if (m) await replaceShared(sys, change(m))
 })
 
-/** The bot whose move into the relay for several, or back, that relay has not finished, by the
- *  relay's own notes (`relay-server/src/moves.rs`); they are there also while it does not run. */
-export async function unfinishedMove(sys: Sys): Promise<string | null> {
+/** What the plugin reads of a move in the notes of the relay for several. */
+export type MoveRecord = { id: string; stage: 'going' | 'here' | 'back'; bot: { id: string; name: string }; config: string; connections: { old: string; new: string }[] }
+
+/** A record of a move, when the text is one. The relay decides the same way (`parse` in
+ *  `relay-server/src/moves.rs`; both are tested with its `tests/move-records.json`). */
+export function moveRecord(text: string, id: string): MoveRecord | null {
+  type Fields = Record<string, unknown>
+  const isText = (v: unknown): v is string => typeof v === 'string'
+  const orNone = (v: unknown, is: (v: unknown) => boolean) => v === undefined || v === null || is(v)
+  const fields = (v: unknown): v is Fields => typeof v === 'object' && v !== null && !Array.isArray(v)
+  const address = (v: unknown) => {
+    const port = isText(v) ? /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:.]+\]):(\d{1,5})$/i.exec(v)?.[1] : undefined
+    return port !== undefined && Number(port) <= 65535
+  }
+  let r: unknown
+  try {
+    r = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const whole = fields(r) && r.id === id && ['going', 'here', 'back'].includes(r.stage as string) &&
+    fields(r.bot) && isText(r.bot.id) && isText(r.bot.name) && typeof r.bot.comes === 'boolean' &&
+    (r.bot.send_dirs === undefined || (Array.isArray(r.bot.send_dirs) && r.bot.send_dirs.every(isText))) &&
+    isText(r.config) && typeof r.copied === 'boolean' &&
+    Array.isArray(r.connections) && r.connections.every((c) => fields(c) && isText(c.old) && isText(c.new) && orNone(c.account, isText)) &&
+    orNone(r.door, (d) => fields(d) && address(d.address) && orNone(d.token, isText)) && orNone(r.settings, isText) && orNone(r.original, isText)
+  return whole ? r as MoveRecord : null
+}
+
+/**
+ * The moves by the relay's own notes, which are there also while it does not run. Each has a copy
+ * for when one file is damaged; `unreadable`: the files where neither says what became of the move.
+ */
+export async function moveRecords(sys: Sys): Promise<{ records: MoveRecord[]; unreadable: string[] }> {
   const { join } = pathsOf(sys)
   const folder = join(sharedFolders(sys).dataDir, 'moves')
-  for (const name of await sys.list(folder)) {
+  const records: MoveRecord[] = []
+  const unreadable: string[] = []
+  for (const name of (await sys.list(folder)).sort()) {
     if (!name.endsWith('.json')) continue
+    const file = join(folder, name)
+    const read = async (path: string) => moveRecord(await patiently(sys, () => sys.readText(path)), name.slice(0, -'.json'.length))
     try {
-      const { stage, bot } = JSON.parse(await patiently(sys, () => sys.readText(join(folder, name)))) as { stage?: string; bot?: { id?: string; name?: string } }
-      if (stage !== 'here') return bot?.name ?? bot?.id ?? 'a bot'
-    } catch (err) {
-      // Forgotten since the folder was read.
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return 'a bot'
+      const r = await read(file).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') throw err
+        return null
+      }) ?? await read(`${file}.copy`).catch(() => null)
+      if (r) records.push(r)
+      // Forgotten since the folder was read: the relay deletes the copy first.
+      else if (await sys.exists(file)) unreadable.push(file)
+    } catch {
+      // Forgotten too.
     }
   }
-  return null
+  return { records, unreadable }
 }
 
 /** The bots in the settings of the relay for several, for while it does not run. */

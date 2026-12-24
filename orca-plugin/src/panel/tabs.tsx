@@ -4,7 +4,7 @@ import { BotsTab, ConfirmRemoveBot, ConfirmWebhookDelete } from './bots'
 import { ConfirmOneBot, pending } from './channel'
 import { ConnectionsTab } from './connections'
 import { health, localBuild, TABS, type TabId } from './logic'
-import { ConfirmLocalRelayBuild, ConfirmMove, ConfirmProgram, ConfirmRelayUpgrade, ConfirmRemove, ConfirmRemoveLeft, ConfirmStop, ConfirmUndoMove, RelayTab, relayTone } from './relay'
+import { ConfirmLocalRelayBuild, ConfirmMove, ConfirmProgram, ConfirmRelayUpgrade, ConfirmRemove, ConfirmRemoveLeft, ConfirmSetAside, ConfirmStop, ConfirmUndoMove, RelayTab, relayTone } from './relay'
 import { Dot, ErrorState, Icon, IconButton, Loading, Pill, useStore, type Tone } from './ui'
 
 const WORST: Tone[] = ['bad', 'warn', 'ok', 'off']
@@ -140,6 +140,7 @@ export function App() {
       <ConfirmStop />
       <ConfirmMove />
       <ConfirmUndoMove />
+      <ConfirmSetAside />
       <ConfirmProgram />
       <ConfirmWebhookDelete />
       <ConfirmRelayUpgrade />

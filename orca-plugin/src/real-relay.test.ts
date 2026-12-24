@@ -563,10 +563,30 @@ optIn('nothing goes while an undo is stuck, a program holds a file, or the relay
     assert.equal(await login(), 'shared')
     await assert.rejects(ask('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: await seen(SHARED) }), /has not finished/)
     assert.equal(await login(), 'shared')
+    // Its record is damaged meanwhile: the relay and the plugin go on by the copy.
+    const notes = async () => (await readdir(join(sharedData, 'moves')).catch(() => [])).map((f) => join(sharedData, 'moves', f))
+    for (const f of (await notes()).filter((f) => f.endsWith('.json'))) await writeFile(f, '')
     await rm(mine, { recursive: true })
     await ask('relay.undoMove', { config, botId: 'e2e-bot' })
     assert.equal(await login(), 'own')
     assert.equal(of(await ask('relay.view'), 'e2e-bot')?.link.running, true)
+    assert.deepEqual(await notes(), [])
+
+    // The same with the copy damaged too: nothing is guessed, and the panel has a way on.
+    await ask('relay.move', { config, botId: 'e2e-bot' })
+    await mkdir(mine, { recursive: true })
+    await writeFile(join(mine, 'other'), 'x')
+    await assert.rejects(ask('relay.undoMove', { config, botId: 'e2e-bot' }), /did not finish/)
+    assert.equal((await notes()).length, 2)
+    for (const f of await notes()) await writeFile(f, '')
+    await rm(mine, { recursive: true })
+    await assert.rejects(ask('relay.undoMove', { config, botId: 'e2e-bot' }), /Press Set aside/)
+    await assert.rejects(ask('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: await seen(SHARED) }), /Press Set aside/)
+    assert.equal(await login(), 'shared')
+    await ask('relay.setAsideMoves', { files: (await ask('relay.view')).unreadableMoves })
+    assert.equal(await login(), 'own')
+    await until('its own relay runs after setting aside', async () => of(await ask('relay.view'), 'e2e-bot')?.relay?.connectors.some((c) => c.id === id))
+    assert.deepEqual([(await ask('relay.view')).unreadableMoves, await notes()], [undefined, []])
 
     // The shared relay is killed in the middle of a move, then of an undo.
     const settled = async () => {
@@ -615,6 +635,12 @@ optIn('nothing goes while an undo is stuck, a program holds a file, or the relay
     // Nobody comes back with a new one.
     const again = await ask('relay.create', { botId: 'e2e-bot', mode: 'orca' })
     assert.deepEqual(of(again, SHARED)?.bots, ['e2e-bot'])
+    // Notes of a move that was through do not hold its removal back for good either.
+    await mkdir(join(sharedData, 'moves'), { recursive: true })
+    await writeFile(join(sharedData, 'moves', '0000000000001.json'), '')
+    await assert.rejects(remove(SHARED), /Press Set aside/)
+    await ask('relay.setAsideMoves', { files: (await ask('relay.view')).unreadableMoves })
+    assert.deepEqual((await remove(SHARED)).relays, [])
   } finally {
     for (const child of holders) child.kill()
     await worker.deactivate()

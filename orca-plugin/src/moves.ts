@@ -3,13 +3,14 @@
 // after going back. Each step is written down first, so a move that Orca was closed in the middle of
 // is finished or taken back at the next start. A bot must end up in one of the two relays, running.
 import { randomUUID } from 'node:crypto'
-import { binaryInfo, comparablePath, findBinary, programThere, relayFolders, stopRunning, unansweringRelay, type Instance, type Managed } from './local'
+import { binaryInfo, comparablePath, findBinary, moveRecords, patiently, programThere, relayFolders, sharedFolders, stopRunning, unansweringRelay, type Instance, type Managed } from './local'
 import type { MoveRow, RelayMove } from './protocol'
 import { RelayError } from './relay'
 import { portReleased, removeFolder } from './removal'
 import { ended } from './shared-update'
 import { SHARED } from './shown'
-import { pathsOf, type Sys } from './system'
+import { pathsOf, relayPaths, type Sys } from './system'
+import { isFalse, isTable, parseToml, type TomlTable } from './toml'
 
 /** What the plugin keeps of a move, by the settings file of the old relay. */
 export type Moved = Pick<MoveRow, 'botId' | 'bot' | 'state' | 'port' | 'error'> & {
@@ -45,14 +46,15 @@ const text = (err: unknown) => (err instanceof Error ? err.message : String(err)
 export const moveOf = (sys: Sys, moves: readonly RelayMove[] | null | undefined, config: string) =>
   moves?.find((m) => comparablePath(sys, m.config) === comparablePath(sys, config))
 
-/** How the relay left a move once it is done with it. `away`: it does not answer. */
-async function outcome(t: MoveTools, config: string, waitMs: number): Promise<'here' | 'gone' | 'stuck' | 'away'> {
+/** How the relay left a move once it is done with it. `away`: it does not answer. `unknown`: it does
+ *  not list the move, but cannot read all of its notes either. */
+async function outcome(t: MoveTools, config: string, waitMs: number): Promise<'here' | 'gone' | 'stuck' | 'away' | 'unknown'> {
   let seen: 'stuck' | 'away' = 'away'
   for (let waited = 0; ; waited += 1000) {
     const moves = await t.relayMoves().catch(() => null)
     if (moves) {
       const move = moveOf(t.sys, moves, config)
-      if (!move) return 'gone'
+      if (!move) return (await moveRecords(t.sys)).unreadable.length ? 'unknown' : 'gone'
       if (!move.unfinished) return 'here'
       seen = 'stuck'
     }
@@ -137,6 +139,9 @@ async function arrived(t: MoveTools, config: string, entry: Moved): Promise<void
 const STUCK = 'The move did not finish. Press Go back to try again to undo it.'
 const AWAY = 'The move did not finish, and the shared relay does not answer. Start the shared relay, then press Go back.'
 
+const UNKNOWN = 'What the shared relay noted about the move cannot be read. Press Set aside on the Relay tab.'
+const SAYS = { stuck: STUCK, away: AWAY, unknown: UNKNOWN }
+
 /** Moves a relay whose move was checked. When it throws, the old relay runs again, unless the
  *  message says otherwise. */
 export async function moveIn(t: MoveTools, config: string, before: Moved): Promise<void> {
@@ -155,7 +160,7 @@ export async function moveIn(t: MoveTools, config: string, before: Moved): Promi
     const now = asked ? await outcome(t, config, waitAfter(t, err)) : 'gone'
     if (now !== 'here') {
       if (now !== 'gone') {
-        const error = `${text(err)} ${now === 'stuck' ? STUCK : AWAY}`
+        const error = `${text(err)} ${SAYS[now]}`
         await t.save(config, { ...entry, error })
         throw new RelayError(error, 'conflict')
       }
@@ -190,7 +195,7 @@ export async function moveOut(t: MoveTools, config: string, before: Moved): Prom
       throw new RelayError(error, 'conflict')
     }
     if (now !== 'gone') {
-      const error = `${text(err)} ${now === 'stuck' ? STUCK : AWAY}`
+      const error = `${text(err)} ${SAYS[now]}`
       await t.save(config, { ...entry, error })
       throw new RelayError(error, 'conflict')
     }
@@ -211,10 +216,12 @@ export async function settleMove(t: MoveTools, config: string, entry: Moved): Pr
     await t.save(config, { ...entry, error })
     throw new RelayError(error, 'conflict')
   }
+  const { records, unreadable } = await moveRecords(t.sys)
+  if (unreadable.length && !records.some((r) => comparablePath(t.sys, r.config) === comparablePath(t.sys, config))) return failed(UNKNOWN)
   const shared = (await t.managed())[SHARED]
   // Without the relay for several nothing can have moved yet.
   let now = shared ? await outcome(t, config, shared.stopped ? 0 : t.waitMs) : 'gone' as const
-  if (now === 'away') return failed(AWAY)
+  if (now === 'away' || now === 'unknown') return failed(SAYS[now])
   if (now === 'stuck') {
     const move = moveOf(t.sys, await t.relayMoves(), config)
     try {
@@ -227,6 +234,108 @@ export async function settleMove(t: MoveTools, config: string, entry: Moved): Pr
   if (now === 'here') return arrived(t, config, entry)
   if (entry.state === 'undoing') return wentBack(t, config, entry)
   await ownAgain(t, config, entry, `The move of ${entry.bot}’s relay did not finish, so it was taken back.`)
+}
+
+/** Where what nobody can read goes. The relay lets no bot send from a folder of this name
+ *  (`SET_ASIDE` in `relay-server/src/moves.rs`), and no removal looks at it. */
+const asideFolder = (sys: Sys) => pathsOf(sys).join(relayPaths(sys).dataDir, 'moves-set-aside')
+
+const tables = (v: TomlTable[string] | undefined) => (Array.isArray(v) ? v.filter(isTable) : [])
+
+/**
+ * The way on when the relay's notes of a move cannot be read, nor their copies. Which relay a login
+ * belongs to then only shows in the files: a bot that is in the settings of the shared relay with the
+ * data of its old one stays there, any other gets its own relay back, and the logins follow. Nothing
+ * is deleted: the notes, and logins that no connection has, go to a folder of their own. Every step
+ * may have been done already, and the notes go last, so that a step that fails can be tried again.
+ */
+export async function setAside(t: MoveTools): Promise<string> {
+  const { sys } = t
+  const { join, dirname, basename } = pathsOf(sys)
+  const same = (a: string, b: string) => comparablePath(sys, a) === comparablePath(sys, b)
+  const read = (file: string) => patiently(sys, () => sys.readText(file)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null
+    throw new RelayError(`${file} cannot be read now (${err.code ?? 'unknown error'}), so nothing was changed.`, 'conflict')
+  })
+  const there = async (path: string) => (await sys.exists(path)) || (await sys.list(path)).length > 0
+  const shift = async (from: string, to: string) => {
+    await sys.makeDir(dirname(to))
+    await patiently(sys, () => sys.rename(from, to)).catch((err: NodeJS.ErrnoException) => {
+      throw new RelayError(`${from} could not be moved (${err.code ?? 'unknown error'}). Close what uses it, then try again.`, 'conflict')
+    })
+  }
+
+  const { records, unreadable } = await moveRecords(sys)
+  const { configFile, dataDir } = sharedFolders(sys)
+  const settings = await read(configFile)
+  let doc: TomlTable
+  try {
+    doc = parseToml(settings ?? '')
+  } catch {
+    throw new RelayError(`The settings of the shared relay cannot be read, so nothing was changed. Correct ${configFile} first.`, 'conflict')
+  }
+  const connections = tables(doc.connection).flatMap((c) => (typeof c.id === 'string'
+    ? [{ id: c.id.toLowerCase(), on: !isFalse(c.enabled), bots: [c.bot, ...tables(c.group).map((g) => g.bot)] }] : []))
+  const known = new Set([...connections.map((c) => c.id), ...records.flatMap((r) => r.connections.map((c) => c.new.toLowerCase()))])
+  const logins = join(dataDir, 'connectors')
+  const strays = (await sys.list(logins)).filter((name) => !known.has(name.toLowerCase()))
+
+  const half: { config: string; entry: Moved; stays: boolean }[] = []
+  for (const [config, entry] of Object.entries(await t.moves())) {
+    // One whose record can be read goes on by that.
+    if ((entry.state !== 'moving' && entry.state !== 'undoing') || records.some((r) => same(r.config, config))) continue
+    const kept = `${config}.moved`
+    const text = await read(config) ?? await read(kept) ?? ''
+    let state: unknown
+    try {
+      state = parseToml(text).state_dir
+    } catch {
+      // Then only the panel's own folder is known.
+    }
+    const folder = entry.managed ? relayFolders(sys, entry.managed.instance).dataDir : typeof state === 'string' ? state : null
+    const theirs = folder && join(folder, 'connectors')
+    /** The connection of the old relay behind a name here: the relay adds a number to one that is taken. */
+    const before = (name: string) => [name, name.replace(/-\d+$/, '')].find((id) => text.includes(`"${id}"`) || text.includes(`'${id}'`) || text.includes(`[${id}]`))
+    const ofBot = connections.filter((c) => c.bots.includes(entry.botId))
+    const lost = strays.filter(before)
+    const oldLogins = theirs ? await sys.list(theirs) : []
+    const stays = tables(doc.bot).some((b) => b.id === entry.botId && typeof b.state_dir === 'string' && folder !== null && same(b.state_dir, folder)) ||
+      (ofBot.some((c) => c.on) && !oldLogins.length && !lost.length)
+    if (theirs && stays) {
+      for (const c of ofBot) {
+        const old = before(c.id)
+        if (old && oldLogins.includes(old) && !(await there(join(logins, c.id)))) await shift(join(theirs, old), join(logins, c.id))
+      }
+    } else if (theirs) {
+      for (const name of [...lost, ...ofBot.filter((c) => !c.on).map((c) => c.id)]) {
+        const old = before(name)
+        if (!old || !(await there(join(logins, name))) || (await there(join(theirs, old)))) continue
+        await shift(join(logins, name), join(theirs, old))
+      }
+    }
+    // Only the relay that has the bot has settings to start with.
+    const [from, to] = stays ? [config, kept] : [kept, config]
+    if ((await sys.exists(from)) && !(await sys.exists(to))) await shift(from, to)
+    half.push({ config, entry, stays })
+  }
+
+  const folder = join(asideFolder(sys), randomUUID())
+  for (const name of strays) if (await there(join(logins, name))) await shift(join(logins, name), join(folder, 'connectors', name))
+  const notices = [`What could not be read is in ${folder} now. Nothing was deleted.`]
+  // Before the notes go: without them, and still under way, its old relay would be started.
+  for (const { config, entry } of half.filter((h) => h.stays)) {
+    await arrived(t, config, entry)
+    notices.push(`${entry.bot} is in the shared relay. Turn on its connections there if they are off.`)
+  }
+  for (const file of unreadable) {
+    if (await sys.exists(`${file}.copy`)) await shift(`${file}.copy`, join(folder, `${basename(file)}.copy`))
+    await shift(file, join(folder, basename(file)))
+  }
+  for (const { config, entry } of half.filter((h) => !h.stays)) {
+    // One that does not start leaves the others theirs.
+    notices.push(await wentBack(t, config, entry).then(() => `${entry.bot} has its own relay again, with the settings from before the move.`, text))
+  }
+  return notices.join(' ')
 }
 
 /**

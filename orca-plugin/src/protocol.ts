@@ -405,6 +405,9 @@ export type View = {
   left?: LeftRelay[]
   /** Only when there are any. */
   moves?: MoveRow[]
+  /** Files in which the shared relay noted a move, and which nobody can read any more. Only when
+   *  there are any: until they are set aside nothing is moved, updated or removed. */
+  unreadableMoves?: string[]
   /** Why the shared relay cannot be looked after now. */
   problem?: string
 }
@@ -557,6 +560,10 @@ declare module 'orca' {
     'relay.move': { input: { config: string; botId?: string }; output: View }
     /** Takes a move back, also one that did not finish. `notice`: what the owner has to know or do. */
     'relay.undoMove': { input: { config: string; botId?: string }; output: View & { notice?: string } }
+    /** Puts the unreadable notes away, with the logins no connection has, and gives each bot whose
+     *  move they were about one relay again. `files`: as the confirmation showed them. Nothing is
+     *  deleted; `notice` says where it is. */
+    'relay.setAsideMoves': { input: { files: string[] }; output: View & { notice?: string } }
     /** Stops answering at the address of the old relay. */
     'relay.closeOldAddress': { input: { config: string }; output: View }
     /** Removes, on this computer only, a relay in `left`: no bot has to be selected. `shared`: as the

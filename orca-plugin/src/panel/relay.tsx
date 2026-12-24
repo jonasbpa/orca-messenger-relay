@@ -30,6 +30,7 @@ export function RelayTab() {
       <div class="stack-lg">
         {rows.length > 1 ? <Back label="All relays" onClick={() => s.openRelay(null)} /> : null}
         {view.problem ? <Note tone="danger">{view.problem}</Note> : null}
+        <UnreadableMoves />
         {rows.length > 1 ? null : <WaitingMoves except={row} />}
         <RelayPage row={row} />
         {rows.length > 1 ? null : <LeftRelays />}
@@ -39,6 +40,7 @@ export function RelayTab() {
   return (
     <div class="stack-lg">
       {view.problem ? <Note tone="danger">{view.problem}</Note> : null}
+      <UnreadableMoves />
       {rows.length ? (
         <div class="list">
           {rows.map((r) => (
@@ -239,6 +241,46 @@ function Waiting({ move }: { move: MoveRow }) {
 function WaitingMoves({ except }: { except?: RelayRow }) {
   const s = useStore()
   return <>{(s.state.view?.moves ?? []).filter((m) => m.state === 'waiting' && m.config !== except?.configFile).map((m) => <Waiting key={m.config} move={m} />)}</>
+}
+
+/** Notes of a move that nobody can read: nothing can be moved, updated or removed until they are away. */
+function UnreadableMoves() {
+  const s = useStore()
+  const files = s.state.view?.unreadableMoves
+  if (!files) return null
+  return (
+    <Card title="Unreadable notes of a move" icon="alert">
+      <div class="stack">
+        <Note tone="danger">What the shared relay noted about a move is damaged. Until it is set aside, no relay can be moved, updated or removed. Relays that run go on.</Note>
+        {files.map((f) => <span key={f} class="mono small">{f}</span>)}
+        <div class="row">
+          <Button busy="setAside" onClick={() => s.set({ confirmAside: files })}>Set aside…</Button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+export function ConfirmSetAside() {
+  const s = useStore()
+  if (!s.state.confirmAside) return null
+  const half = (s.state.view?.moves ?? []).filter((m) => m.state === 'moving' || m.state === 'undoing')
+  return (
+    <div class="modal-back" role="presentation">
+      <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="aside-title">
+        <h2 id="aside-title">Set the unreadable notes aside?</h2>
+        <ul class="list-plain">
+          <li>Nothing is deleted. The notes, and logins that belong to no connection, move to a folder of their own.</li>
+          <li>A finished move stays as it is, but cannot be undone any more.</li>
+          {half.map((m) => <li key={m.config}>{m.bot}’s move did not finish. {m.bot} stays in the shared relay if it is in its settings, and has its own relay again if not.</li>)}
+        </ul>
+        <div class="row end">
+          <Button variant="ghost" onClick={() => s.set({ confirmAside: null })}>Cancel</Button>
+          <Button variant="primary" onClick={() => s.setAsideMoves()}>Set aside</Button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 /** The relays that joined the shared one, with the way back. */

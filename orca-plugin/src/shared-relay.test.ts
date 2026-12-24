@@ -1,11 +1,13 @@
 // The relay for several bots, as the panel looks after it: made with the first bot, bots added and
 // taken out while it runs, bots deleted in Orca, its removal, and an update that can go back. The
 // machine, Orca and the relay are stand-ins; `real-relay.test.ts` does the same with a real one.
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, test } from 'orca/testing'
 import { ADMIN, relayInfo, telegram } from './fake-relay'
 import { fakeSys } from './fake-sys'
 import type { Connector, ShownRelay, View } from './protocol'
-import { changeShared, readShared, writeShared } from './local'
+import { changeShared, moveRecord, readShared, writeShared } from './local'
 import { storageOf } from './own-relay'
 import { SHARED } from './shown'
 import { mountStrict } from './strict-host'
@@ -357,6 +359,8 @@ type Scene = Awaited<ReturnType<typeof scene>>
 /** Every file of the relay for several, without what only says how it runs. */
 const kept = (s: Scene) => [...s.sys.files].filter(([f]) => f === CONFIG || (f.startsWith(DATA) && f !== RECORD)).map(([f, text]) => `${f} ${text}`)
 const OLD = '/home/u/.config/orca-relay/bots/bot-1/relay.toml'
+/** What the relay notes of a move. */
+const moveNote = (stage: string) => ({ id: 'm1', stage, bot: { ...NOVA, comes: true }, config: OLD, connections: [{ old: 'whatsapp', new: 'whatsapp-2' }], copied: true })
 const removals = (s: Scene) => [
   () => s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: BOTH }),
   () => s.worker.request('relay.removeBot', { botId: JUNO.id, keepWebhook: true })
@@ -364,7 +368,7 @@ const removals = (s: Scene) => [
 
 test('nothing is removed while a move or an undo has not finished, whoever noted it', async () => {
   const half = (state: string) => (s: Scene) => storageOf({ whole: s.worker } as never).set('moves', { [OLD]: { botId: NOVA.id, bot: 'Nova', state, port: 7781 } } as never)
-  const noted = (stage: string) => (s: Scene) => void s.sys.files.set(`${DATA}/moves/m1.json`, JSON.stringify({ stage, bot: NOVA, config: OLD }))
+  const noted = (stage: string) => (s: Scene) => void s.sys.files.set(`${DATA}/moves/m1.json`, JSON.stringify(moveNote(stage)))
   for (const begun of [half('moving'), half('undoing'), noted('going'), noted('back')]) {
     const s = await scene({ inRelay: [NOVA, JUNO] })
     await begun(s)
@@ -380,11 +384,55 @@ test('nothing is removed while a move or an undo has not finished, whoever noted
   assert.deepEqual(kept(s), [])
 })
 
+test('the notes of a move are read as the relay reads them', async () => {
+  const cases = JSON.parse(await readFile(fileURLToPath(new URL('../../crates/relay-server/tests/move-records.json', import.meta.url)), 'utf8')) as { name: string; readable: boolean; record?: unknown; text?: string }[]
+  assert.ok(cases.length > 10)
+  for (const c of cases) assert.equal(!!moveRecord(c.text ?? JSON.stringify(c.record), 'm1'), c.readable, c.name)
+})
+
+test('notes of a move that nobody can read are set aside in the panel, and then everything goes on', async () => {
+  const s = await scene({ inRelay: [NOVA, JUNO] })
+  const file = `${DATA}/moves/m1.json`
+  s.sys.files.set(file, '')
+  s.sys.files.set(`${DATA}/connectors/telegram/session`, 'in use')
+  s.sys.files.set(`${DATA}/connectors/whatsapp-2/session`, 'whose?')
+  const settings = s.sys.files.get(CONFIG)!
+  s.sys.files.set(CONFIG, `${settings}\n[[connection]]\nid = "telegram"\nbot = "${NOVA.id}"\n`)
+  const before = kept(s)
+  for (const remove of removals(s)) await assert.rejects(remove(), /cannot be read.*Press Set aside on the Relay tab/)
+  assert.deepEqual(kept(s), before)
+  const { unreadableMoves } = await s.worker.request('relay.view')
+  assert.deepEqual(unreadableMoves, [file])
+  await assert.rejects(s.worker.request('relay.setAsideMoves', { files: [`${DATA}/moves/other.json`] }), /not as the confirmation showed/)
+  // A copy that can be read is as good as the record.
+  s.sys.files.set(`${file}.copy`, JSON.stringify(moveNote('here')))
+  assert.equal((await s.worker.request('relay.view')).unreadableMoves, undefined)
+  s.sys.files.set(`${file}.copy`, '{')
+  const after = await s.worker.request('relay.setAsideMoves', { files: [file] })
+  assert.equal(after.unreadableMoves, undefined)
+  const aside = [...s.sys.files].filter(([f]) => f.includes('/moves-set-aside/'))
+  assert.deepEqual(aside.map(([f, text]) => [f.split('/').slice(8).join('/'), text]).sort(), [['connectors/whatsapp-2/session', 'whose?'], ['m1.json', ''], ['m1.json.copy', '{']])
+  assert.match(after.notice!, /Nothing was deleted/)
+  assert.equal(s.sys.files.get(`${DATA}/connectors/telegram/session`), 'in use')
+  await removals(s)[1]()
+  await s.worker.request('relay.removeRelay', { relay: SHARED, keepWebhook: true, seen: { ...BOTH, bots: [NOVA.id] } })
+  assert.deepEqual(kept(s), [])
+  assert.equal([...s.sys.files.keys()].filter((f) => f.includes('/moves-set-aside/')).length, 3)
+})
+
+test('unreadable notes without any shared relay hold back no other relay for good', async () => {
+  const s = await scene()
+  const file = `${DATA}/moves/m1.json`
+  s.sys.files.set(file, 'x')
+  await s.worker.request('relay.setAsideMoves', { files: [file] })
+  assert.deepEqual([...s.sys.files.keys()].filter((f) => f.startsWith(DATA)), [])
+})
+
 test('a move that begins while the relay stops keeps its files', async () => {
   const s = await scene({ inRelay: [NOVA, JUNO], mode: 'service' })
   const { run } = s.sys
   s.sys.run = async (program, args, ...rest) => {
-    if (args.includes('service') && args.at(-1) === 'stop') s.sys.files.set(`${DATA}/moves/m1.json`, JSON.stringify({ stage: 'going', bot: NOVA, config: OLD }))
+    if (args.includes('service') && args.at(-1) === 'stop') s.sys.files.set(`${DATA}/moves/m1.json`, JSON.stringify(moveNote('going')))
     return run(program, args, ...rest)
   }
   const before = kept(s)

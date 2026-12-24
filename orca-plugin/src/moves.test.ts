@@ -5,7 +5,7 @@ import { assert, test } from 'orca/testing'
 import { fakeRelay } from './fake-relay'
 import { fakeSys } from './fake-sys'
 import type { Managed } from './local'
-import { dropMoved, moveIn, moveOut, settleMove, type Moved, type MoveTools } from './moves'
+import { dropMoved, moveIn, moveOut, setAside, settleMove, type Moved, type MoveTools } from './moves'
 import type { RelayMove } from './protocol'
 import { RelayError } from './relay'
 import { SHARED } from './shown'
@@ -220,4 +220,59 @@ test('a relay that is the bot’s own again is never deleted as the rest of a mo
   sys.files.set(`${DATA}/connectors/whatsapp/session`, 'login')
   assert.deepEqual(await dropMoved(t), [])
   assert.deepEqual([sys.files.get(CONFIG), sys.files.get(`${DATA}/connectors/whatsapp/session`), world.moves], ['settings', 'login', {}])
+})
+
+const SHARED_DATA = '/home/u/.local/share/orca-relay/bots/shared'
+const SHARED_CONFIG = '/home/u/.config/orca-relay/bots/shared/relay.toml'
+const NOTE = `${SHARED_DATA}/moves/m1.json`
+
+test('a move whose notes cannot be read is never taken for one that went back', async () => {
+  for (const state of ['moving', 'undoing'] as const) {
+    const { sys, world, t } = scene({ entry: { ...nova, state } })
+    sys.files.set(NOTE, '')
+    assert.match(await failure(settleMove(t, CONFIG, { ...nova, state })), /Press Set aside/)
+    assert.deepEqual([world.steps, world.runs, world.moves[CONFIG].state], [[], false, state])
+  }
+  const { sys, world, t } = scene()
+  t.bring = async () => {
+    sys.files.set(NOTE, '')
+    throw lost()
+  }
+  assert.match(await failure(moveIn(t, CONFIG, nova)), /Press Set aside/)
+  assert.deepEqual([world.runs, world.moves[CONFIG].state], [false, 'moving'])
+})
+
+test('setting the notes aside gives a bot its own relay back when the shared one does not have it', async () => {
+  const { sys, world, t } = scene({ entry: { ...nova, state: 'undoing' } })
+  sys.files.set(NOTE, '')
+  sys.files.set(`${CONFIG}.moved`, '[[connector]]\nid = "whatsapp"\n')
+  sys.files.set(SHARED_CONFIG, 'version = 2\n[[connection]]\nid = "whatsapp"\nbot = "atlas"\n')
+  sys.files.set(`${SHARED_DATA}/connectors/whatsapp/login`, 'of Atlas')
+  sys.files.set(`${SHARED_DATA}/connectors/whatsapp-2/login`, 'of Nova')
+  assert.match(await setAside(t), /Nova has its own relay again/)
+  assert.deepEqual([sys.files.get(`${DATA}/connectors/whatsapp/login`), sys.files.get(`${SHARED_DATA}/connectors/whatsapp/login`)], ['of Nova', 'of Atlas'])
+  assert.deepEqual([sys.files.has(CONFIG), sys.files.has(`${CONFIG}.moved`), sys.files.has(NOTE)], [true, false, false])
+  assert.deepEqual([world.steps, world.moves, !!world.managed.nova], [['start'], {}, true])
+})
+
+test('setting the notes aside leaves a bot in the shared relay when that has it, with its login', async () => {
+  const { sys, world, t } = scene({ entry: nova })
+  sys.files.set(NOTE, '')
+  sys.files.set(CONFIG, '[[connector]]\nid = "whatsapp"\n')
+  sys.files.set(SHARED_CONFIG, `version = 2\n[[bot]]\nid = "nova"\nstate_dir = "${DATA}"\n[[connection]]\nid = "whatsapp-2"\nenabled = false\nbot = "nova"\n`)
+  sys.files.set(`${DATA}/connectors/whatsapp/login`, 'of Nova')
+  assert.match(await setAside(t), /Nova is in the shared relay/)
+  assert.deepEqual([sys.files.get(`${SHARED_DATA}/connectors/whatsapp-2/login`), sys.files.has(`${DATA}/connectors/whatsapp/login`)], ['of Nova', false])
+  // The old relay cannot start again: both would open the same data.
+  assert.deepEqual([sys.files.has(CONFIG), sys.files.has(NOTE), world.steps, world.runs, world.moves[CONFIG].state], [false, false, [], false, 'moved'])
+})
+
+test('nothing is set aside while the settings of the shared relay cannot be read', async () => {
+  const { sys, t } = scene({ entry: nova })
+  sys.files.set(NOTE, '')
+  sys.files.set(SHARED_CONFIG, 'version = = 2')
+  sys.files.set(`${SHARED_DATA}/connectors/whatsapp-2/login`, 'of Nova')
+  const before = [...sys.files]
+  assert.match(await failure(setAside(t)), /nothing was changed/)
+  assert.deepEqual([...sys.files], before)
 })

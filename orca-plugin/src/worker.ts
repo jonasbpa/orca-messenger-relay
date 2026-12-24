@@ -32,7 +32,7 @@ import {
   stopRunning,
   stopService,
   Supervisor,
-  unfinishedMove,
+  moveRecords,
   uninstallService,
   verifyLocalBinary,
   programThere,
@@ -78,7 +78,7 @@ import { listWebhooks, webhooksOfConfig, type UsedWebhook } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
 import { BotWatch, listedBots } from './deleted-bots'
 import { clearMovedPrograms, deleteAutomation, onlyWebhook, removalProgram, removeFolder, removeManagedRelay, removeSharedBot, webhookToDelete, type OtherConfig, type Removal } from './removal'
-import { dropMoved, moveIn, moveOf, moveOut, settleMove, type Moved, type MoveTools } from './moves'
+import { dropMoved, moveIn, moveOf, moveOut, setAside, settleMove, type Moved, type MoveTools } from './moves'
 import { recoverUpdate, updateShared } from './shared-update'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
@@ -418,6 +418,7 @@ class Relays {
     const { managed, problem } = await this.managedToShow()
     const [relays, setup, left, folders] = await Promise.all([this.rows(live, managed), this.setup(live), this.left(managed), folderBots(this.orca)])
     const moves = await this.moveRows(live, relays)
+    const { unreadable } = await moveRecords(deps.sys)
     const bots = new Map<string, BotRow>()
     if (focus.kind === 'bot') bots.set(focus.bot.id, focus.bot)
     for (const { bot } of folders.values()) bots.set(bot.id, bot)
@@ -434,7 +435,7 @@ class Relays {
       selected: focus.kind === 'bot' ? focus.bot.id : null,
       ...(focus.kind === 'unknown' ? { reason: focus.reason } : {}),
       bots: [...bots.values()].sort((a, b) => a.name.localeCompare(b.name)),
-      relays, setup, ...(left.length ? { left } : {}), ...(moves.length ? { moves } : {}), ...(problem ? { problem } : {})
+      relays, setup, ...(left.length ? { left } : {}), ...(moves.length ? { moves } : {}), ...(unreadable.length ? { unreadableMoves: unreadable } : {}), ...(problem ? { problem } : {})
     }
   }
 
@@ -728,15 +729,37 @@ class Relays {
    * noted and what the relay noted count: a move can be of another Orca profile or the command line.
    */
   async nothingMoves(): Promise<void> {
+    const { records, unreadable } = await moveRecords(deps.sys)
+    this.readable(unreadable)
     const half = Object.values(await this.moves()).find((m) => m.state === 'moving' || m.state === 'undoing')
     if (half) {
       throw new RelayError(`The move of ${half.bot}’s relay has not finished, and its login may be in either relay, so nothing can be removed or updated now. ` +
         'Press Go back on the Relay tab first.', 'conflict')
     }
-    const name = await unfinishedMove(deps.sys)
-    if (name) {
-      throw new RelayError(`The move of ${name}’s relay has not finished, and its login may be in either relay, so nothing can be removed or updated now. ` +
+    const unfinished = records.find((r) => r.stage !== 'here')
+    if (unfinished) {
+      throw new RelayError(`The move of ${unfinished.bot.name || unfinished.bot.id}’s relay has not finished, and its login may be in either relay, so nothing can be removed or updated now. ` +
         'Stop the shared relay and start it again: it then takes the move back.', 'conflict')
+    }
+  }
+
+  private readable(unreadable: string[]): void {
+    if (!unreadable.length) return
+    throw new RelayError(`What the shared relay noted about a move cannot be read, so it is not known which relay has the login, and nothing can be moved, removed or updated now. ` +
+      `Press Set aside on the Relay tab first. The file is ${unreadable[0]}.`, 'conflict')
+  }
+
+  /** Puts the notes of moves that nobody can read away. Answers where, and what became of the bots. */
+  async setAsideMoves(files: string[]): Promise<string> {
+    const { unreadable } = await moveRecords(deps.sys)
+    if (!unreadable.length || JSON.stringify([...files].sort()) !== JSON.stringify([...unreadable].sort())) {
+      throw new RelayError('The files are not as the confirmation showed them any more, so nothing was changed. Look at it again.', 'conflict')
+    }
+    for (const { botId } of Object.values(await this.moves())) await this.toolSettled(botId)
+    try {
+      return await setAside(this.moveTools())
+    } finally {
+      this.notify()
     }
   }
 
@@ -924,6 +947,8 @@ class Relays {
 
   /** What a move would change, or why it cannot be. Nothing is changed. */
   async checkMove(config: string, entry: Moved): Promise<{ notes: string[]; creates?: Managed['mode'] }> {
+    // Whether it went through could not be told afterwards.
+    this.readable((await moveRecords(deps.sys)).unreadable)
     const reach = await this.reach(SHARED)
     if (!reach) {
       const shared = (await this.managed())[SHARED]
@@ -2130,7 +2155,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   /** One move at a time, and no other change to its bot or to the shared relay meanwhile. */
   const moving = <T>(botId: string, work: () => Promise<T>) => oneRelayEdit(botId, () => {
-    const turn = creation.then(() => alone(() => oneAtATime(SHARED, work)))
+    const turn = creation.then(() => alone(() => (botId === SHARED ? work() : oneAtATime(SHARED, work))))
     creation = turn.then(() => undefined, () => undefined)
     return turn
   })
@@ -2154,6 +2179,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ...(await relays.view()), ...(notes.length ? { notice: notes.join(' ') } : {}) }
     }))
   })
+  handle('relay.setAsideMoves', ({ files }) => inTime(SHARED, moving(SHARED, async () => {
+    const notice = await relays.setAsideMoves(files)
+    return { ...(await relays.view()), notice }
+  })))
   handle('relay.closeOldAddress', async ({ config }) => {
     await oneAtATime(SHARED, () => relays.closeOldAddress(config))
     return relays.view()

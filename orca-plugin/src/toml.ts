@@ -13,6 +13,8 @@ const ESCAPES: Record<string, string> = { b: '\b', t: '\t', n: '\n', f: '\f', r:
 export const isTable = (v: TomlValue | undefined): v is TomlTable => typeof v === 'object' && !Array.isArray(v) && !(v instanceof Plain)
 /** Whether this is that whole number, however it is written. */
 export const isNumber = (v: TomlValue | undefined, n: number) => v instanceof Plain && Number(v.written.replaceAll('_', '')) === n
+/** Whether this is `false`. */
+export const isFalse = (v: TomlValue | undefined) => v instanceof Plain && v.written === 'false'
 const table = (): TomlTable => Object.create(null) as TomlTable
 
 export function parseToml(source: string): TomlTable {

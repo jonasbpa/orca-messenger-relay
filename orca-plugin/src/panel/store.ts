@@ -135,6 +135,8 @@ export type State = {
   confirmMove: { config: string; botId: string; bot: string; own: boolean; notes: string[] | null; creates?: RelayMode; error?: string } | null
   /** The move whose undo is being confirmed, by its settings file. */
   confirmUndo: string | null
+  /** The unreadable notes of moves that the confirmation shows. */
+  confirmAside: string[] | null
   keepWebhook: boolean
   removeHookId?: string | null
   /** Every webhook a removal of the shared relay names; undefined: it cannot name them all. */
@@ -207,6 +209,7 @@ export function initial(): State {
     confirmProgram: false,
     confirmMove: null,
     confirmUndo: null,
+    confirmAside: null,
     keepWebhook: false,
     removeWebhooks: null,
     lookingUp: false,
@@ -356,7 +359,7 @@ export class Store {
 
   /** The confirmations whose relay, bot or connection this view does not have any more. */
   private outdated(next: View): Partial<State> {
-    const { confirmRemove, confirmStop, upgradeFor, relayUpgrade, localBuild, confirmBot, confirmLeft, confirmMove, confirmUndo, confirmOne, confirmWebhook } = this.state
+    const { confirmRemove, confirmStop, upgradeFor, relayUpgrade, localBuild, confirmBot, confirmLeft, confirmMove, confirmUndo, confirmAside, confirmOne, confirmWebhook } = this.state
     const row = (r: RelayRow) => next.relays.find((x) => x.key === r.key)
     const move = (config: string, botId?: string) => next.moves?.find((m) => m.config === config && (!botId || m.botId === botId))
     return {
@@ -367,6 +370,7 @@ export class Store {
       ...(confirmLeft && !next.left?.some((l) => l.botId === confirmLeft.botId && !!l.shared === confirmLeft.shared) ? { confirmLeft: null } : {}),
       ...(confirmMove && !move(confirmMove.config, confirmMove.botId) && !next.relays.some((r) => r.key === confirmMove.botId && r.configFile === confirmMove.config) ? { confirmMove: null } : {}),
       ...(confirmUndo && move(confirmUndo)?.state !== 'moved' ? { confirmUndo: null } : {}),
+      ...(confirmAside && confirmAside.join() !== next.unreadableMoves?.join() ? { confirmAside: null } : {}),
       ...(confirmWebhook && !next.bots.some((b) => b.id === confirmWebhook.bot.id) ? { confirmWebhook: null } : {}),
       ...(confirmOne && !this.sameOwners(confirmOne, connectionsOf(next).find((c) => keyOf(c) === confirmOne.key)) ? { confirmOne: null } : {})
     }
@@ -381,6 +385,7 @@ export class Store {
 
   /** Why nothing can be removed now: a move that has not finished. The worker checks it too. */
   get removalWaits(): string | null {
+    if (this.state.view?.unreadableMoves) return 'The notes of a move cannot be read. Until they are set aside on the Relay tab, nothing can be removed.'
     const half = this.state.view?.moves?.find((m) => m.state === 'moving' || m.state === 'undoing')
     return half ? `The move of ${half.bot}’s relay has not finished. Until it has, nothing can be removed.` : null
   }
@@ -585,6 +590,22 @@ export class Store {
     }, `${move.bot} has its own relay again.`)
     if (!ok) await this.refresh()
     else if (!this.stillMoving(config) && notice) this.set({ toast: { tone: 'info', text: notice, at: Date.now(), stays: true } })
+    return ok
+  }
+
+  /** Puts the notes of moves that nobody can read away, as confirmed. */
+  async setAsideMoves(): Promise<boolean> {
+    const files = this.state.confirmAside
+    if (!files) return false
+    this.set({ confirmAside: null })
+    let notice: string | undefined
+    const ok = await this.act('setAside', async () => {
+      const next = await this.bridge.request('relay.setAsideMoves', { files }, SLOW) as View & { notice?: string }
+      notice = next.notice
+      return next
+    }, 'The notes were set aside.')
+    if (!ok) await this.refresh()
+    else if (notice) this.set({ toast: { tone: 'info', text: notice, at: Date.now(), stays: true } })
     return ok
   }
 
