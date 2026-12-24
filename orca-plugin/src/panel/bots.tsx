@@ -150,7 +150,7 @@ export function ConfirmRemoveBot() {
         {s.state.removeError ? <Note tone="danger">{s.state.removeError}</Note> : null}
         <div class="row end">
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmBot: null })}>Cancel</Button>
-          <Button icon="trash" variant="danger" busy="removeBot" onClick={() => s.removeBot()}>Remove {name}</Button>
+          <Button icon="trash" variant="danger" busy="removeBot" disabled={s.state.lookingUp && !s.state.keepWebhook} onClick={() => s.removeBot()}>Remove {name}</Button>
         </div>
       </div>
     </div>

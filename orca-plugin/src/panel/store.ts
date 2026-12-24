@@ -1,6 +1,6 @@
 // The panel's state and everything it asks the worker. No DOM here: the view reads `state`
 // and calls the actions; tests drive the same actions against a stand-in bridge.
-import type { BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
+import type { BotPart, BotRow, ConnectorEdit, ConnectorSetting, Job, LeftRelay, LocalRelayBuild, NewInvite, Pairing, Preset, Problem, RelayMode, RelayRow, RemovalWebhook, RequestItem, Review, ReviewAnswer, RouteEdit, SettingsEdit, TokenCheck, TranscriptionEdit, View, WebhookInfo } from '../protocol'
 import {
   changes,
   checkChannel,
@@ -29,7 +29,7 @@ import {
 } from './logic'
 import { webhookPrompt } from '../inbox'
 import { plain } from '../plain'
-import { botView, partOf, relayOfBot, seenOf, type Linked, type Unlinked } from '../shown'
+import { botView, partOf, relayOfBot, seenOf, SHARED, type Linked, type Unlinked } from '../shown'
 
 /** What the store needs from Orca: the worker's requests and a link opener. */
 export type Bridge = {
@@ -132,6 +132,12 @@ export type State = {
   removeHookId?: string | null
   /** Every webhook a removal of the shared relay names; undefined: it cannot name them all. */
   removeHookIds?: string[]
+  /** What the removal being confirmed does with each webhook; null: not known (yet). */
+  removeWebhooks: RemovalWebhook[] | null
+  /** They are being looked up in Orca. */
+  lookingUp: boolean
+  /** Webhooks the owner chose to delete though the relay's saved address names none, by ID. */
+  alsoDelete: Record<string, boolean>
   /** The bot whose removal from the shared relay is being confirmed. */
   confirmBot: string | null
   /** Stopping a relay that serves several bots is being confirmed. */
@@ -192,6 +198,9 @@ export function initial(): State {
     removeError: null,
     confirmProgram: false,
     keepWebhook: false,
+    removeWebhooks: null,
+    lookingUp: false,
+    alsoDelete: {},
     confirmBot: null,
     confirmStop: false,
     confirmWebhookId: null,
@@ -1144,6 +1153,32 @@ export class Store {
   /** Removes a relay the panel set up (after the owner confirmed). */
   askRemove(): void {
     this.set({ confirmRemove: true, removeError: null, keepWebhook: false, ...this.boundHooks() })
+    if (this.relay) void this.lookUpWebhooks(this.relay.key)
+  }
+
+  /** Asks which webhooks a removal deletes, so that the confirmation names them. Without an answer
+   *  the removal itself still finds out, or says that it could not. */
+  async lookUpWebhooks(relay: string, botId?: string): Promise<void> {
+    const mine = ++this.lookup
+    this.set({ removeWebhooks: null, alsoDelete: {}, lookingUp: true })
+    const answer = await this.bridge.request('relay.removalWebhooks', { relay, botId }, EDIT).catch(() => null) as { webhooks: RemovalWebhook[] } | null
+    if (mine !== this.lookup) return
+    if (!answer) return this.set({ lookingUp: false })
+    const { webhooks } = answer
+    const known = webhooks.flatMap((w) => (w.state === 'known' ? [w.hookId] : []))
+    const several = relay === SHARED && !botId
+    this.set({
+      lookingUp: false, removeWebhooks: webhooks,
+      ...(several ? { removeHookIds: known } : { removeHookId: known[0] ?? (webhooks[0]?.state === 'none' ? null : undefined) })
+    })
+  }
+
+  private lookup = 0
+
+  /** The webhooks the owner chose by name, as far as the confirmation still offers them. */
+  private chosenHooks(): string[] | undefined {
+    const ids = (this.state.removeWebhooks ?? []).flatMap((w) => (w.state === 'only' && this.state.alsoDelete[w.hookId] ? [w.hookId] : []))
+    return ids.length ? ids : undefined
   }
 
   /** The relay's webhooks as the confirmation names them. */
@@ -1164,6 +1199,7 @@ export class Store {
 
   askRemoveBot(id: string): void {
     this.set({ confirmBot: id, removeError: null, keepWebhook: false, removeHookId: this.boundHook(partOf(this.shared, id)) })
+    void this.lookUpWebhooks(SHARED, id)
   }
 
   /** Takes a bot out of the shared relay. The relay and its other bots go on. */
@@ -1172,7 +1208,7 @@ export class Store {
     if (!id) return false
     const done = `${nameOf(this.state.view?.bots ?? [], id)} was taken out of the relay.`
     const removed = await this.removal('removeBot', () =>
-      this.bridge.request('relay.removeBot', { botId: id, keepWebhook, expectedHookId: removeHookId }, SLOW), done)
+      this.bridge.request('relay.removeBot', { botId: id, keepWebhook, expectedHookId: removeHookId, alsoDelete: this.chosenHooks() }, SLOW), done)
     if (removed) this.set({ confirmBot: null })
     else {
       await this.refresh()
@@ -1198,7 +1234,7 @@ export class Store {
     if (!row) return false
     const { keepWebhook, removeHookId, removeHookIds } = this.state
     const removed = await this.removal('removeRelay', () =>
-      this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId, expectedHookIds: removeHookIds }, SLOW),
+      this.bridge.request('relay.removeRelay', { relay: row.key, keepWebhook, expectedHookId: removeHookId, expectedHookIds: removeHookIds, alsoDelete: this.chosenHooks() }, SLOW),
     row.shared ? 'The shared relay was removed.' : `The relay was removed from ${nameOf(this.state.view?.bots ?? [], row.key)}.`)
     if (removed) {
       this.set({ confirmRemove: false, relayKey: null })

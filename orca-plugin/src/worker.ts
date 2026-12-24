@@ -39,7 +39,7 @@ import {
   type Managed
 } from './local'
 import { plain } from './plain'
-import type { Bot, BotAvatar, BotRow, ConnectorEdit, LeftRelay, LinkInfo, LocalRelayBuild, RelayInfo, RelayRow, RelayShown, SettingsEdit, Setup, View } from './protocol'
+import type { Bot, BotAvatar, BotRow, ConnectorEdit, LeftRelay, LinkInfo, LocalRelayBuild, RelayInfo, RelayRow, RelayShown, RemovalWebhook, SettingsEdit, Setup, View } from './protocol'
 import {
   addBot,
   checkTelegramToken,
@@ -70,7 +70,7 @@ import { relayHealth, statusItem, type BotRelay } from './status'
 import { listWebhooks, webhooksOfConfig, type UsedWebhook } from './webhooks'
 import { ensureRelayTool, toolCommand } from './bot-tools'
 import { BotWatch, listedBots } from './deleted-bots'
-import { clearMovedPrograms, deleteAutomation, removalProgram, removeManagedRelay, removeSharedBot, webhookToDelete, type OtherConfig } from './removal'
+import { clearMovedPrograms, deleteAutomation, onlyWebhook, removalProgram, removeManagedRelay, removeSharedBot, webhookToDelete, type OtherConfig, type Removal } from './removal'
 import { recoverUpdate, updateShared } from './shared-update'
 import { checkTranscriptionPath, downloadWhisperModel, inspectAcceleration, inspectTranscription, type ModelDownload } from './transcription'
 import { WHISPER_MODELS } from './transcription-models'
@@ -569,12 +569,43 @@ class Relays {
       .map(([id, other]) => ({ file: other.configFile, botId: id, ...(id === SHARED ? {} : { bot: other.botName }) }))
   }
 
-  /** The webhooks a running relay delivers to, or null: one that cannot say all, whose settings do. */
+  /** The webhooks a running relay delivers to, or null: one that cannot say all. Its settings file
+   *  fills in what it does not say, such as an older relay that knows fewer forms of the URL. */
   private async webhooksOf(relay: Instance): Promise<UsedWebhook[] | null> {
     const info = await connectors(deps.sys.fetch, relay.url, relay.token).catch(() => null)
-    const bots = info && shownRelay(info, '').bots
-    if (!bots?.every((b) => b.webhook && (!b.webhook.configured || b.webhook.orcaHookId !== undefined))) return null
-    return bots.map((b) => ({ ...b.webhook!, bot: b.name, id: b.id }))
+    if (!info) return null
+    const written = relay.configFile ? webhooksOfConfig(await deps.sys.readText(relay.configFile).catch(() => '[')) : null
+    const hooks = shownRelay(info, '').bots.map((b): UsedWebhook | null => {
+      const file = info.bots ? written?.find((h) => h.id === b.id) : written?.[0]
+      const named = { bot: b.name, id: b.id }
+      if (!b.webhook) return file ? { ...file, ...named } : null
+      if (b.webhook.configured && !b.webhook.orcaHookId && !b.settings?.envManaged.includes('RELAY_WEBHOOK_URL') && file?.orcaHookId) return { ...file, ...named }
+      return !b.webhook.configured || b.webhook.orcaHookId !== undefined ? { ...b.webhook, ...named } : null
+    })
+    return hooks.every((h) => h !== null) ? hooks as UsedWebhook[] : null
+  }
+
+  /** What removing a relay, or one bot of it, would do with the webhooks: for the confirmation. */
+  async removalWebhooks(key: string, botId?: string): Promise<RemovalWebhook[]> {
+    const { sys } = deps
+    const managed = await this.managed()
+    const m = managed[key]
+    if (!m) throw new RelayError('Only a relay this panel set up can be removed here.', 'conflict')
+    const all = await instances(sys)
+    const live = all.find((i) => samePath(i.configFile, m.configFile))
+    const hooks = (live && await this.webhooksOf(live)) ?? webhooksOfConfig(await sys.readText(m.configFile).catch(() => '['))
+    const bots = (key === SHARED ? await this.botsOfShared(all, managed) : [await this.named(key)]).filter((b) => !botId || b.id === botId)
+    return Promise.all(bots.map(async ({ id, name }): Promise<RemovalWebhook> => {
+      const bot = { botId: id, bot: name }
+      const hook = key === SHARED ? hooks?.find((h) => h.id === id) : hooks?.[0]
+      if (hook && !hook.configured) return { ...bot, state: 'none' }
+      if (hook?.orcaHookId) {
+        const listed = (await listWebhooks(sys, id)).hooks.find((h) => h.id === hook.orcaHookId)
+        return { ...bot, state: 'known', hookId: hook.orcaHookId, name: listed?.automation ?? null }
+      }
+      const only = await onlyWebhook(sys, id)
+      return only ? { ...bot, state: 'only', hookId: only.id, name: only.name } : { ...bot, state: 'unknown' }
+    }))
   }
 
   /** What to do when the orca-relay program is missing. */
@@ -622,7 +653,7 @@ class Relays {
   /** Bots whose relay is being removed: they get no relay tool meanwhile. */
   private removing = new Set<string>()
 
-  async remove(botId: string, m: Managed, keepWebhook: boolean, expected?: { hookId?: string | null; hookIds?: string[] }, botGone = false): Promise<string | null> {
+  async remove(botId: string, m: Managed, keepWebhook: boolean, expected?: Pick<Removal, 'expectedHookId' | 'expectedHookIds' | 'alsoDelete'>, botGone = false): Promise<string | null> {
     const { configDir, dataDir } = this.removalPaths(m)
     const shared = Object.entries(await this.managed()).some(([id, other]) => id !== botId && samePath(other.configFile, m.configFile))
     if (shared) throw new RelayError('Another bot uses this relay’s folder: nothing was removed.', 'conflict')
@@ -634,7 +665,7 @@ class Relays {
       this.cancelModel(botId)
       const notice = await removeManagedRelay({
         sys: deps.sys, botId, ...(bots ? { bots } : {}), managed: m, configDir, dataDir, keepWebhook, botGone,
-        expectedHookId: expected?.hookId, expectedHookIds: expected?.hookIds,
+        ...expected,
         program: () => removalProgram(deps.sys, () => this.binary(m), async (bin) => !!(await binaryVersion(deps.sys, bin))),
         webhooksOf: (relay) => this.webhooksOf(relay),
         otherConfigs: await this.otherConfigs(botId),
@@ -692,25 +723,18 @@ class Relays {
   }
 
   /** Takes a bot out of the relay for several. `botGone`: Orca does not have it any more. */
-  async removeFromShared(botId: string, keepWebhook: boolean, expectedHookId?: string | null, botGone = false): Promise<string | null> {
+  async removeFromShared(botId: string, keepWebhook: boolean, expected: { expectedHookId?: string | null; alsoDelete?: string[] } = {}, botGone = false): Promise<string | null> {
     const reach = await this.running(SHARED)
     if (!reach.instance?.bots?.some((b) => b.id === botId)) throw new RelayError('This bot is not in the shared relay any more.', 'conflict')
-    const info = await connectors(deps.sys.fetch, reach.url, reach.token)
-    const bots = shownRelay(info, '').bots
-    const hookOf = async (id: string): Promise<UsedWebhook | null> => {
-      const part = bots.find((b) => b.id === id)
-      if (part?.webhook && (!part.webhook.configured || part.webhook.orcaHookId !== undefined)) return { ...part.webhook, bot: part.name, id }
-      // One that does not run: its settings say it.
-      const text = reach.instance?.configFile ? await deps.sys.readText(reach.instance.configFile).catch(() => '') : ''
-      return webhooksOfConfig(text)?.find((h) => h.id === id) ?? null
-    }
+    const { instance } = reach
+    const hooks = await this.webhooksOf(instance) ?? webhooksOfConfig(instance.configFile ? await deps.sys.readText(instance.configFile).catch(() => '[') : '[') ?? []
     this.removing.add(botId)
     try {
       await this.toolSettled(botId)
       return await removeSharedBot({
-        sys: deps.sys, botId, hook: await hookOf(botId), keepWebhook, expectedHookId, botGone,
-        ownConfig: reach.instance.configFile,
-        siblings: (await Promise.all(bots.filter((b) => b.id !== botId).map((b) => hookOf(b.id)))).filter((h) => h !== null),
+        sys: deps.sys, botId, hook: hooks.find((h) => h.id === botId) ?? null, keepWebhook, ...expected, botGone,
+        ownConfig: instance.configFile,
+        siblings: hooks.filter((h) => h.id !== botId),
         others: (await instances(deps.sys)).filter((i) => i.url !== reach.url),
         otherConfigs: await this.otherConfigs(SHARED),
         webhooksOf: (relay) => this.webhooksOf(relay),
@@ -1750,11 +1774,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ...(await relays.view()), deleted, ...(notice ? { notice } : {}) }
   }))
 
-  handle('relay.removeBot', ({ botId, keepWebhook, expectedHookId }) => oneRelayEdit(botId, async () => {
+  handle('relay.removalWebhooks', async ({ relay, botId }) => ({ webhooks: await relays.removalWebhooks(relay, botId) }))
+
+  handle('relay.removeBot', ({ botId, keepWebhook, expectedHookId, alsoDelete }) => oneRelayEdit(botId, async () => {
     const { bot } = await relays.botHere(botId)
     if ((await relays.keyOf(botId)) !== SHARED) throw new RelayError('This bot is not in the shared relay.', 'conflict')
     try {
-      const notice = await oneAtATime(SHARED, () => relays.removeFromShared(bot.id, keepWebhook === true, expectedHookId))
+      const notice = await oneAtATime(SHARED, () => relays.removeFromShared(bot.id, keepWebhook === true, { expectedHookId, alsoDelete }))
       orca.log(`took bot ${bot.id} out of the shared relay`)
       return { ...(await relays.view()), ...(notice ? { notice } : {}) }
     } catch (err) {
@@ -1765,11 +1791,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }))
 
-  handle('relay.removeRelay', ({ relay: botId, keepWebhook, expectedHookId, expectedHookIds }) => oneRelayEdit(botId, async () => {
+  handle('relay.removeRelay', ({ relay: botId, keepWebhook, expectedHookId, expectedHookIds, alsoDelete }) => oneRelayEdit(botId, async () => {
     const bot = await relays.owner(botId)
     const m = await managedOf(bot.id, 'removed')
     try {
-      const notice = await relays.remove(bot.id, { ...m, botName: bot.name }, keepWebhook === true, { hookId: expectedHookId, hookIds: expectedHookIds })
+      const notice = await relays.remove(bot.id, { ...m, botName: bot.name }, keepWebhook === true, { expectedHookId, expectedHookIds, alsoDelete })
       orca.log(`removed the relay of bot ${bot.id} (${m.instance})`)
       return { ...(await relays.view()), ...(notice ? { notice } : {}) }
     } catch (err) {

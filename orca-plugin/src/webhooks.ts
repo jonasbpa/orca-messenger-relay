@@ -124,13 +124,17 @@ function deletableAutomation(hook: Record<string, unknown>, botId: string): stri
     : undefined
 }
 
-/** The public ID in a webhook URL Orca copied (/hooks/<public hook ID>/<private key>), as the relay reads it. */
-function orcaHookId(address: string): string | null {
+/**
+ * The public ID in the URL of an Orca webhook, as Orca itself reads it: the part after `hooks` at the
+ * end of the path, with the private key behind it, or without when the key goes in a header. Its
+ * service gives the address, so the host is not for us to know. The relay has the same rule
+ * (`manage.rs`), and an ID counts only once Orca says that it is a webhook of this bot.
+ */
+export function orcaHookId(address: string): string | null {
   try {
-    const url = new URL(address)
-    const [root, hooks, id, key, ...more] = url.pathname.split('/')
-    return url.protocol === 'https:' && url.hostname === 'connector.orca.dev' && !url.port && !url.username && !url.password &&
-      root === '' && hooks === 'hooks' && /^wh_[A-Za-z0-9]{16}$/.test(id) && key && !more.length ? id : null
+    const parts = new URL(address.trim()).pathname.split('/').filter(Boolean)
+    const id = parts.at(-3) === 'hooks' ? parts.at(-2) : parts.at(-2) === 'hooks' ? parts.at(-1) : undefined
+    return id && /^wh_[A-Za-z0-9]{16}$/.test(id) ? id : null
   } catch {
     return null
   }

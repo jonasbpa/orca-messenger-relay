@@ -9,8 +9,9 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, test } from 'orca/testing'
-import type { Connector, RelayInfo } from './protocol'
+import type { Connector, RelayInfo, View } from './protocol'
 import { forSelected, selectedView } from './selected-view'
+import { SHARED } from './shown'
 import { mountStrict } from './strict-host'
 import { realSys, relayPaths, type Sys } from './system'
 import { ownRelay } from './own-relay'
@@ -304,6 +305,71 @@ optIn('a running relay goes while an open chat runs its own program as the tool'
     assert.ok(!(await aside()))
   } finally {
     await next.deactivate()
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => undefined)
+})
+
+optIn('two bots join one real relay, an update of it goes through or back, and they leave it one by one', { skip }, async () => {
+  const listed = [{ id: 'e2e-bot', name: 'Nova' }, { id: 'e2e-other', name: 'Lyra' }]
+  const { root, sys, env, rows, worker } = await scene(() => listed)
+  const { configDir, dataDir } = relayPaths(sys)
+  const wait = main.deps.updateWaitMs
+  main.deps.updateWaitMs = 8000
+  try {
+    const other = join(root, 'bots', 'lyra')
+    await mkdir(other)
+    await writeFile(join(other, 'bot.json'), JSON.stringify(listed[1]))
+    rows.push({ ...rows[0], id: 'folder:other', path: other })
+    const ask = worker.whole.request as (name: string, input?: unknown, caller?: unknown) => Promise<View & { notice?: string }>
+    const shared = (view: View) => view.relays.find((r) => r.shared)!
+    const pid = async () => JSON.parse(await readFile(join(env.ORCA_RELAY_DISCOVERY_DIR, 'shared.json'), 'utf8')).pid as number
+    await ask('relay.create', { botId: 'e2e-bot', mode: 'orca' })
+    const first = await pid()
+    const both = shared(await ask('relay.create', { botId: 'e2e-other', mode: 'orca' }))
+    assert.deepEqual([both.bots, both.relay?.bots.map((b) => b.running), both.relay?.problems], [['e2e-bot', 'e2e-other'], [true, true], []])
+    assert.equal(await pid(), first, 'the relay was not started again')
+    // Each has its own webhook, in the one form and in the other; both are invented.
+    const hooks = ['wh_A1b2C3d4E5f6G7h8', 'wh_B1b2C3d4E5f6G7h8']
+    await ask('relay.saveSettings', { botId: 'e2e-bot', webhookUrl: `https://hooks.example.invalid/hooks/${hooks[0]}/invented` })
+    const set = shared(await ask('relay.saveSettings', { botId: 'e2e-other', webhookUrl: `https://hooks.example.invalid/v1/hooks/${hooks[1]}` }))
+    assert.deepEqual(set.relay?.bots.map((b) => b.webhook?.orcaHookId), hooks)
+
+    // Another program: one that does not start, then one that does.
+    const panel = { panel: 'relay' }
+    const use = async (path: string) => {
+      const offer = await ask('relay.reviewLocalBuild', { relay: SHARED, path }, panel) as unknown as { reviewId: string }
+      return ask('relay.useLocalBuild', { relay: SHARED, reviewId: offer.reviewId, trusted: true }, panel)
+    }
+    // A stand-in that hands over to the real one: a debug build is larger than the panel accepts.
+    const program = async (name: string, first = '') => {
+      const path = join(root, name, 'orca-relay')
+      await mkdir(join(root, name))
+      await writeFile(path, `#!/bin/sh\n${first}\nexec "${bin}" "$@"\n`, { mode: 0o755 })
+      return path
+    }
+    if (process.platform !== 'win32') {
+      await assert.rejects(use(await program('broken', 'case " $* " in *" run "*) exit 3;; esac')), /previous version runs again/)
+      const after = shared(await ask('relay.view'))
+      assert.match(after.link.updateError ?? '', /previous version runs again/)
+      assert.deepEqual([after.relay?.bots.map((b) => b.running), after.relay?.bots.map((b) => b.webhook?.orcaHookId)], [[true, true], hooks])
+    }
+    const before = await pid()
+    const updated = shared(await use(process.platform === 'win32' ? bin as string : await program('next')))
+    assert.deepEqual([updated.relay?.bots.map((b) => b.running), updated.link.updateError, updated.link.updating], [[true, true], undefined, undefined])
+    assert.notEqual(await pid(), before)
+    const state = await readdir(join(dataDir, 'bots', 'shared'))
+    assert.ok(!state.includes('checking-update') && !state.includes('before-update'), state.join())
+
+    const now = await pid()
+    const one = await ask('relay.removeBot', { botId: 'e2e-bot', keepWebhook: true })
+    assert.deepEqual([shared(one).bots, one.notice], [['e2e-other'], undefined])
+    assert.equal(await pid(), now)
+    const gone = await ask('relay.removeRelay', { relay: SHARED, keepWebhook: true })
+    assert.deepEqual([gone.relays, gone.notice], [[], undefined])
+    for (const dir of [configDir, dataDir]) assert.deepEqual(await readdir(join(dir, 'bots')), [])
+  } finally {
+    main.deps.updateWaitMs = wait
+    await worker.deactivate()
   }
   await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })

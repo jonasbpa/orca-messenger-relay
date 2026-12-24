@@ -409,7 +409,7 @@ export function ConfirmRemove() {
           <Button variant="ghost" disabled={!!s.state.busy} onClick={() => s.set({ confirmRemove: false })}>
             Cancel
           </Button>
-          <Button icon="trash" variant="danger" busy="removeRelay" onClick={() => s.removeRelay()}>
+          <Button icon="trash" variant="danger" busy="removeRelay" disabled={s.state.lookingUp && !s.state.keepWebhook} onClick={() => s.removeRelay()}>
             Remove relay
           </Button>
         </div>
@@ -418,22 +418,39 @@ export function ConfirmRemove() {
   )
 }
 
-/** Whether a removal leaves the webhook automation in Orca. */
+/** What a removal does with the webhook automations in Orca: each by its name, and the choice to keep them. */
 export function KeepWebhook({ several = false }: { several?: boolean }) {
   const s = useStore()
-  const known = several ? s.state.removeHookIds : s.state.removeHookId
+  const { keepWebhook, lookingUp, removeWebhooks, alsoDelete, busy } = s.state
+  const hooks = removeWebhooks ?? []
+  const known = hooks.flatMap((w) => (w.state === 'known' ? [w.name ? `“${w.name}”` : 'its webhook automation'] : []))
+  const unsure = keepWebhook ? [] : hooks.filter((w) => w.state === 'only' || w.state === 'unknown')
+  // Nothing to keep when no webhook is saved.
+  if (removeWebhooks && hooks.every((w) => w.state === 'none')) return null
   return (
     <>
       <label class="row">
-        <input type="checkbox" checked={s.state.keepWebhook} disabled={!!s.state.busy}
-          onChange={(e) => s.set({ keepWebhook: e.currentTarget.checked })} />
+        <input type="checkbox" checked={keepWebhook} disabled={!!busy} onChange={(e) => s.set({ keepWebhook: e.currentTarget.checked })} />
         {several ? 'Keep webhooks' : 'Keep webhook'}
       </label>
-      <p class="muted small">
-        {several ? 'Removal also deletes the webhook automation of each bot in this Orca, with its run history, unless you keep them.'
-          : known === undefined ? 'If its webhook is one of this bot’s in this Orca, removal also deletes that automation and its run history unless you keep it.'
-            : 'Removal also deletes the bound webhook automation and its run history unless you keep it.'}
-      </p>
+      {lookingUp && !keepWebhook ? <p class="muted small">Looking in Orca for {several ? 'their webhooks' : 'its webhook'}…</p>
+        : known.length && !keepWebhook ? <p class="muted small">Also deletes {listed([...new Set(known)])} in Orca, with {known.length > 1 ? 'their' : 'its'} run history.</p>
+          : removeWebhooks || keepWebhook ? null
+            : <p class="muted small">Also deletes the webhook automation this relay uses in Orca, with its run history.</p>}
+      {unsure.map((w) => (
+        <Note key={w.botId} tone="warn">
+          {w.state === 'only' ? (
+            <>
+              The saved address does not say which webhook {w.bot} used here. {w.bot} has only one in Orca:
+              <label class="row note-action">
+                <input type="checkbox" checked={!!alsoDelete[w.hookId]} disabled={!!busy}
+                  onChange={(e) => s.set({ alsoDelete: { ...alsoDelete, [w.hookId]: e.currentTarget.checked } })} />
+                Delete “{w.name}” too
+              </label>
+            </>
+          ) : `Nothing says which webhook ${w.bot} used here, so none is deleted. Look in Orca for one that is not needed any more.`}
+        </Note>
+      ))}
     </>
   )
 }

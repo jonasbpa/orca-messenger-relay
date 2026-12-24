@@ -28,7 +28,9 @@ test('the webhook is read in every form TOML allows', () => {
 test('no webhook, one that is not Orca’s, and one that cannot be read are told apart', () => {
   assert.deepEqual(webhookOfConfig(`# url = "${URL}"\n[webhook]\n# url = "${URL}"\n[[connector]]\nurl = "${URL}"`), { configured: false, orcaHookId: null })
   assert.deepEqual(webhookOfConfig('[webhook]\nurl = "https://example.invalid/hook"'), { configured: true, orcaHookId: null })
-  assert.deepEqual(webhookOfConfig(`[webhook]\nurl = "https://example.invalid/hooks/${ID}/key"`), { configured: true, orcaHookId: null })
+  // Orca’s service chooses the host: only the end of the path says that it is one of Orca’s.
+  assert.deepEqual(webhookOfConfig(`[webhook]\nurl = "https://example.invalid/hooks/${ID}/key"`), { configured: true, orcaHookId: ID })
+  assert.deepEqual(webhookOfConfig(`[webhook]\nurl = "https://example.invalid/hooks/${ID}/key/more"`), { configured: true, orcaHookId: null })
   for (const broken of [`[webhook]\nurl = "${URL}`, `[webhook\nurl = "${URL}"`, '[webhook]\nurl = 5', `[webhook]\nurl = "${URL}"\nurl = "${OTHER}"`, `webhook = "${URL}"`]) {
     assert.equal(webhookOfConfig(broken), null, broken)
   }

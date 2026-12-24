@@ -18,7 +18,7 @@ export const keyOf = (c: Pick<Connection, 'relay' | 'id'>) => `${c.relay}/${c.id
 export const connectionsOf = (view: View | null): Connection[] =>
   (view?.relays ?? []).flatMap((row) => (row.relay?.connectors ?? []).map((c) => ({ ...c, relay: row.key })))
 
-/** `Nova`, `Nova and Lume`, `Nova, Lume and Atlas`. */
+/** `Nova`, `Nova and Juno`, `Nova, Juno and Atlas`. */
 export const listed = (names: readonly string[]) =>
   names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
 
@@ -380,7 +380,7 @@ export function toolStatus(t: TranscriptionInfo, kind: 'ffmpeg' | 'whisper'): { 
 
 /** The saved URL never comes back from the relay: only its public hook ID, so the rest is masked. */
 export function maskedWebhookUrl(orcaHookId: string | null | undefined): string {
-  return orcaHookId ? `https://connector.orca.dev/hooks/${orcaHookId}/••••••••` : '••••••••••••••••'
+  return orcaHookId ? `…/hooks/${orcaHookId}/••••••••` : '••••••••••••••••'
 }
 
 /** Languages Whisper transcribes well, by their Whisper code. */

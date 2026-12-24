@@ -144,7 +144,7 @@ async function scene({ mode = 'service', running = true, hookUrl = `https://conn
   stop = () => worker.deactivate()
   const records = () => host.data().storage.managed as Record<string, Record<string, unknown>>
   const left = () => records()[BOT.id]
-  const run = (over: { keepWebhook?: boolean; expectedHookId?: string | null } = {}) => worker.request('relay.removeRelay', { relay: BOT.id, ...over })
+  const run = (over: { keepWebhook?: boolean; expectedHookId?: string | null; alsoDelete?: string[] } = {}) => worker.request('relay.removeRelay', { relay: BOT.id, ...over })
   /** Everything of this relay is gone, and nothing else. */
   const gone = () => {
     assert.equal(left(), undefined)
@@ -435,6 +435,61 @@ test('a webhook that cannot be identified is never passed over in silence', asyn
   theirs.orca.hooks[0].botId = 'bot-2'
   assert.match((await theirs.run()).notice ?? '', /another bot/)
   assert.ok(theirs.bound())
+})
+
+test('a webhook of Orca’s is known by its ID, wherever Orca’s service says it is', async () => {
+  // Orca’s own rule: the ID stands after `hooks` at the end of the path. The key follows it, or
+  // goes in a header. A relay of an earlier version knows one host only, and says there is no ID.
+  for (const hookUrl of [`https://hooks.example.invalid/hooks/${HOOK}/orcawh_invented-Key_1`, `https://example.invalid/v1/hooks/${HOOK}/orcawh_invented`, `https://hooks.example.invalid/hooks/${HOOK}`]) {
+    for (const running of [true, false]) {
+      const s = await scene({ hookUrl, running })
+      s.relay.info.webhook.orcaHookId = null
+      const { webhooks } = await s.worker.request('relay.removalWebhooks', { relay: BOT.id })
+      assert.deepEqual(webhooks, [{ botId: BOT.id, bot: BOT.name, state: 'known', hookId: HOOK, name: 'Messenger inbox' }])
+      const view = await s.run({ expectedHookId: HOOK })
+      assert.equal(view.notice, undefined)
+      assert.ok(!s.bound(), hookUrl)
+      s.gone()
+      await stop?.()
+    }
+  }
+})
+
+test('the webhook of another relay is seen too when that one cannot name it', async () => {
+  const s = await scene()
+  const other = '/home/u/.config/orca-relay/bots/other/relay.toml'
+  s.sys.files.set(other, toml('bot-2', `https://hooks.example.invalid/hooks/${HOOK}/key`))
+  discover(s.sys, 7791, ADMIN, 'bot-2', other)
+  const theirs = fakeRelay(relayInfo([]))
+  theirs.info.webhook = { ...theirs.info.webhook, configured: true, orcaHookId: null }
+  s.sys.http.set('http://127.0.0.1:7791', theirs.fetch)
+  assert.match((await s.run()).notice ?? '', /uses the same webhook/)
+  assert.ok(s.bound())
+})
+
+test('the only webhook of a bot is offered by name when the saved address names none, and goes only when chosen', async () => {
+  const hookUrl = 'https://example.invalid/forwarded'
+  const ask = async (s: Awaited<ReturnType<typeof scene>>) => (await s.worker.request('relay.removalWebhooks', { relay: BOT.id })).webhooks
+  const two = await scene({ hookUrl })
+  assert.deepEqual(await ask(two), [{ botId: BOT.id, bot: BOT.name, state: 'unknown' }])
+  assert.match((await two.run({ alsoDelete: [HOOK] })).notice ?? '', /“Messenger inbox”, “Other inbox”/)
+  assert.ok(two.bound(), 'with two, neither is guessed')
+  await stop?.()
+  for (const chosen of [false, true]) {
+    const s = await scene({ hookUrl })
+    s.orca.hooks = s.orca.hooks.slice(0, 1)
+    assert.deepEqual(await ask(s), [{ botId: BOT.id, bot: BOT.name, state: 'only', hookId: HOOK, name: 'Messenger inbox' }])
+    const { notice } = await s.run(chosen ? { alsoDelete: [HOOK] } : {})
+    assert.equal(s.bound(), !chosen)
+    if (chosen) assert.equal(notice, undefined)
+    else assert.match(notice ?? '', /“Messenger inbox”/)
+    await stop?.()
+  }
+  // The choice was made, so Orca being away is not passed over.
+  const away = await scene({ hookUrl })
+  away.orca.offline = true
+  await assert.rejects(away.run({ alsoDelete: [HOOK] }), /Could not check the webhook automation/)
+  assert.ok(away.left())
 })
 
 test('an unknown webhook with Orca’s webhook service away still names what may be left', async () => {

@@ -975,28 +975,19 @@ impl TranscriptionEdit {
     }
 }
 
-/// Orca's copied URL ends in /hooks/<public hook ID>/<private key>.
+/// The public ID in the URL of an Orca webhook, as Orca itself reads it: the part after `hooks` at
+/// the end of the path, with the private key behind it, or without when the key goes in a header.
+/// Orca's service gives the address, so its host is not for us to know. The plugin has the same
+/// rule (`webhooks.ts`).
 pub(crate) fn orca_hook_id(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("connector.orca.dev")
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    let mut parts = url.path_segments()?;
-    if parts.next()? != "hooks" {
-        return None;
-    }
-    let id = parts.next()?;
+    let parts: Vec<&str> = url.path_segments()?.filter(|part| !part.is_empty()).collect();
+    let id = match parts.as_slice() {
+        [.., "hooks", id, _] | [.., "hooks", id] => *id,
+        _ => return None,
+    };
     let suffix = id.strip_prefix("wh_")?;
-    (suffix.len() == 16
-        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-        && !parts.next()?.is_empty()
-        && parts.next().is_none())
-    .then(|| id.to_owned())
+    (suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
 }
 
 #[cfg(test)]
@@ -1007,8 +998,23 @@ fn clearing_webhook_checks_the_bound_orca_hook_without_disclosing_the_key() {
         "[webhook]\nurl = \"https://connector.orca.dev/hooks/{id}/fixture-key\"\n signing_key_file = \"fixture.txt\"\n"
     );
     assert_eq!(orca_hook_id(&format!("https://connector.orca.dev/hooks/{id}/key")).as_deref(), Some(id));
-    assert_eq!(orca_hook_id(&format!("https://example.invalid/hooks/{id}/key")), None);
-    assert_eq!(orca_hook_id(&format!("https://connector.orca.dev/hooks/{id}")), None);
+    // Orca's service chooses the host, and the key can go in a header instead.
+    for url in [
+        "https://hooks.example.invalid/hooks/{id}/key",
+        "https://example.invalid/v1/hooks/{id}/key?x=1",
+        "https://example.invalid/hooks/{id}/",
+        "https://example.invalid/hooks/{id}",
+    ] {
+        assert_eq!(orca_hook_id(&url.replace("{id}", id)).as_deref(), Some(id), "{url}");
+    }
+    for url in [
+        "https://example.invalid/{id}/key",
+        "https://example.invalid/hooks/{id}/key/more",
+        "https://example.invalid/hooks/wh_short/key",
+        "https://example.invalid/?u=/hooks/{id}/key",
+    ] {
+        assert_eq!(orca_hook_id(&url.replace("{id}", id)), None, "{url}");
+    }
     let edit = |id: &str| SettingsEdit { clear_orca_hook: Some(id.into()), ..SettingsEdit::default() };
     assert!(matches!(apply_settings(&source, &edit("wh_stale")), Err(EditError::Conflict(_))));
     let cleared = apply_settings(&source, &edit(id)).unwrap();

@@ -306,6 +306,17 @@ export type WebhookHook = { id: string; automation: string | null; state: string
 /** The bot's webhooks in Orca; `available` is false when Orca's CLI could not be asked. */
 export type WebhookInfo = { available: boolean; hooks: WebhookHook[]; error: string | null }
 
+/**
+ * What a removal would do with a bot's webhook. `known`: the relay's saved URL names it. `only`: the
+ * URL does not, but this is the one webhook the bot has, for the owner to decide. `unknown`: nothing
+ * says which one it was, so all are left.
+ */
+export type RemovalWebhook = { botId: string; bot: string } & (
+  | { state: 'none' | 'unknown' }
+  | { state: 'known'; hookId: string; name: string | null }
+  | { state: 'only'; hookId: string; name: string }
+)
+
 /** A Telegram bot token checked with Telegram (getMe). */
 export type TokenCheck = { ok: true; username: string; name: string } | { ok: false; reason: string }
 
@@ -473,16 +484,19 @@ declare module 'orca' {
     /** Clears the relay's saved webhook, and deletes its automation in Orca when it is only for
      *  this relay (`deleted`); `notice` says why it was left. */
     'relay.deleteWebhook': { input: BotInput & { hookId: string }; output: View & { deleted: boolean; notice?: string } }
+    /** What removing a relay, or taking one bot out of the shared one, would do with the webhooks. */
+    'relay.removalWebhooks': { input: RelayInput & { botId?: string }; output: { webhooks: RemovalWebhook[] } }
     /** Removes the relay the panel set up for the selected bot: webhook automation (unless kept),
      *  service, tool, data and settings. `expectedHookId` is the webhook the confirmation named
-     *  (null: none, absent: not known). `notice` says why a webhook was left. */
+     *  (null: none, absent: not known), `alsoDelete` the ones the owner chose where the saved URL
+     *  names none (`only` above). `notice` says why a webhook was left. */
     'relay.removeRelay': {
-      input: RelayInput & { keepWebhook?: boolean; expectedHookId?: string | null; expectedHookIds?: string[] }
+      input: RelayInput & { keepWebhook?: boolean; expectedHookId?: string | null; expectedHookIds?: string[]; alsoDelete?: string[] }
       output: View & { notice?: string }
     }
     /** Takes a bot out of the relay for several: webhook automation (unless kept), tool, settings and
      *  data. The connections stay, with nobody who answers there. */
-    'relay.removeBot': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null }; output: View & { notice?: string } }
+    'relay.removeBot': { input: BotInput & { keepWebhook?: boolean; expectedHookId?: string | null; alsoDelete?: string[] }; output: View & { notice?: string } }
     /** Removes, on this computer only, a relay in `left`: no bot has to be selected. */
     'relay.removeLeft': { input: BotInput; output: View & { notice?: string } }
     /** Sends a test message through the path messages take now. */

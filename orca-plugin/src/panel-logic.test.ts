@@ -89,7 +89,7 @@ test('a connector problem is told without repeating its id', () => {
 
 test('a saved webhook URL shows only its public hook ID; languages offer the current code too', async () => {
   const { maskedWebhookUrl, languageOptions } = await import('./panel/logic')
-  assert.equal(maskedWebhookUrl('hk_123'), 'https://connector.orca.dev/hooks/hk_123/••••••••')
+  assert.equal(maskedWebhookUrl('hk_123'), '…/hooks/hk_123/••••••••')
   assert.equal(maskedWebhookUrl(null), '••••••••••••••••')
   const options = languageOptions('pt')
   assert.deepEqual(options[0], { value: 'auto', label: 'Detect automatically', detail: undefined })
